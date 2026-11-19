@@ -94,6 +94,7 @@ container name, so `kubectl ... deployment/mc-service` fails with
    - [Scenario 29: Heartbeat Misroute or Owner Mismatch](#scenario-29-heartbeat-misroute-or-owner-mismatch)
    - [Scenario 30: Joins Not Reaching MC](#scenario-30-joins-not-reaching-mc)
    - [Scenario 31: Meeting Not Found After a GC Join / Join-Window Ends](#scenario-31-meeting-not-found-after-a-gc-join--join-window-ends)
+   - [Scenario 32: Capacity Saturation](#scenario-32-capacity-saturation)
 4. [Diagnostic Commands](#diagnostic-commands)
 5. [Recovery Procedures](#recovery-procedures)
 6. [Postmortem Template](#postmortem-template)
@@ -809,6 +810,13 @@ kubectl describe networkpolicy mc-service -n dark-tower
    - Fix: no in-place remedy. Restart the pod and escalate — a CSPRNG failure points at host entropy
      or the kernel, not at MC. If the log shows a different `create_meeting` failure (e.g. the Redis
      MH-assignment store), triage that instead; `UNHEALTHY` conflates them.
+   - **Not `unhealthy`**: since the live-meeting admission fix, refusals while the MC is shutting
+     down report `rejection_reason="draining"` (they used to be mislabelled `unhealthy`), and a full
+     MC reports `at_capacity` — see [Scenario 32](#scenario-32-capacity-saturation).
+     `draining` is rare: only an assign already in flight when the controller shuts down (gRPC stops
+     at SIGTERM, before the controller does). A sustained `draining` rate is NOT a rollout artifact:
+     check for an MC stuck in shutdown (a Terminating pod; "Initiating graceful shutdown" logged with
+     no "MeetingControllerActor stopped").
 
 **Remediation**:
 
@@ -847,7 +855,7 @@ kubectl exec -it deployment/gc-service -n dark-tower -- \
 
 ### Scenario 7: Resource Pressure
 
-**Alert**: `MCHighMemory`, `MCHighCPU`, `MCCapacityWarning`
+**Alert**: `MCHighMemory`, `MCHighCPU` (admission saturation is `MCFleetAdmissionSaturation`, [Scenario 32](#scenario-32-capacity-saturation))
 **Severity**: Warning
 **Runbook Section**: `#scenario-7-resource-pressure`
 
@@ -1041,7 +1049,11 @@ Triage by the `error_type` label on `mc_session_join_failures_total`:
    - Fix: Client may have stale meeting assignment; check GC routing
 
 3. **`mc_capacity_exceeded`**: MC instance at maximum meeting capacity
-   - Check: `mc_meetings_active` metric vs configured capacity limit
+   - Check: `mc_meetings_active` vs `mc_meetings_limit` (and `mc_participants_active` vs
+     `mc_participants_limit`), per instance, on the MC Overview "Admission saturation" panel. Both
+     are LIVE counts since the live-meeting admission fix (before it, admission compared a lifetime
+     total and GC was told 0); GC's `meeting_controllers.current_meetings` should track
+     `mc_meetings_active`. See [Scenario 32](#scenario-32-capacity-saturation).
    - Fix: Check GC load balancing across mc-0/mc-1; raise MC_MAX_MEETINGS if
      the cap is genuinely too low. MC has no horizontal-scale option (see §MC Topology).
 
@@ -4519,6 +4531,51 @@ admission.
 - **Checking WHEN a meeting ended**: use the `age_ms` field on the end lines (MC's monotonic
   clock, from the deadline's own anchor), not the gap between wall-clock log timestamps — a host
   wall-clock step (seen on WSL2) can make that gap seconds longer than the window.
+
+---
+
+### Scenario 32: Capacity Saturation
+
+**Alert**: `MCFleetAdmissionSaturation`
+**Severity**: Warning
+**Runbook Section**: `#scenario-32-capacity-saturation`
+
+**What it means**: fleet-wide live meetings or participants are above 80% of the configured
+admission caps (`MC_MAX_MEETINGS` / `MC_MAX_PARTICIPANTS`). New assignments are refused
+`at_capacity` only once EVERY MC is full. **One full MC alone is normal**: it refuses and GC
+routes to another MC.
+
+Admission is a CONCURRENCY limit on live meetings (exact) and live participants (an estimate:
+admission adds `ESTIMATED_PARTICIPANTS_PER_MEETING` (`crates/mc-service/src/actors/admission.rs`), currently 10, for the new meeting, so the participant
+ratio UNDERSTATES proximity to refusal). Before the live-meeting admission fix it was a lifetime
+meeting total and the heartbeat told GC 0 meetings; counts are real only from that change on.
+
+**Triage**:
+1. Per instance, on the MC Overview "Admission saturation" panel or in Prometheus:
+   ```promql
+   mc_meetings_active / on(instance) mc_meetings_limit
+   mc_participants_active / on(instance) mc_participants_limit
+   ```
+2. **Evenly full fleet** -> real load; go to the levers.
+3. **One hot MC, others idle** -> GC placement. Check that GC's view tracks MC's:
+   `meeting_controllers.current_meetings` in GC's database against `mc_meetings_active` for the
+   same instance. They should agree within a heartbeat interval. If GC's value lags or is 0, MC
+   heartbeats are not landing (see [Scenario 6](#scenario-6-gc-integration-failures)).
+4. Which ceiling refuses is in the log: the refusal's WARN line
+   (`"Rejecting meeting assignment: at capacity"`) carries `limit="meetings"|"participants"`,
+   `live` and `max`.
+
+**Levers**:
+- (a) Raise `MC_MAX_MEETINGS` / `MC_MAX_PARTICIPANTS` through the existing `config.env` path
+  (`docs/runbooks/mc-deployment.md`, Configuration Reference), **after checking pod CPU/memory
+  headroom** (MC Overview Memory/CPU panels). The content-addressed ConfigMap rolls both MC pods.
+- (b) Add another MC instance (mc-N: its own ConfigMap, Deployment, Service, UDP NodePort). Plan
+  it; do not attempt it mid-incident.
+- **Do NOT add replicas**: MC does not scale by replicas (see §MC Topology and
+  `gc-incident-response.md`, MC placement notes).
+
+**Rollback of a lever**: revert the `config.env` edit and let it roll. Under RollingUpdate the old
+pod keeps serving until the new one is Ready.
 
 ---
 

@@ -28,6 +28,7 @@
 //! - [`metrics`] - Mailbox monitoring and actor metrics
 //! - [`session`] - Session binding token generation and validation
 
+pub mod admission;
 pub(crate) mod client_mute_fanout;
 pub mod controller;
 pub mod join_park;
@@ -40,6 +41,7 @@ pub mod participant;
 pub mod session;
 
 // Re-export primary types
+pub use admission::AdmissionLimits;
 pub use controller::{MeetingControllerActor, MeetingControllerActorHandle};
 pub use meeting::{HeartbeatRouteError, MeetingActor, MeetingActorHandle};
 #[cfg(feature = "test-seams")]

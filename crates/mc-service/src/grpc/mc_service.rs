@@ -7,15 +7,17 @@
 //!
 //! # Accept/Reject Logic (ADR-0023 Section 5b)
 //!
-//! MC accepts assignment if:
-//! - Not at meeting capacity
-//! - Not at participant capacity (estimated based on meeting count)
-//! - Not in draining state (graceful shutdown)
-//! - Health status is HEALTHY or DEGRADED
+//! MC accepts assignment unless the meeting controller refuses the create:
+//! - at capacity (live meetings, or the live-participant estimate) ->
+//!   `AT_CAPACITY` ([`crate::actors::admission`], decided inside the controller
+//!   actor against its live meeting set, so concurrent assigns cannot
+//!   overshoot)
+//! - shutting down (`McError::Draining`) -> `DRAINING`
+//! - already holding the meeting, or a controller-side failure -> `UNHEALTHY`
 //!
 //! On acceptance:
-//! - Store MH assignments in Redis
 //! - Create meeting actor
+//! - Store MH assignments (the [`HandoffStore`]; Redis in production)
 //! - Return accepted=true
 //!
 //! On rejection:
@@ -23,6 +25,7 @@
 //! - GC will retry with different MC
 
 use crate::actors::MeetingControllerActorHandle;
+use crate::errors::CapacityRefusal;
 use crate::errors::McError;
 use crate::media_routing::{HandlerEndpoint, HandlerId, HandlerSetError, MeetingHandlers};
 use crate::redis::FencedRedisClient;
@@ -31,39 +34,53 @@ use proto_gen::dark_tower::internal::v1::meeting_controller_service_server::Meet
 use proto_gen::dark_tower::internal::v1::{
     AssignMeetingWithMhRequest, AssignMeetingWithMhResponse, MhAssignment, RejectionReason,
 };
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, instrument, warn};
 
-/// Estimated number of participants per meeting for capacity planning.
+/// Where the assign handler stores GC's MH hand-off (`MhAssignmentData`).
 ///
-/// When checking if MC can accept a new meeting, we estimate the participant
-/// load based on this constant. This provides headroom to avoid accepting
-/// meetings that would immediately hit participant limits.
-///
-/// Based on typical meeting sizes in video conferencing (median ~8 participants).
-/// Conservative estimate ensures we don't overcommit.
-const ESTIMATED_PARTICIPANTS_PER_MEETING: u32 = 10;
+/// THE store seam for [`McAssignmentService`]: production is
+/// [`FencedRedisClient`]; tests drive the real handler against
+/// `mc_test_utils::MockRedis` (never a production fake). One method: the only
+/// store operation the handler performs.
+#[tonic::async_trait]
+pub trait HandoffStore: Send + Sync {
+    /// Store a validated hand-off for `meeting_id` (with fencing token).
+    ///
+    /// # Errors
+    ///
+    /// `McError::InvalidArgument` for a GC contract violation; any other
+    /// error is a controller-side storage failure.
+    async fn store_mh_assignment(
+        &self,
+        meeting_id: &str,
+        handlers: &[crate::redis::MhEndpointInfo],
+    ) -> Result<(), McError>;
+}
+
+#[tonic::async_trait]
+impl HandoffStore for FencedRedisClient {
+    async fn store_mh_assignment(
+        &self,
+        meeting_id: &str,
+        handlers: &[crate::redis::MhEndpointInfo],
+    ) -> Result<(), McError> {
+        FencedRedisClient::store_mh_assignment(self, meeting_id, handlers).await
+    }
+}
 
 /// Meeting Controller gRPC service implementation.
+///
+/// Holds no admission state of its own: capacity and draining are decided by
+/// the meeting controller actor, which owns the live meeting set.
 pub struct McAssignmentService {
     /// Handle to the meeting controller actor.
     controller_handle: Arc<MeetingControllerActorHandle>,
-    /// Redis client for state persistence.
-    redis_client: Arc<FencedRedisClient>,
+    /// Where GC's MH hand-off is stored.
+    store: Arc<dyn HandoffStore>,
     /// MC ID for logging.
     mc_id: String,
-    /// Maximum meetings this MC can handle.
-    max_meetings: u32,
-    /// Maximum participants this MC can handle.
-    max_participants: u32,
-    /// Current meeting count (atomic for lock-free access).
-    current_meetings: AtomicU32,
-    /// Current participant count (atomic for lock-free access).
-    current_participants: AtomicU32,
-    /// Whether the MC is draining (graceful shutdown).
-    is_draining: AtomicBool,
 }
 
 impl McAssignmentService {
@@ -72,69 +89,19 @@ impl McAssignmentService {
     /// # Arguments
     ///
     /// * `controller_handle` - Handle to the meeting controller actor
-    /// * `redis_client` - Redis client for state persistence
+    /// * `store` - Where the MH hand-off is stored (Redis in production)
     /// * `mc_id` - This MC's identifier
-    /// * `max_meetings` - Maximum meetings this MC can handle
-    /// * `max_participants` - Maximum participants this MC can handle
     #[must_use]
     pub fn new(
         controller_handle: Arc<MeetingControllerActorHandle>,
-        redis_client: Arc<FencedRedisClient>,
+        store: Arc<dyn HandoffStore>,
         mc_id: String,
-        max_meetings: u32,
-        max_participants: u32,
     ) -> Self {
         Self {
             controller_handle,
-            redis_client,
+            store,
             mc_id,
-            max_meetings,
-            max_participants,
-            current_meetings: AtomicU32::new(0),
-            current_participants: AtomicU32::new(0),
-            is_draining: AtomicBool::new(false),
         }
-    }
-
-    /// Update current meeting count.
-    pub fn set_meeting_count(&self, count: u32) {
-        self.current_meetings.store(count, Ordering::SeqCst);
-    }
-
-    /// Update current participant count.
-    pub fn set_participant_count(&self, count: u32) {
-        self.current_participants.store(count, Ordering::SeqCst);
-    }
-
-    /// Set draining state.
-    pub fn set_draining(&self, draining: bool) {
-        self.is_draining.store(draining, Ordering::SeqCst);
-    }
-
-    /// Check if MC can accept a new meeting.
-    ///
-    /// Returns `None` if can accept, or `Some(RejectionReason)` if cannot.
-    fn can_accept_meeting(&self) -> Option<RejectionReason> {
-        // Check draining state first
-        if self.is_draining.load(Ordering::SeqCst) {
-            return Some(RejectionReason::Draining);
-        }
-
-        // Check meeting capacity
-        let current = self.current_meetings.load(Ordering::SeqCst);
-        if current >= self.max_meetings {
-            return Some(RejectionReason::AtCapacity);
-        }
-
-        // Estimate participant headroom
-        let current_participants = self.current_participants.load(Ordering::SeqCst);
-        if current_participants.saturating_add(ESTIMATED_PARTICIPANTS_PER_MEETING)
-            > self.max_participants
-        {
-            return Some(RejectionReason::AtCapacity);
-        }
-
-        None
     }
 
     /// Validate GC's hand-off (pure: nothing is written) and return the
@@ -224,9 +191,7 @@ impl McAssignmentService {
         meeting_id: &str,
         handlers: &[crate::redis::MhEndpointInfo],
     ) -> Result<(), McError> {
-        self.redis_client
-            .store_mh_assignment(meeting_id, handlers)
-            .await?;
+        self.store.store_mh_assignment(meeting_id, handlers).await?;
         debug!(
             target: "mc.grpc.mc_service",
             meeting_id = %meeting_id,
@@ -294,6 +259,68 @@ pub(crate) fn rejection_reason_label(reason: RejectionReason) -> &'static str {
     }
 }
 
+/// THE mapping from a refused `create_meeting` to the reason GC sees, with
+/// the log line that tells an operator why. Sibling of
+/// [`rejection_for_store_error`]; [`rejection_reason_label`] stays the one
+/// label mapping.
+///
+/// - `McCapacityExceeded` -> `AT_CAPACITY` (warn: an expected refusal, logged
+///   with the ceiling that tripped and the live/max it compared — the wire
+///   answer stays bare)
+/// - `Draining` -> `DRAINING` (the controller is shutting down)
+/// - `Conflict` -> `UNHEALTHY` (an expected race: MC never adopts a second
+///   assignment for a meeting it holds; GC tries another MC)
+/// - anything else -> `UNHEALTHY` (a controller-side failure, at error)
+fn rejection_for_create_error(
+    meeting_id: &str,
+    assignment_id: &AssignmentId,
+    e: &McError,
+) -> RejectionReason {
+    match e {
+        McError::McCapacityExceeded(CapacityRefusal { limit, live, max }) => {
+            warn!(
+                target: "mc.grpc.mc_service",
+                meeting_id = %meeting_id,
+                limit = limit.as_str(),
+                live = *live,
+                max = *max,
+                "Rejecting meeting assignment: at capacity"
+            );
+            RejectionReason::AtCapacity
+        }
+        McError::Draining => {
+            warn!(
+                target: "mc.grpc.mc_service",
+                meeting_id = %meeting_id,
+                "Rejecting meeting assignment: MC is draining (shutting down)"
+            );
+            RejectionReason::Draining
+        }
+        McError::Conflict(_) => {
+            warn!(
+                target: "mc.grpc.mc_service",
+                meeting_id = %meeting_id,
+                assignment_id = %assignment_id,
+                "Duplicate assignment for a meeting this MC already holds refused (fence; \
+                 the held assignment stands)"
+            );
+            RejectionReason::Unhealthy
+        }
+        _ => {
+            error!(
+                target: "mc.grpc.mc_service",
+                meeting_id = %meeting_id,
+                error = %e,
+                "Failed to create meeting actor"
+            );
+            // `unhealthy` conflates this with the Redis-store path. The log
+            // record is what distinguishes them; see mc-incident-response.md
+            // Scenario 6 root cause 6.
+            RejectionReason::Unhealthy
+        }
+    }
+}
+
 fn rejection_for_store_error(e: &McError) -> RejectionReason {
     match e {
         McError::InvalidArgument(_) => RejectionReason::InvalidRequest,
@@ -324,20 +351,6 @@ impl MeetingControllerService for McAssignmentService {
             "Received meeting assignment request"
         );
 
-        // Check if we can accept
-        if let Some(reason) = self.can_accept_meeting() {
-            warn!(
-                target: "mc.grpc.mc_service",
-                meeting_id = %meeting_id,
-                rejection_reason = ?reason,
-                current_meetings = self.current_meetings.load(Ordering::SeqCst),
-                max_meetings = self.max_meetings,
-                "Rejecting meeting assignment"
-            );
-
-            return Ok(Response::new(reject(reason)));
-        }
-
         let ValidatedAssign {
             assignment_id,
             stored,
@@ -347,40 +360,19 @@ impl MeetingControllerService for McAssignmentService {
             Err(reason) => return Ok(Response::new(reject(reason))),
         };
 
-        // Create the meeting BEFORE anything is written. A meeting MC already
-        // holds is refused here (Conflict, never adopted — the fence invariant
-        // in internal.proto), and a refused assign has touched nothing: the
-        // live meeting's stored hand-off survives a racing duplicate.
+        // Create the meeting BEFORE anything is written. The controller
+        // decides admission here (capacity and draining, against its live
+        // meeting set in the same turn as the insert), and a meeting MC already
+        // holds is refused (Conflict, never adopted — the fence invariant in
+        // internal.proto). A refused assign has touched nothing: the live
+        // meeting's stored hand-off survives a racing duplicate.
         if let Err(e) = self
             .controller_handle
             .create_meeting(meeting_id.clone(), assignment_id, handlers)
             .await
         {
-            if matches!(e, McError::Conflict(_)) {
-                // An EXPECTED race, not a failure: two GCs placed the same
-                // first join here, and MC never adopts a second assignment for
-                // a meeting it holds (the fence invariant, internal.proto). The
-                // wire reason stays UNHEALTHY (GC tries another MC); the losing
-                // GC's row never names this MC.
-                warn!(
-                    target: "mc.grpc.mc_service",
-                    meeting_id = %meeting_id,
-                    assignment_id = %assignment_id,
-                    "Duplicate assignment for a meeting this MC already holds refused (fence; \
-                     the held assignment stands)"
-                );
-                return Ok(Response::new(reject(RejectionReason::Unhealthy)));
-            }
-            error!(
-                target: "mc.grpc.mc_service",
-                meeting_id = %meeting_id,
-                error = %e,
-                "Failed to create meeting actor"
-            );
-            // `unhealthy` conflates this with the Redis-store path below.
-            // The log record immediately preceding is what distinguishes
-            // them; see mc-incident-response.md Scenario 6 root cause 6.
-            return Ok(Response::new(reject(RejectionReason::Unhealthy)));
+            let reason = rejection_for_create_error(meeting_id, &assignment_id, &e);
+            return Ok(Response::new(reject(reason)));
         }
 
         // Store the hand-off. On failure the just-created meeting is REMOVED
@@ -415,7 +407,6 @@ impl MeetingControllerService for McAssignmentService {
             assignment_id = %assignment_id,
             "Accepted meeting assignment"
         );
-        self.current_meetings.fetch_add(1, Ordering::SeqCst);
         crate::observability::metrics::record_meeting_assignment("success", None);
         Ok(Response::new(AssignMeetingWithMhResponse {
             accepted: true,
@@ -497,6 +488,7 @@ fn reject(reason: RejectionReason) -> AssignMeetingWithMhResponse {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::errors::CapacityLimit;
 
     #[test]
     fn test_rejection_reason_values() {
@@ -537,184 +529,54 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_estimated_participants_per_meeting_constant() {
-        // Verify the constant is reasonable and documented
-        assert_eq!(ESTIMATED_PARTICIPANTS_PER_MEETING, 10);
-    }
-
-    /// Test helper to verify capacity check logic.
-    /// This uses a standalone function that mirrors can_accept_meeting logic
-    /// to avoid needing real Redis/Actor dependencies in unit tests.
-    fn check_capacity(
-        is_draining: bool,
-        current_meetings: u32,
-        max_meetings: u32,
-        current_participants: u32,
-        max_participants: u32,
-    ) -> Option<RejectionReason> {
-        // Check draining state first
-        if is_draining {
-            return Some(RejectionReason::Draining);
-        }
-
-        // Check meeting capacity
-        if current_meetings >= max_meetings {
-            return Some(RejectionReason::AtCapacity);
-        }
-
-        // Estimate participant headroom
-        if current_participants.saturating_add(ESTIMATED_PARTICIPANTS_PER_MEETING)
-            > max_participants
-        {
-            return Some(RejectionReason::AtCapacity);
-        }
-
-        None
+    fn assignment() -> AssignmentId {
+        AssignmentId::parse("6f9619ff-8b86-d011-b42d-00c04fc964ff").unwrap()
     }
 
     #[test]
-    fn test_capacity_check_when_draining() {
-        // Draining state should reject with Draining reason
-        assert_eq!(
-            check_capacity(true, 0, 100, 0, 1000),
-            Some(RejectionReason::Draining)
-        );
-
-        // Not draining with capacity available should accept
-        assert_eq!(check_capacity(false, 0, 100, 0, 1000), None);
-    }
-
-    #[test]
-    fn test_capacity_check_at_meeting_capacity() {
-        // At exact meeting capacity
-        assert_eq!(
-            check_capacity(false, 10, 10, 0, 1000),
-            Some(RejectionReason::AtCapacity)
-        );
-
-        // Over meeting capacity
-        assert_eq!(
-            check_capacity(false, 11, 10, 0, 1000),
-            Some(RejectionReason::AtCapacity)
-        );
-
-        // Below meeting capacity
-        assert_eq!(check_capacity(false, 9, 10, 0, 1000), None);
-
-        // At boundary (1 below max)
-        assert_eq!(check_capacity(false, 999, 1000, 0, 10000), None);
-    }
-
-    #[test]
-    fn test_capacity_check_at_participant_capacity() {
-        // With participant headroom
-        assert_eq!(check_capacity(false, 0, 100, 90, 100), None);
-
-        // At participant capacity (90 + 10 estimate = 100, which equals max)
-        assert_eq!(check_capacity(false, 0, 100, 90, 100), None);
-
-        // Over participant capacity (91 + 10 = 101 > 100)
-        assert_eq!(
-            check_capacity(false, 0, 100, 91, 100),
-            Some(RejectionReason::AtCapacity)
-        );
-
-        // Well over capacity
-        assert_eq!(
-            check_capacity(false, 0, 100, 100, 100),
-            Some(RejectionReason::AtCapacity)
-        );
-    }
-
-    #[test]
-    fn test_capacity_check_overflow_protection() {
-        // Test that saturating_add prevents overflow panics
-        // u32::MAX - 5 + 10 would overflow with regular add, but saturating_add caps at MAX
-        // MAX + 10 saturates to MAX, and MAX > MAX is false, so actually allows
-        // This is safe because in practice we'd never have u32::MAX participants
-
-        // Test with max_participants less than u32::MAX to verify actual overflow protection
-        assert_eq!(
-            check_capacity(false, 0, 100, u32::MAX - 5, u32::MAX - 1),
-            Some(RejectionReason::AtCapacity)
-        );
-
-        // Test extreme meeting capacity (u32::MAX meetings with max u32::MAX)
-        // This passes because u32::MAX >= u32::MAX is true
-        assert_eq!(
-            check_capacity(false, u32::MAX, u32::MAX, 0, u32::MAX),
-            Some(RejectionReason::AtCapacity)
-        );
-    }
-
-    #[test]
-    fn test_capacity_check_priority_draining_over_capacity() {
-        // Draining should take priority over capacity errors
-        assert_eq!(
-            check_capacity(true, 10, 10, 100, 100),
-            Some(RejectionReason::Draining)
-        );
-    }
-
-    #[test]
-    fn test_capacity_check_meeting_checked_before_participants() {
-        // Meeting capacity is checked before participant capacity
-        // (both at capacity, meeting check happens first)
-        assert_eq!(
-            check_capacity(false, 10, 10, 100, 100),
-            Some(RejectionReason::AtCapacity)
-        );
-    }
-
-    #[test]
-    fn test_capacity_edge_cases() {
-        // Zero max meetings - always at capacity
-        assert_eq!(
-            check_capacity(false, 0, 0, 0, 100),
-            Some(RejectionReason::AtCapacity)
-        );
-
-        // Zero max participants - at capacity if estimate would overflow
-        assert_eq!(
-            check_capacity(false, 0, 100, 0, 5),
-            Some(RejectionReason::AtCapacity)
-        );
-
-        // Exactly at threshold (current + estimate == max)
-        // 90 participants + 10 estimate = 100, which is NOT > 100, so should accept
-        assert_eq!(check_capacity(false, 0, 100, 90, 100), None);
-    }
-
-    fn assign_request(assignment_id: &str) -> AssignMeetingWithMhRequest {
-        AssignMeetingWithMhRequest {
-            meeting_id: "m-assign".to_string(),
-            mh_assignments: vec![MhAssignment {
-                mh_id: "mh-1".to_string(),
-                webtransport_endpoint: "https://mh-1:4434".to_string(),
-                grpc_endpoint: "http://mh-1:50053".to_string(),
-            }],
-            requesting_gc_id: "gc-1".to_string(),
-            assignment_id: assignment_id.to_string(),
-        }
-    }
-
-    /// The incarnation id is a GC contract field: empty, malformed and nil
-    /// are INVALID_REQUEST (no zero-means-any), checked before anything is
-    /// written; a valid one passes through as the parsed value.
-    #[test]
-    fn an_invalid_assignment_id_is_an_invalid_request() {
-        for bad in ["", "not-a-uuid", "00000000-0000-0000-0000-000000000000"] {
+    fn create_refusal_at_capacity_maps_to_at_capacity_for_both_limits() {
+        for limit in [CapacityLimit::Meetings, CapacityLimit::Participants] {
+            let e = McError::McCapacityExceeded(CapacityRefusal {
+                limit,
+                live: 2,
+                max: 2,
+            });
             assert_eq!(
-                validate_assign_request(&assign_request(bad)).err(),
-                Some(RejectionReason::InvalidRequest),
-                "{bad:?} must be refused"
+                rejection_for_create_error("m", &assignment(), &e),
+                RejectionReason::AtCapacity
             );
         }
-        let good = AssignmentId::new_v4();
-        let validated =
-            validate_assign_request(&assign_request(&good.to_string())).expect("valid request");
-        assert_eq!(validated.assignment_id, good);
-        assert_eq!(validated.stored.len(), 1);
+    }
+
+    #[test]
+    fn create_refusal_draining_maps_to_draining() {
+        assert_eq!(
+            rejection_for_create_error("m", &assignment(), &McError::Draining),
+            RejectionReason::Draining
+        );
+    }
+
+    #[test]
+    fn create_refusal_conflict_maps_to_unhealthy() {
+        assert_eq!(
+            rejection_for_create_error(
+                "m",
+                &assignment(),
+                &McError::Conflict("Meeting already exists".to_string())
+            ),
+            RejectionReason::Unhealthy
+        );
+    }
+
+    #[test]
+    fn create_refusal_other_failures_map_to_unhealthy() {
+        assert_eq!(
+            rejection_for_create_error(
+                "m",
+                &assignment(),
+                &McError::Internal("csprng".to_string())
+            ),
+            RejectionReason::Unhealthy
+        );
     }
 }

@@ -105,14 +105,18 @@ async fn accept_loop_emits_accepted_status_and_handshake_observation_on_happy_pa
     // Valid JWT + pre-registered meeting → handler completes the handshake,
     // promotes the connection, and holds it open. Observations:
     //   - `mh_webtransport_connections_total{status=accepted}` delta=1 (accept_loop)
-    //   - `mh_active_connections` gauge in `[1.0, 2.0]` while conn is live
-    //     (1 = expected value; 2.0 upper bound absorbs the timing race
-    //     between the accept-path set at server.rs:217 and the spawned
-    //     handler's fetch_sub+set at server.rs:200-202 on handler exit)
+    //   - `mh_active_connections` gauge EXACTLY 1.0 while conn is live (it
+    //     is published by delta from the gate's own live count, so there is
+    //     no set-ordering race to absorb)
     //   - `mh_webtransport_handshake_duration_seconds` at-least-one observation
+    //
+    // The snapshot is bound BEFORE the rig: the gauge's handle resolves when
+    // the server is built, and its construction-time 0 is the reference.
+    let snap = MetricAssertion::snapshot();
     let session_manager =
         SessionManagerHandle::new_for_tests(mh_test_utils::admission::never_binding());
     let rig = start_rig(session_manager.clone(), 2).await;
+    snap.gauge("mh_active_connections").assert_value(0.0);
 
     session_manager
         .register_meeting(
@@ -130,7 +134,6 @@ async fn accept_loop_emits_accepted_status_and_handshake_observation_on_happy_pa
         .await
         .expect("a test registration is below the registration cap");
 
-    let snap = MetricAssertion::snapshot();
     let token = mint_dial_token("meeting-accept-ok", "user-accept-ok", HANDLER_ID);
     let (_conn, _send, _recv) = connect_and_send_jwt(&rig.url, &token).await;
 
@@ -146,12 +149,66 @@ async fn accept_loop_emits_accepted_status_and_handshake_observation_on_happy_pa
     snap.counter("mh_webtransport_connections_total")
         .with_labels(&[("status", "accepted")])
         .assert_delta(1);
-    // Gauge in [1.0, 2.0] while conn is live. assert_value_in_range is the
-    // recommended shape for concurrently-updated gauges per the task brief
-    // (the set-from-accept and decrement-from-spawn races through
-    // fetch_sub+fetch_add on the atomic).
-    snap.gauge("mh_active_connections")
-        .assert_value_in_range(1.0..=2.0);
+    snap.gauge("mh_active_connections").assert_value(1.0);
+}
+
+/// The accept cap HOLDS and RECOVERS: at the cap a dial is refused (which also
+/// catches a slot dropped at spawn, e.g. `let _ = slot;`); the slot lives for
+/// the session and is released when its handler returns (here through its
+/// ERROR exit — a refused credential), after which a dial is admitted. The
+/// error exit did not leak before the fix either: the leaking paths were task
+/// cancel, abort and unwind, now covered by moving the slot into the task plus
+/// `LiveSlot`'s `Drop` (unit-tested in `crates/common`). The cap is the rig's
+/// config value.
+#[tokio::test(flavor = "current_thread")]
+async fn accept_cap_recovers_after_a_handler_error_exit() {
+    const CAP: usize = 1;
+    let snap = MetricAssertion::snapshot();
+    let session_manager =
+        SessionManagerHandle::new_for_tests(mh_test_utils::admission::never_binding());
+    let rig = start_rig(session_manager.clone(), CAP).await;
+    snap.gauge("mh_active_connections").assert_value(0.0);
+
+    // Dial #1 holds the only slot: connected, its handler waiting for the
+    // MhConnect frame.
+    let (_conn1, mut send1, _recv1) = test_common::wt_client::connect_and_open_bi(&rig.url).await;
+    rig.wait_held(1, Duration::from_secs(3)).await;
+    snap.gauge("mh_active_connections").assert_value(1.0);
+
+    // POSITIVE CONTROL: at the cap, dial #2 is refused.
+    let client = test_common::wt_client::build_client();
+    let _ = tokio::time::timeout(Duration::from_secs(3), client.connect(&rig.url)).await;
+    snap.counter("mh_webtransport_connections_total")
+        .with_labels(&[("status", "rejected")])
+        .assert_delta(1);
+
+    // Dial #1 leaves through the handler's ERROR exit: a correctly signed
+    // token for a meeting this handler does not hold.
+    let token = mint_dial_token("meeting-not-held", "user-1", HANDLER_ID);
+    write_mh_connect(&mut send1, &token)
+        .await
+        .expect("failed to write MhClientMessage frame");
+    rig.wait_idle(Duration::from_secs(3)).await;
+    snap.counter("mh_webtransport_connections_total")
+        .with_labels(&[("status", "error")])
+        .assert_delta(1);
+    snap.gauge("mh_active_connections").assert_value(0.0);
+
+    // Recovery: dial #3 is admitted and holds the slot again.
+    let (_conn3, _send3, _recv3) = test_common::wt_client::connect_and_open_bi(&rig.url).await;
+    rig.wait_held(1, Duration::from_secs(3)).await;
+    snap.gauge("mh_active_connections").assert_value(1.0);
+    snap.counter("mh_webtransport_connections_total")
+        .with_labels(&[("status", "accepted")])
+        .assert_delta(2);
+    snap.counter("mh_webtransport_connections_total")
+        .with_labels(&[("status", "rejected")])
+        .assert_delta(1);
+    // Not covered here: a server-token cancel releasing a session still
+    // waiting for its first frame. That is a real behaviour gap, not a rig
+    // limitation: the pre-auth phase has no deadline and does not watch the
+    // token (MC and MH alike) — docs/TODO.md §Media Path Obligations, "Pre-auth
+    // WebTransport slot hold".
 }
 
 #[tokio::test(flavor = "current_thread")]

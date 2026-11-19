@@ -5066,6 +5066,121 @@
       ],
       "title": "Host Readings Unavailable",
       "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "description": "Per-instance admission saturation: live meetings / MC_MAX_MEETINGS and live participants / MC_MAX_PARTICIPANTS (mc_*_active / mc_*_limit; the limits are the values the meeting controller enforces). At 1.0 on meetings, that MC refuses new assignments at_capacity and GC routes to another MC. The participant ratio UNDERSTATES proximity to refusal: admission also adds ESTIMATED_PARTICIPANTS_PER_MEETING (crates/mc-service/src/actors/admission.rs) for the new meeting. One full MC is normal (GC routes around it); an evenly full fleet is MCFleetAdmissionSaturation. See mc-incident-response.md Scenario 32.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.8
+              },
+              {
+                "color": "red",
+                "value": 0.95
+              }
+            ]
+          },
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 218
+      },
+      "id": 192,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "editorMode": "code",
+          "expr": "mc_meetings_active / on(instance) mc_meetings_limit",
+          "legendFormat": "meetings {{instance}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "editorMode": "code",
+          "expr": "mc_participants_active / on(instance) mc_participants_limit",
+          "legendFormat": "participants {{instance}}",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Admission saturation",
+      "type": "timeseries"
     }
   ],
   "refresh": "10s",

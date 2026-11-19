@@ -1278,6 +1278,19 @@ impl Config {
         }
     }
 
+    /// The admission ceilings — the ONE production construction of
+    /// [`crate::actors::AdmissionLimits`], from the required, bounded
+    /// `MC_MAX_MEETINGS` / `MC_MAX_PARTICIPANTS`. The meeting controller
+    /// enforces this value and `mc_meetings_limit` / `mc_participants_limit`
+    /// publish it.
+    #[must_use]
+    pub fn admission_limits(&self) -> crate::actors::AdmissionLimits {
+        crate::actors::AdmissionLimits {
+            max_meetings: self.max_meetings,
+            max_participants: self.max_participants,
+        }
+    }
+
     /// Build an [`OtelConfig`] iff OTel is enabled (R-55).
     ///
     /// Returns `Some` only when `otel_enabled` is `true`; `main.rs` gates the

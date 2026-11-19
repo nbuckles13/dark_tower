@@ -57,6 +57,7 @@ use crate::media_routing::{
 };
 use crate::media_signaling::{MediaKindLabel, SlotDemand, SourceMuteView};
 
+use common::observability::live_gauge::LiveSlot;
 use common::secret::SecretBox;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -720,6 +721,11 @@ struct Participant {
     /// Trust on first use — no `cnf` binding. Same-keyholder consistency only,
     /// never a verified identity (ADR-0036 §4).
     identity_public_key: Option<IdentityPublicKey>,
+    /// This participant's unit of the live participant count (GC heartbeat,
+    /// admission headroom, `mc_participants_active`). Held by the roster
+    /// entry, so leaving the roster any way (leave, grace expiry, the meeting
+    /// actor cancelled, dropped or unwound) releases it.
+    _live: LiveSlot,
 }
 
 impl Participant {
@@ -761,6 +767,10 @@ struct ManagedConnection {
     task_handle: JoinHandle<()>,
     /// Associated participant ID.
     participant_id: String,
+    /// This connection's unit of `mc_connections_active`. Held by the map
+    /// entry, so every removal (disconnect, health reap of a finished task,
+    /// shutdown drain, the actor dropping) releases it.
+    _live: LiveSlot,
 }
 
 /// The `MeetingActor` implementation.
@@ -1960,6 +1970,7 @@ impl MeetingActor {
                 handle: conn_handle.clone(),
                 task_handle: conn_task,
                 participant_id: participant_id.clone(),
+                _live: self.metrics.connection_slot(),
             },
         );
 
@@ -2000,6 +2011,7 @@ impl MeetingActor {
             is_host,
             sender_id,
             identity_public_key,
+            _live: self.controller_metrics.participant_slot(),
         };
 
         let participant_info = participant.to_info();
@@ -2008,9 +2020,6 @@ impl MeetingActor {
             .insert(participant_id.clone(), participant);
         self.correlation_to_participant
             .insert(correlation_id.clone(), participant_id.clone());
-
-        self.metrics.connection_created();
-        self.controller_metrics.increment_participants();
 
         // Get list of other participants
         let participants: Vec<ParticipantInfo> = self
@@ -2098,7 +2107,6 @@ impl MeetingActor {
         if let Some(conn) = self.connections.remove(connection_id) {
             // Wait briefly for task to complete
             let _ = tokio::time::timeout(Duration::from_millis(100), conn.task_handle).await;
-            self.metrics.connection_closed();
         }
 
         // Look up current participant status; if already gone (removed/left),
@@ -2209,8 +2217,9 @@ impl MeetingActor {
             conn_handle.cancel();
         }
 
-        // Decrement participant count for GC heartbeat reporting.
-        self.controller_metrics.decrement_participants();
+        // The participant's live-count slot (GC heartbeat, admission
+        // headroom) is released when `participant` drops at the end of this
+        // function.
 
         // Record the leave (bounded reason label) at the single choke-point.
         crate::observability::metrics::record_participant_leave(reason.label());
@@ -2550,6 +2559,7 @@ impl MeetingActor {
                 handle: conn_handle.clone(),
                 task_handle: conn_task,
                 participant_id: participant_id.clone(),
+                _live: self.metrics.connection_slot(),
             },
         );
 
@@ -2585,8 +2595,6 @@ impl MeetingActor {
         self.correlation_to_participant
             .insert(new_correlation_id.clone(), participant_id.clone());
         participant.correlation_id = new_correlation_id.clone();
-
-        self.metrics.connection_created();
 
         // Broadcast reconnection
         self.broadcast_update(

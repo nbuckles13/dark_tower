@@ -282,7 +282,7 @@ Three anchors for the Ownership Lens. Apply in order: sed-test first, then check
 - **Pattern**: `\bevent\b` → `event_type`, restricted to label keys on `mc_mh_notifications_received_total` + `mh_mc_notifications_total` and PromQL `sum by(event)` / `{{event}}` legend positions.
 - **Convention author**: observability (owns the metric-label taxonomy per ADR-0011) — Pattern B per ADR-0019.
 - **Guard coverage**: metric-labels + metric-name guards enforce every partial state.
-- **Cross-boundary hunks**: `crates/mh-service/src/observability/metrics.rs::set_active_connections` and the corresponding MH label panel in `infra/grafana/dashboards/mh-overview.json` — MC implementer touching MH surfaces.
+- **Cross-boundary hunks**: MH's `set_active_connections` (in `crates/mh-service/src/observability/metrics.rs` at the time; since renamed `active_connections_sink`) and the corresponding MH label panel in `infra/grafana/dashboards/mh-overview.json` — MC implementer touching MH surfaces.
 - **Required trailer** on the commit: `Approved-Cross-Boundary: media-handler label-taxonomy rename matches ADR-0011 canonical`. The reason clause (≥10 chars per ADR-0024 §6.7) names the authority (ADR-0011), not just the what.
 - **Classification**: **Minor-judgment** — cross-service ownership crosses into MH dashboards and alert semantics. The combination of **named convention author** + **full guard coverage** is what legitimizes Pattern B here; absent either, this would collapse to Domain-judgment (owner pulled into planning + review). **(A Minor-judgment edit like this is now review-only — no MH hunk-ACK trailer is required; the example is kept to illustrate the Pattern B vocabulary and the upgrade test. Only an upgrade to Domain-judgment re-involves the owner.)**
 

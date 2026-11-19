@@ -65,6 +65,9 @@ pub struct AcceptLoopRig {
     /// The generation registry the server's meetings render into — tests read
     /// it to prove "no new render" without sleeping.
     pub policy_generations: Arc<PolicyGenerations>,
+    /// The server's live accepted-session count (the `max_connections` gate's
+    /// count) — tests wait on it instead of sleeping.
+    pub active_connections: Arc<::common::observability::live_gauge::LiveGauge>,
     /// Cancellation token wired into the accept loop.
     cancel_token: CancellationToken,
     /// Handle for the spawned accept-loop task.
@@ -169,6 +172,7 @@ impl AcceptLoopRig {
             .local_addr()
             .expect("endpoint local_addr() must be available after bind()");
         let url = format!("https://127.0.0.1:{}", addr.port());
+        let active_connections = server.active_connection_count();
 
         let accept_loop_handle = tokio::spawn(async move {
             server.accept_loop(endpoint).await;
@@ -182,6 +186,7 @@ impl AcceptLoopRig {
             addr,
             controller_handle,
             policy_generations,
+            active_connections,
             cancel_token,
             accept_loop_handle: Some(accept_loop_handle),
             _tempdir: tempdir,

@@ -914,43 +914,42 @@ async fn test_gc_client_heartbeat_intervals_from_gc() {
 // ControllerMetrics Tests
 // ============================================================================
 
-#[tokio::test]
-async fn test_controller_metrics_concurrent_updates() {
+/// The heartbeat counts are live slots: concurrent holders on different tasks
+/// sum exactly, and every released slot leaves the count (no drift).
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn test_controller_metrics_concurrent_slots() {
     let metrics = ControllerMetrics::new();
 
-    // Spawn multiple tasks updating concurrently
-    let metrics_clone1 = Arc::clone(&metrics);
-    let metrics_clone2 = Arc::clone(&metrics);
-    let metrics_clone3 = Arc::clone(&metrics);
-
+    let m1 = Arc::clone(&metrics);
     let h1 = tokio::spawn(async move {
-        for _ in 0..100 {
-            metrics_clone1.increment_meetings();
-            metrics_clone1.increment_participants();
-        }
+        (0..100)
+            .map(|_| (m1.meeting_slot(), m1.participant_slot()))
+            .collect::<Vec<_>>()
     });
-
+    let m2 = Arc::clone(&metrics);
     let h2 = tokio::spawn(async move {
         for _ in 0..50 {
-            metrics_clone2.increment_meetings();
-            metrics_clone2.decrement_meetings();
+            let slot = m2.meeting_slot();
+            drop(slot);
         }
     });
+    let m3 = Arc::clone(&metrics);
+    let h3 =
+        tokio::spawn(async move { (0..100).map(|_| m3.participant_slot()).collect::<Vec<_>>() });
 
-    let h3 = tokio::spawn(async move {
-        for _ in 0..100 {
-            metrics_clone3.increment_participants();
-        }
-    });
-
-    h1.await.unwrap();
+    let held1 = h1.await.unwrap();
     h2.await.unwrap();
-    h3.await.unwrap();
+    let held3 = h3.await.unwrap();
 
-    // h1 added 100 meetings, h2 added/removed 50 (net 0) = 100 meetings
-    assert_eq!(metrics.meetings(), 100);
-    // h1 added 100 participants, h3 added 100 = 200 participants
-    assert_eq!(metrics.participants(), 200);
+    // h1 holds 100 meetings, h2 took and released 50 = 100 meetings.
+    assert_eq!(metrics.snapshot().meetings, 100);
+    // h1 holds 100 participants, h3 holds 100 = 200 participants.
+    assert_eq!(metrics.snapshot().participants, 200);
+
+    drop(held1);
+    drop(held3);
+    let snapshot = metrics.snapshot();
+    assert_eq!((snapshot.meetings, snapshot.participants), (0, 0));
 }
 
 // ============================================================================

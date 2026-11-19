@@ -531,11 +531,14 @@ async fn a_never_connected_meeting_ends_within_its_join_window_through_the_empty
         .spawn()
         .await;
     let timers = join_window_timers();
+    // Bound BEFORE the stack: the live meeting gauge is delta-published from
+    // a handle resolved when the controller's metrics are built.
+    let snap = MetricAssertion::snapshot();
     let (stack, rig, notifier) = stack_with_timers("join-window-end", timers).await;
+    snap.gauge("mc_meetings_active").assert_value(0.0);
     // The config echo the main.rs wiring publishes from the SAME value this
     // stack's controller hands every meeting actor (what the actor then
     // enforces is asserted below: never before its window).
-    let snap = MetricAssertion::snapshot();
     mc_service::observability::metrics::set_meeting_timers(timers);
     snap.gauge("mc_meeting_join_window_seconds")
         .assert_value(TEST_JOIN_WINDOW.as_secs_f64());

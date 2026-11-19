@@ -98,6 +98,7 @@ rate(mh_token_refresh_total{status="error"}[5m])
 - **Description**: Number of active WebTransport connections on this MH instance
 - **Labels**: None
 - **Usage**: Monitor connection load and capacity utilization
+- **Same count as the accept gate**: it is the count the `MH_MAX_CONNECTIONS` gate reads, released when the handler task ends, including panic and abort (a `LiveGauge` slot moved into the task; published by delta, zero-initialised at boot). Before, the decrement sat after the handler's await, so an unwinding handler leaked both the gauge and a gate slot.
 - **Dashboard**: MH Overview - Active Connections gauge
 
 ### `mh_webtransport_connections_total`

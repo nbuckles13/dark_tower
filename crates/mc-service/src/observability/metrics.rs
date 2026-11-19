@@ -28,6 +28,7 @@ use crate::media_signaling::{
     SlotViewEmission, UnmuteRequestOutcome, WithdrawalReason,
 };
 use crate::system_info::{Reading, ReadingUnavailable};
+use common::observability::live_gauge::DeltaHook;
 use metrics::{counter, gauge, histogram};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use std::time::Duration;
@@ -185,32 +186,60 @@ fn configured_prometheus_builder(
 // Connection & Meeting Metrics (Gauges)
 // ============================================================================
 
-/// Set the number of active WebTransport connections.
+/// The publish hook for the live WebTransport connection count.
 ///
 /// Metric: `mc_connections_active`
 /// Labels: none
 ///
-/// This is updated by the actor system when connections are established/closed.
-pub fn set_connections_active(count: u64) {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "connection counts are far below 2^53; no precision loss in practice"
-    )]
-    gauge!("mc_connections_active").set(count as f64);
+/// Delta-published (`LiveGauge` hook protocol, `crates/common`): `+1`/`-1`
+/// commute, so racing slots cannot leave the gauge stale; the construction
+/// `+0` registers the series at 0 from boot. Build ONCE, at boot
+/// (`ActorMetrics::new`): a delta-published gauge sums every `LiveGauge`
+/// publishing to it, so a second instance would diverge from the count the
+/// actors hold.
+pub fn connections_active_sink() -> DeltaHook {
+    let gauge = gauge!("mc_connections_active");
+    Box::new(move |delta| gauge.increment(f64::from(delta)))
 }
 
-/// Set the number of active meetings.
+/// The publish hook for the live meeting count: the SAME count MC reports to
+/// GC in heartbeats and enforces `MC_MAX_MEETINGS` against.
 ///
 /// Metric: `mc_meetings_active`
 /// Labels: none
 ///
-/// This is updated by the actor system when meetings are created/removed.
-pub fn set_meetings_active(count: u64) {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "meeting counts are far below 2^53; no precision loss in practice"
-    )]
-    gauge!("mc_meetings_active").set(count as f64);
+/// Build ONCE, at boot (`ControllerMetrics::new`); see
+/// [`connections_active_sink`].
+pub fn meetings_active_sink() -> DeltaHook {
+    let gauge = gauge!("mc_meetings_active");
+    Box::new(move |delta| gauge.increment(f64::from(delta)))
+}
+
+/// The publish hook for the live participant count: the SAME count MC reports
+/// to GC in heartbeats and estimates `MC_MAX_PARTICIPANTS` headroom against.
+///
+/// Metric: `mc_participants_active`
+/// Labels: none
+///
+/// Build ONCE, at boot (`ControllerMetrics::new`); see
+/// [`connections_active_sink`].
+pub fn participants_active_sink() -> DeltaHook {
+    let gauge = gauge!("mc_participants_active");
+    Box::new(move |delta| gauge.increment(f64::from(delta)))
+}
+
+/// Publish the admission caps MC enforces.
+///
+/// Metrics: `mc_meetings_limit`, `mc_participants_limit` (no labels,
+/// cardinality 1 each)
+///
+/// A CONFIG ECHO set once at boot from the SAME `AdmissionLimits` the meeting
+/// controller enforces (`Config::admission_limits`), so published and
+/// enforced cannot drift. The saturation panel and `MCFleetAdmissionSaturation`
+/// divide the `*_active` gauges by these.
+pub fn set_admission_limits(limits: crate::actors::AdmissionLimits) {
+    gauge!("mc_meetings_limit").set(f64::from(limits.max_meetings));
+    gauge!("mc_participants_limit").set(f64::from(limits.max_participants));
 }
 
 // ============================================================================
@@ -3461,7 +3490,11 @@ mod tests {
             McError::MeetingNotFound(String::new()),
             McError::ParticipantNotFound(String::new()),
             McError::MeetingCapacityExceeded(String::new()),
-            McError::McCapacityExceeded,
+            McError::McCapacityExceeded(crate::errors::CapacityRefusal {
+                limit: crate::errors::CapacityLimit::Meetings,
+                live: 0,
+                max: 0,
+            }),
             McError::Draining,
             McError::Migrating {
                 new_mc_endpoint: String::new(),
@@ -3509,7 +3542,7 @@ mod tests {
                 McError::JwtValidation(_)
                 | McError::Internal(_)
                 | McError::MeetingNotFound(_)
-                | McError::McCapacityExceeded
+                | McError::McCapacityExceeded(_)
                 | McError::MeetingCapacityExceeded(_)
                 | McError::IdentityKeyInvalid
                 | McError::HeaderVersionUnsupported
@@ -3657,22 +3690,43 @@ mod tests {
     //
     // Per ADR-0002: These tests do not panic on missing recorder.
 
+    /// The three live-count sinks: zero-init at construction, then exact
+    /// deltas. Absolute values, gauges built after the recorder is bound.
     #[test]
-    fn test_set_connections_active() {
-        // Test with various connection counts
-        set_connections_active(0);
-        set_connections_active(1);
-        set_connections_active(100);
-        set_connections_active(10_000);
+    fn live_count_sinks_zero_init_then_move_by_delta() {
+        use common::observability::live_gauge::LiveGauge;
+        let snap = MetricAssertion::snapshot();
+        let meetings = LiveGauge::new(Some(meetings_active_sink()));
+        let participants = LiveGauge::new(Some(participants_active_sink()));
+        let connections = LiveGauge::new(Some(connections_active_sink()));
+        snap.gauge("mc_meetings_active").assert_value(0.0);
+        snap.gauge("mc_participants_active").assert_value(0.0);
+        snap.gauge("mc_connections_active").assert_value(0.0);
+
+        let m: Vec<_> = (0..3).map(|_| meetings.slot()).collect();
+        let p: Vec<_> = (0..5).map(|_| participants.slot()).collect();
+        let c = connections.slot();
+        snap.gauge("mc_meetings_active").assert_value(3.0);
+        snap.gauge("mc_participants_active").assert_value(5.0);
+        snap.gauge("mc_connections_active").assert_value(1.0);
+
+        drop(m);
+        drop(p);
+        drop(c);
+        snap.gauge("mc_meetings_active").assert_value(0.0);
+        snap.gauge("mc_participants_active").assert_value(0.0);
+        snap.gauge("mc_connections_active").assert_value(0.0);
     }
 
     #[test]
-    fn test_set_meetings_active() {
-        // Test with various meeting counts
-        set_meetings_active(0);
-        set_meetings_active(1);
-        set_meetings_active(50);
-        set_meetings_active(1000);
+    fn admission_limits_are_published_as_configured() {
+        let snap = MetricAssertion::snapshot();
+        set_admission_limits(crate::actors::AdmissionLimits {
+            max_meetings: 7,
+            max_participants: 70,
+        });
+        snap.gauge("mc_meetings_limit").assert_value(7.0);
+        snap.gauge("mc_participants_limit").assert_value(70.0);
     }
 
     #[test]
@@ -4355,14 +4409,10 @@ mod tests {
     fn metrics_module_emits_actor_system_cluster() {
         let snap = MetricAssertion::snapshot();
 
-        set_meetings_active(7);
-        set_connections_active(13);
         set_actor_mailbox_depth("meeting", 42);
         record_actor_panic("controller");
         record_message_dropped("participant");
 
-        snap.gauge("mc_meetings_active").assert_value(7.0);
-        snap.gauge("mc_connections_active").assert_value(13.0);
         snap.gauge("mc_actor_mailbox_depth")
             .with_labels(&[("actor_type", "meeting")])
             .assert_value(42.0);
@@ -4564,10 +4614,10 @@ mod tests {
 
         // Required metrics per ADR-0023 Section 11:
         // 1. mc_connections_active (gauge)
-        set_connections_active(0);
+        let _ = connections_active_sink();
 
         // 2. mc_meetings_active (gauge)
-        set_meetings_active(0);
+        let _ = meetings_active_sink();
 
         // 3. mc_actor_mailbox_depth (gauge with actor_type label)
         set_actor_mailbox_depth("controller", 0);

@@ -756,6 +756,11 @@ pub struct TestStackHandles {
     pub mh_reg_client: Arc<MockMhRegistrationClient>,
     pub mock_server: MockServer,
     pub keypair: TestKeypair,
+    /// The live meeting/participant counts the controller holds (THE GC
+    /// heartbeat read path is `controller_metrics.snapshot()`).
+    pub controller_metrics: Arc<ControllerMetrics>,
+    /// The live connection count.
+    pub actor_metrics: Arc<ActorMetrics>,
 }
 
 /// Builds the wiremock-JWKS + `McJwtValidator` + actor-handle + mock-stores
@@ -796,6 +801,25 @@ pub async fn build_test_stack_with_timers(
     meeting_ended: Arc<dyn mc_service::actors::controller::MeetingEndedNotifier>,
     timers: mc_service::actors::MeetingTimers,
 ) -> TestStackHandles {
+    build_test_stack_with_limits(
+        keypair_label,
+        meeting_ended,
+        timers,
+        mc_service::actors::AdmissionLimits::unbounded(),
+    )
+    .await
+}
+
+/// THE helper for tests that need explicit admission ceilings: the
+/// controller enforces `limits` exactly as `main.rs` hands it
+/// `Config::admission_limits()`. Bind any `MetricAssertion` snapshot BEFORE
+/// calling this: the live-count gauges' handles resolve here.
+pub async fn build_test_stack_with_limits(
+    keypair_label: &str,
+    meeting_ended: Arc<dyn mc_service::actors::controller::MeetingEndedNotifier>,
+    timers: mc_service::actors::MeetingTimers,
+    limits: mc_service::actors::AdmissionLimits,
+) -> TestStackHandles {
     let mock_server = MockServer::start().await;
     let keypair = TestKeypair::new(42, keypair_label);
     let jwks_url = mount_jwks_mock(&mock_server, &keypair).await;
@@ -808,13 +832,14 @@ pub async fn build_test_stack_with_timers(
     let controller_metrics = ControllerMetrics::new();
     let controller_handle = Arc::new(MeetingControllerActorHandle::with_meeting_ended_notifier(
         "mc-test".to_string(),
-        metrics,
-        controller_metrics,
+        Arc::clone(&metrics),
+        Arc::clone(&controller_metrics),
         master_secret,
         Arc::new(PolicyGenerations::new()),
         mc_test_utils::kek::kek_lifecycle(),
         meeting_ended,
         timers,
+        limits,
     ));
 
     let handoffs = Arc::new(SeededHandoffs::new());
@@ -831,6 +856,8 @@ pub async fn build_test_stack_with_timers(
         mh_reg_client,
         mock_server,
         keypair,
+        controller_metrics,
+        actor_metrics: metrics,
     }
 }
 

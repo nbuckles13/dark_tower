@@ -438,6 +438,13 @@ kubectl logs -n dark-tower -l app=mc-service --tail=100 | grep -i "reject\|capac
 ```bash
 # Scenario A: No Healthy MCs (all at_capacity or unhealthy)
 # MC has NO horizontal-scale option, so "scale up MC" is not an available move.
+# at_capacity is a LIVE concurrency limit (since the MC live-meeting admission
+# fix; before it, a lifetime total). First check: mc_meetings_active against
+# mc_meetings_limit per MC (MC Overview "Admission saturation"), and that
+# meeting_controllers.current_meetings here tracks mc_meetings_active -- before
+# that fix every MC heartbeat reported 0 meetings, so GC's load-ratio placement
+# and its current_meetings < max_meetings filter were blind; they work now.
+# See docs/runbooks/mc-incident-response.md Scenario 32.
 # If the MCs are UNHEALTHY, fix them (see docs/runbooks/mc-incident-response.md).
 # If they are genuinely AT CAPACITY, the levers are: raise MC_MAX_MEETINGS /
 # MC_MAX_PARTICIPANTS (ConfigMap edit + roll), or add an mc-2 instance (manifest

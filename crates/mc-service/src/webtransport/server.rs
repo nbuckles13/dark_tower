@@ -16,7 +16,7 @@ use crate::media_routing::PolicyGenerations;
 use crate::media_signaling::MediaKindLabel;
 use crate::observability::metrics;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use common::observability::live_gauge::LiveGauge;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -66,8 +66,10 @@ pub struct WebTransportServer {
     /// Bounds crash/network-loss departure detection; a keep-alive interval is
     /// derived from it so healthy-but-quiet connections are never idle-timed-out.
     quic_max_idle_timeout: Duration,
-    /// Active connection count.
-    active_connections: Arc<AtomicUsize>,
+    /// Live accepted-session count: THE count the `max_connections` gate
+    /// reads. Each accepted session's task holds a slot (unpublished: the
+    /// published connection gauge is the meeting actors' `mc_connections_active`).
+    active_connections: Arc<LiveGauge>,
     /// Cancellation token for graceful shutdown.
     cancel_token: CancellationToken,
 }
@@ -166,9 +168,19 @@ impl WebTransportServer {
             client_media_config,
             max_connections,
             quic_max_idle_timeout,
-            active_connections: Arc::new(AtomicUsize::new(0)),
+            active_connections: LiveGauge::new(None),
             cancel_token,
         }
+    }
+
+    /// The live count of sessions this server is holding — the same count the
+    /// `max_connections` gate reads. A session's slot is released (after its
+    /// `status` outcome is recorded, in the same synchronous block) only when
+    /// its handler task ends. Read-only; exposed so a test can wait for a
+    /// handler to finish.
+    #[must_use]
+    pub fn active_connection_count(&self) -> Arc<LiveGauge> {
+        Arc::clone(&self.active_connections)
     }
 
     /// Load TLS identity and bind the QUIC/HTTP3 endpoint.
@@ -279,7 +291,10 @@ impl WebTransportServer {
                     let incoming_session = incoming;
 
                     // Capacity check: reject before allocating handler resources
-                    let current = self.active_connections.load(Ordering::Relaxed);
+                    // The accept loop is the ONLY slot taker and concurrent
+                    // releases only lower the count, so check-then-slot is
+                    // race-free (the check can only be conservative).
+                    let current = usize::try_from(self.active_connections.get()).unwrap_or(usize::MAX);
                     if current >= self.max_connections {
                         warn!(
                             target: "mc.webtransport",
@@ -292,9 +307,10 @@ impl WebTransportServer {
                         continue;
                     }
 
-                    self.active_connections.fetch_add(1, Ordering::Relaxed);
+                    // Taken here, MOVED into the task below: released when the
+                    // task ends however it ends (return, error, cancel, unwind).
+                    let slot = self.active_connections.slot();
                     metrics::record_webtransport_connection("accepted");
-                    let active_connections = Arc::clone(&self.active_connections);
                     let controller_handle = Arc::clone(&self.controller_handle);
                     let jwt_validator = Arc::clone(&self.jwt_validator);
                     let media_deps = Arc::clone(&self.media_deps);
@@ -302,6 +318,12 @@ impl WebTransportServer {
                     let connection_token = self.cancel_token.child_token();
 
                     tokio::spawn(async move {
+                        // Binding the slot BY NAME is what moves it into this
+                        // task: an `async move` block captures only what it
+                        // mentions, and `let _ = slot;` would drop it at once
+                        // (the cap would never hold). It drops at the end of
+                        // this block, after the status outcome is recorded.
+                        let _slot = slot;
                         let result = connection::handle_connection(
                             incoming_session,
                             controller_handle,
@@ -311,8 +333,6 @@ impl WebTransportServer {
                             connection_token,
                         )
                         .await;
-
-                        active_connections.fetch_sub(1, Ordering::Relaxed);
 
                         // INVARIANT (task #64): `status="error"` counts connection
                         // ESTABLISHMENT failures only. `handle_connection` returns

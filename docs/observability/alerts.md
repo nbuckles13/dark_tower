@@ -971,6 +971,33 @@ sum(mc_connections_active) < 1 and sum(mc_meetings_active) > 0
 
 **Why `for: 17m`**: a meeting with zero connections is LEGAL for up to its join window. `for:` must outlast the largest legal window plus `LIFETIME_TICK`, and the unit test `meeting_timers::tests::low_connection_alert_outlasts_every_legal_join_window` pins that against the same ceiling `config.rs` enforces. **The `for:` is pinned to the legal CEILING (`MAX_JOIN_WINDOW`, the derived ~975 s), NOT the configured value** (`MC_MEETING_JOIN_WINDOW_SECONDS`, live value on `mc_meeting_join_window_seconds`): raising it anywhere up to that ceiling never needs an alert change. At a production window far below the ceiling it is therefore deliberately conservative — a leak is detected after the full `for:` (17 minutes), not after about one configured window. A deliberate trade-off, not an oversight: Prometheus cannot read the configured value, so deriving `for:` from it is not possible, and the ceiling pin is the single source of truth. **This rule is no longer the reachability detector.** A total MC-ingress outage is `MCJoinsNotReachingMC` (about 7 minutes, 5m window + 2m `for`, from outage start). If both fire, `MCJoinsNotReachingMC` is the root cause.
 
+### Warning Alerts (Admission Capacity)
+
+Added by the live-meeting admission devloop (2026-11-19): admission is a CONCURRENCY limit on live meetings and participants (before, a lifetime meeting counter), and the caps MC enforces are published as `mc_meetings_limit` / `mc_participants_limit`. Replaces `MCCapacityWarning`, which compared against a hardcoded 80 meetings.
+
+#### MCFleetAdmissionSaturation
+
+**Severity**: Warning
+**Condition**: Fleet-wide live meetings or participants above 80% of the configured admission caps for 10 minutes
+**Impact**: None yet. New meetings are refused `at_capacity` once EVERY MC is full; one full MC is normal (GC routes to another).
+**Runbook**: [Scenario 32: Capacity Saturation](../runbooks/mc-incident-response.md#scenario-32-capacity-saturation)
+
+**PromQL**:
+```promql
+(sum(mc_meetings_active) / sum(mc_meetings_limit) > 0.8)
+or
+(sum(mc_participants_active) / sum(mc_participants_limit) > 0.8)
+```
+`for: 10m`
+
+**Why this shape**:
+- Fleet-level on purpose: a single full MC refuses and GC places elsewhere, so only the fleet sum predicts user-visible refusals. The per-instance breakdown (`mc_meetings_active / on(instance) mc_meetings_limit`, same for participants; MC Overview "Admission saturation") separates an evenly full fleet (load) from one hot MC (GC placement).
+- Denominators are the caps the controllers enforce (config echoes from the same `AdmissionLimits` value), never a hardcoded figure.
+- The participant ratio understates proximity to refusal: admission also adds `ESTIMATED_PARTICIPANTS_PER_MEETING` (`crates/mc-service/src/actors/admission.rs`) for the new meeting.
+- All four series are zero-initialised at boot. **Skew**: rules ship with the Prometheus config, not the MC image; with an MC image older than this fix there is no `mc_*_limit` series and the rule is inert (silence is not health).
+
+**Response**: Scenario 32. Levers: raise `MC_MAX_MEETINGS` / `MC_MAX_PARTICIPANTS` via `config.env` after checking pod CPU/memory headroom, or add an mc-N instance. MC does not scale by replicas.
+
 ### Warning Alerts (Media Signalling)
 
 #### MCMediaSendDirectiveFailures

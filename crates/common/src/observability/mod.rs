@@ -6,6 +6,10 @@
 //! - [`labels`] — metric/log label vocabulary emitted by more than one
 //!   service, so a label key's spelling and its permitted value set have one
 //!   home rather than one per emitter.
+//! - [`live_gauge`] — RAII live counts (`LiveGauge` / `LiveSlot`): a count
+//!   held by the counted entity itself, so every exit path (removal, drain,
+//!   cancellation, unwind) releases it. Service-agnostic: the publish hook is
+//!   a closure the service builds from its own pre-resolved metric handle.
 //! - [`otel`] — OpenTelemetry SDK init helper (R-54). Each service calls
 //!   `init_otel` from its `main.rs` to wire OTLP-gRPC export, the W3C
 //!   trace-context propagator, sampling, and resource attributes.
@@ -22,6 +26,7 @@
 //!   facade through this crate.
 
 pub mod labels;
+pub mod live_gauge;
 pub mod otel;
 pub mod otel_grpc;
 pub mod otel_http;
