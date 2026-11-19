@@ -44,6 +44,10 @@ struct MockRedisInner {
     sessions: HashMap<String, SessionState>,
     /// Used nonces (for replay prevention)
     used_nonces: HashMap<String, bool>,
+    /// MH hand-offs stored through `HandoffStore`, per meeting.
+    handoffs: HashMap<String, Vec<mc_service::redis::MhEndpointInfo>>,
+    /// How many upcoming `HandoffStore` writes fail (scripted Redis outage).
+    failing_handoff_stores: u32,
 }
 
 /// Session binding state stored in Redis.
@@ -210,6 +214,48 @@ impl MockRedis {
         inner.fencing_generations.clear();
         inner.sessions.clear();
         inner.used_nonces.clear();
+    }
+}
+
+impl MockRedis {
+    /// Make the next `n` hand-off stores fail as a Redis outage would
+    /// (`McError::Redis`), so the assign handler's store-failure path can be
+    /// driven without a live Redis.
+    pub fn fail_next_handoff_stores(&self, n: u32) {
+        self.inner.lock().unwrap().failing_handoff_stores = n;
+    }
+
+    /// The hand-off stored for `meeting_id`, if any.
+    #[must_use]
+    pub fn stored_handoff(
+        &self,
+        meeting_id: &str,
+    ) -> Option<Vec<mc_service::redis::MhEndpointInfo>> {
+        self.inner.lock().unwrap().handoffs.get(meeting_id).cloned()
+    }
+}
+
+/// The in-memory stand-in for the assign handler's hand-off store (the
+/// production impl is `FencedRedisClient`). Lives here, never in production
+/// code.
+#[tonic::async_trait]
+impl mc_service::grpc::mc_service::HandoffStore for MockRedis {
+    async fn store_mh_assignment(
+        &self,
+        meeting_id: &str,
+        handlers: &[mc_service::redis::MhEndpointInfo],
+    ) -> Result<(), mc_service::errors::McError> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.failing_handoff_stores > 0 {
+            inner.failing_handoff_stores -= 1;
+            return Err(mc_service::errors::McError::Redis(
+                "scripted outage (MockRedis)".to_string(),
+            ));
+        }
+        inner
+            .handoffs
+            .insert(meeting_id.to_string(), handlers.to_vec());
+        Ok(())
     }
 }
 

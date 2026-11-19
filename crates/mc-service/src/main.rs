@@ -351,6 +351,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let meeting_timers = config.meeting_timers();
     mc_service::observability::metrics::set_meeting_timers(meeting_timers);
 
+    // The admission ceilings, built ONCE: the controller enforces this value
+    // and the two limit gauges publish it (the saturation panel and alert
+    // divide `mc_*_active` by them).
+    let admission_limits = config.admission_limits();
+    mc_service::observability::metrics::set_admission_limits(admission_limits);
+
     // Meeting-ended notifications to GC (ADR-0010 §3). The controller queues
     // one per meeting that ended AND whose handlers are released; the GC task
     // below drains them once the GC client exists. See `MeetingEndedQueue`.
@@ -365,6 +371,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&kek_lifecycle),
         Arc::new(meeting_ended_queue),
         meeting_timers,
+        admission_limits,
     ));
     info!("Actor system initialized");
 
@@ -444,10 +451,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mc_assignment_service = McAssignmentService::new(
         Arc::clone(&controller_handle),
-        Arc::clone(&redis_client),
+        Arc::clone(&redis_client) as Arc<dyn mc_service::grpc::mc_service::HandoffStore>,
         config.mc_id.clone(),
-        config.max_meetings,
-        config.max_participants,
     );
 
     // Create MediaCoordinationService for MH→MC notifications (R-15)

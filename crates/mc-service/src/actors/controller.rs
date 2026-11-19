@@ -20,6 +20,7 @@ use crate::errors::McError;
 use crate::media_routing::PolicyGenerations;
 use common::meeting_lifecycle::AssignmentId;
 
+use super::admission::{admission, AdmissionLimits};
 use super::meeting::{MeetingActor, MeetingActorHandle, MeetingWiring};
 use super::meeting_media::{HandlerCensus, HandlerlessCensus, MutedSourceCensus};
 use super::meeting_timers::MeetingTimers;
@@ -29,6 +30,7 @@ use super::messages::{
 };
 use super::metrics::{ActorMetrics, ActorType, ControllerMetrics, MailboxMonitor};
 
+use common::observability::live_gauge::LiveSlot;
 use common::secret::{ExposeSecret, SecretBox};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -123,6 +125,7 @@ impl MeetingControllerActorHandle {
             kek_lifecycle,
             Arc::new(NoMeetingEndedNotifier),
             MeetingTimers::for_tests(),
+            super::admission::AdmissionLimits::unbounded(),
         )
     }
 
@@ -131,7 +134,7 @@ impl MeetingControllerActorHandle {
     #[must_use]
     #[expect(
         clippy::too_many_arguments,
-        reason = "new()'s tuple plus the two production-only inputs (GC notifier, configured meeting timers); one constructor keeps tests and main on the same path"
+        reason = "new()'s tuple plus the production-only inputs (GC notifier, configured meeting timers, admission limits); one constructor keeps tests and main on the same path"
     )]
     pub fn with_meeting_ended_notifier(
         mc_id: String,
@@ -142,6 +145,7 @@ impl MeetingControllerActorHandle {
         kek_lifecycle: Arc<crate::media_admission::KekLifecycle>,
         meeting_ended: Arc<dyn MeetingEndedNotifier>,
         timers: MeetingTimers,
+        limits: AdmissionLimits,
     ) -> Self {
         let (sender, receiver) = mpsc::channel(CONTROLLER_CHANNEL_BUFFER);
         let cancel_token = CancellationToken::new();
@@ -156,6 +160,7 @@ impl MeetingControllerActorHandle {
             policy_generations,
             kek_lifecycle,
             timers,
+            limits,
         );
         actor.meeting_ended = meeting_ended;
         let teardowns = Arc::clone(&actor.teardowns);
@@ -197,10 +202,22 @@ impl MeetingControllerActorHandle {
                 respond_to: tx,
             })
             .await
-            .map_err(|e| McError::Internal(format!("channel send failed: {e}")))?;
+            .map_err(|e| self.create_unanswered(format!("channel send failed: {e}")))?;
 
         rx.await
-            .map_err(|e| McError::Internal(format!("response receive failed: {e}")))?
+            .map_err(|e| self.create_unanswered(format!("response receive failed: {e}")))?
+    }
+
+    /// A create the controller could not answer. After a shutdown (the root
+    /// token is cancelled only by a shutdown or an explicit cancel) that is
+    /// `Draining`, which GC reads as "try another MC, this one is leaving";
+    /// otherwise the controller died, which is `Internal`.
+    fn create_unanswered(&self, detail: String) -> McError {
+        if self.cancel_token.is_cancelled() {
+            McError::Draining
+        } else {
+            McError::Internal(detail)
+        }
     }
 
     /// Create a meeting with test-only construction overrides — the sender-id
@@ -390,6 +407,11 @@ struct ManagedMeeting {
     created_at: i64,
     /// The incarnation GC assigned; echoed in the end notify (the fence).
     assignment_id: AssignmentId,
+    /// This meeting's unit of the live meeting count (`mc_meetings_active`,
+    /// the GC heartbeat count). Held by the map entry, so EVERY way the entry
+    /// leaves the map (remove, reap, drain, the controller dropping) releases
+    /// it: the count is map membership, it cannot drift.
+    _live: LiveSlot,
 }
 
 /// The `MeetingControllerActor` implementation.
@@ -402,8 +424,12 @@ pub struct MeetingControllerActor {
     receiver: mpsc::Receiver<ControllerMessage>,
     /// Cancellation token (root).
     cancel_token: CancellationToken,
-    /// Managed meetings by ID.
+    /// Managed meetings by ID. THE live meeting set: admission compares its
+    /// `len()`, and each entry's slot makes the published/heartbeat count equal
+    /// it by construction.
     meetings: HashMap<String, ManagedMeeting>,
+    /// The admission ceilings (`Config::admission_limits` in production).
+    limits: AdmissionLimits,
     /// Whether the controller is accepting new meetings.
     accepting_new: bool,
     /// Shared actor metrics.
@@ -541,6 +567,7 @@ impl MeetingControllerActor {
         policy_generations: Arc<PolicyGenerations>,
         kek_lifecycle: Arc<crate::media_admission::KekLifecycle>,
         timers: MeetingTimers,
+        limits: AdmissionLimits,
     ) -> Self {
         let mailbox = MailboxMonitor::new(ActorType::Controller, &mc_id);
         let (lifecycle_tx, lifecycle_rx) = mpsc::unbounded_channel();
@@ -550,6 +577,7 @@ impl MeetingControllerActor {
             receiver,
             cancel_token,
             meetings: HashMap::new(),
+            limits,
             accepting_new: true,
             metrics,
             controller_metrics,
@@ -829,6 +857,17 @@ impl MeetingControllerActor {
             return Err(McError::Conflict("Meeting already exists".to_string()));
         }
 
+        // Admission (ADR-0023 §5b) against the LIVE meeting set, in the same
+        // actor turn as the insert below: concurrent assigns near the ceiling
+        // admit exactly as many as fit. Parked creates released after a
+        // teardown come through here too, so they are checked when they would
+        // actually be created.
+        admission(
+            u32::try_from(self.meetings.len()).unwrap_or(u32::MAX),
+            self.controller_metrics.participants(),
+            self.limits,
+        )?;
+
         debug!(
             target: "mc.actor.controller",
             mc_id = %self.mc_id,
@@ -900,10 +939,9 @@ impl MeetingControllerActor {
                 task_handle,
                 created_at,
                 assignment_id,
+                _live: self.controller_metrics.meeting_slot(),
             },
         );
-
-        self.metrics.meeting_created();
 
         info!(
             target: "mc.actor.controller",
@@ -987,12 +1025,17 @@ impl MeetingControllerActor {
 
                 // Cancel the meeting actor
                 managed.handle.cancel();
+                // Only the join handle goes to the cleanup task: the rest of
+                // the entry (its live-count slot included) drops at the end of
+                // this arm, so the meeting stops counting in THIS turn, not
+                // when the actor task finishes.
+                let task_handle = managed.task_handle;
 
                 // Spawn background task to wait for cleanup - don't block the message loop
                 let meeting_id_owned = meeting_id.to_string();
                 let mc_id = self.mc_id.clone();
                 tokio::spawn(async move {
-                    match tokio::time::timeout(Duration::from_secs(5), managed.task_handle).await {
+                    match tokio::time::timeout(Duration::from_secs(5), task_handle).await {
                         Ok(Ok(())) => {
                             debug!(
                                 target: "mc.actor.controller",
@@ -1020,8 +1063,6 @@ impl MeetingControllerActor {
                         }
                     }
                 });
-
-                self.metrics.meeting_removed();
 
                 // Release this meeting's `policy_generation` state (ADR-0036 §8).
                 // SIBLING: `check_meeting_health()` reaps meetings on a second
@@ -1161,8 +1202,17 @@ impl MeetingControllerActor {
         // Handle failed meetings
         for meeting_id in failed_meetings {
             if let Some(managed) = self.meetings.remove(&meeting_id) {
+                // Out of the map: release its live-count slot now, before the
+                // join below (the rest of the entry is only the dead actor's
+                // handle).
+                let ManagedMeeting {
+                    task_handle,
+                    _live: live,
+                    ..
+                } = managed;
+                drop(live);
                 // Check if it was a panic
-                match managed.task_handle.await {
+                match task_handle.await {
                     Ok(()) => {
                         // Clean exit, meeting ended naturally
                         info!(
@@ -1189,16 +1239,15 @@ impl MeetingControllerActor {
                     }
                 }
 
-                self.metrics.meeting_removed();
-
                 // SECOND TEARDOWN PATH — the generation registry must be released here
                 // too, and this is not the exotic one: the clean-exit arm above
                 // logs "Meeting actor exited cleanly", i.e. an ordinary
                 // end-of-meeting, and this reaper runs on every iteration of the
-                // controller loop. `meeting_removed()` already fires on both
-                // paths; before this, the metric counted the teardown and the
-                // registry did not observe it, so a meeting reaped here
-                // retained a whole `HandlerAssignment` for the pod's lifetime.
+                // controller loop. The live meeting count is released on both
+                // paths (the entry's slot); before this, the metric counted the
+                // teardown and the registry did not observe it, so a meeting
+                // reaped here retained a whole `HandlerAssignment` for the
+                // pod's lifetime.
                 //
                 // Safe to evict rather than preserve: a reaped meeting is not
                 // restarted on this pod (migration is the Phase 6e TODO above),
@@ -1301,12 +1350,9 @@ impl MeetingControllerActor {
         cause: MeetingEndCause,
         age: std::time::Duration,
     ) {
-        let removed = self.meetings.remove(meeting_id);
-        let reaped = removed.is_some();
-        let assignment_id = removed.map(|m| m.assignment_id);
-        if reaped {
-            self.metrics.meeting_removed();
-        }
+        // The removed entry (its live-count slot included) drops here.
+        let assignment_id = self.meetings.remove(meeting_id).map(|m| m.assignment_id);
+        let reaped = assignment_id.is_some();
         self.kek_lifecycle.remove_meeting(meeting_id).await;
         self.tearing_down
             .entry(meeting_id.to_string())
@@ -1479,17 +1525,19 @@ mod tests {
     #[tokio::test]
     async fn check_meeting_health_releases_generation_state_for_a_reaped_meeting() {
         let generations = test_generations();
+        let controller_metrics = ControllerMetrics::new();
         let (_tx, rx) = mpsc::channel(8);
         let mut actor = MeetingControllerActor::new(
             "mc-test-reap".to_string(),
             rx,
             CancellationToken::new(),
             ActorMetrics::new(),
-            ControllerMetrics::new(),
+            Arc::clone(&controller_metrics),
             test_secret(),
             Arc::clone(&generations),
             crate::media_admission::fixtures::kek_lifecycle(),
             MeetingTimers::for_tests(),
+            AdmissionLimits::unbounded(),
         );
 
         actor
@@ -1534,12 +1582,21 @@ mod tests {
             "meeting actor task should have exited after cancel"
         );
 
+        assert_eq!(
+            controller_metrics.snapshot().meetings,
+            1,
+            "positive control: the finished actor is still counted until reaped"
+        );
         actor.check_meeting_health().await;
 
         assert!(
             !actor.meetings.contains_key("meeting-reaped"),
             "the reaper should have removed the meeting"
         );
+        // The reaper releases the live meeting count (GC heartbeat,
+        // admission) BEFORE it tells a panic from a clean exit, so this also
+        // covers a panicked actor's release.
+        assert_eq!(controller_metrics.snapshot().meetings, 0);
         // Probe with an assignment DIFFERENT from the seeded one: evicted -> 1
         // (first ever for the pair), retained -> 2 (a changed assignment
         // advances). This is what makes the assertion able to fail.
@@ -1829,6 +1886,7 @@ mod tests {
             test_generations(),
             crate::media_admission::fixtures::kek_lifecycle(),
             MeetingTimers::for_tests(),
+            AdmissionLimits::unbounded(),
         );
         actor.meeting_ended = notifier;
         actor

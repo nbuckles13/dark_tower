@@ -12,11 +12,24 @@
 //! # Prometheus Integration
 //!
 //! Internal metrics are wired to Prometheus via the observability module:
-//! - `ActorMetrics` updates `mc_meetings_active`, `mc_connections_active`, `mc_actor_panics_total`
+//! - `ControllerMetrics` holds the live meeting and participant counts
+//!   (`LiveGauge`s publishing `mc_meetings_active` / `mc_participants_active`).
+//!   The SAME counts feed the GC heartbeats and admission.
+//! - `ActorMetrics` holds the live connection count (`mc_connections_active`)
+//!   and updates `mc_actor_panics_total`
 //! - `MailboxMonitor` updates `mc_actor_mailbox_depth`, `mc_messages_dropped_total`
-//! - `ControllerMetrics` is for GC heartbeat reporting only (no Prometheus emission)
+//!
+//! # Live counts are slots, not paired calls
+//!
+//! Each counted entity (a controller's `ManagedMeeting`, a meeting's
+//! `Participant`, a meeting's `ManagedConnection`) HOLDS a `LiveSlot`, so
+//! removal, bulk drain, actor drop, cancellation and unwind all release the
+//! count by construction. Paired increment/decrement calls drifted: the
+//! participant and connection counts leaked on cancel/panic, and nothing
+//! wrote the heartbeat meeting count at all.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use common::observability::live_gauge::{LiveGauge, LiveSlot};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tracing::{debug, warn};
 
@@ -239,17 +252,18 @@ impl MailboxMonitor {
     }
 }
 
-/// Metrics for heartbeat reporting to Global Controller.
+/// The live meeting and participant counts MC reports to the Global
+/// Controller and admits against.
 ///
-/// This struct is shared between the actor system (which updates values)
-/// and heartbeat tasks (which read values for reporting to GC).
-/// All fields are atomic for lock-free concurrent access.
-#[derive(Debug, Default)]
+/// Shared between the actor system (whose counted entities hold the slots)
+/// and the heartbeat task (which reads [`Self::snapshot`]). Build ONCE per
+/// process in production: each count publishes its Prometheus gauge by delta.
+#[derive(Debug)]
 pub struct ControllerMetrics {
-    /// Current number of active meetings on this MC.
-    current_meetings: AtomicU32,
-    /// Current number of active participants across all meetings.
-    current_participants: AtomicU32,
+    /// One slot per meeting the controller holds (`ManagedMeeting`).
+    meetings: Arc<LiveGauge>,
+    /// One slot per participant on the roster of some meeting (`Participant`).
+    participants: Arc<LiveGauge>,
 }
 
 /// Snapshot of controller metrics at a point in time.
@@ -261,74 +275,63 @@ pub struct ControllerMetricsSnapshot {
     pub participants: u32,
 }
 
+/// A live count as the `u32` GC's proto carries; saturates (never wraps).
+fn as_u32(count: u64) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
 impl ControllerMetrics {
-    /// Create a new shared metrics instance.
+    /// Create the shared counts, publishing `mc_meetings_active` and
+    /// `mc_participants_active` (both zero-initialised here).
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    /// Update the current meeting count.
-    pub fn set_meetings(&self, count: u32) {
-        self.current_meetings.store(count, Ordering::SeqCst);
-    }
-
-    /// Update the current participant count.
-    pub fn set_participants(&self, count: u32) {
-        self.current_participants.store(count, Ordering::SeqCst);
+        Arc::new(Self {
+            meetings: LiveGauge::new(Some(prom::meetings_active_sink())),
+            participants: LiveGauge::new(Some(prom::participants_active_sink())),
+        })
     }
 
     /// Get the current meeting count.
     #[must_use]
     pub fn meetings(&self) -> u32 {
-        self.current_meetings.load(Ordering::SeqCst)
+        as_u32(self.meetings.get())
     }
 
     /// Get the current participant count.
     #[must_use]
     pub fn participants(&self) -> u32 {
-        self.current_participants.load(Ordering::SeqCst)
+        as_u32(self.participants.get())
     }
 
-    /// Increment the meeting count atomically.
-    pub fn increment_meetings(&self) {
-        self.current_meetings.fetch_add(1, Ordering::SeqCst);
+    /// The slot a held meeting carries for as long as the controller holds it.
+    #[must_use]
+    pub fn meeting_slot(&self) -> LiveSlot {
+        self.meetings.slot()
     }
 
-    /// Decrement the meeting count atomically.
-    pub fn decrement_meetings(&self) {
-        self.current_meetings.fetch_sub(1, Ordering::SeqCst);
+    /// The slot a rostered participant carries for as long as it is on a
+    /// meeting's roster.
+    #[must_use]
+    pub fn participant_slot(&self) -> LiveSlot {
+        self.participants.slot()
     }
 
-    /// Increment the participant count atomically.
-    pub fn increment_participants(&self) {
-        self.current_participants.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// Decrement the participant count atomically.
-    pub fn decrement_participants(&self) {
-        self.current_participants.fetch_sub(1, Ordering::SeqCst);
-    }
-
-    /// Take an atomic snapshot of current metrics.
-    ///
-    /// This reads both counters atomically for consistent reporting in heartbeats.
+    /// The counts the GC heartbeats report: THE production read path.
     #[must_use]
     pub fn snapshot(&self) -> ControllerMetricsSnapshot {
         ControllerMetricsSnapshot {
-            meetings: self.current_meetings.load(Ordering::SeqCst),
-            participants: self.current_participants.load(Ordering::SeqCst),
+            meetings: self.meetings(),
+            participants: self.participants(),
         }
     }
 }
 
 /// Aggregated metrics for the actor system.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ActorMetrics {
-    /// Total meetings currently active.
-    pub active_meetings: AtomicUsize,
-    /// Total connections currently active.
-    pub active_connections: AtomicUsize,
+    /// One slot per live client connection a meeting holds
+    /// (`ManagedConnection`); publishes `mc_connections_active`.
+    connections: Arc<LiveGauge>,
     /// Total actor panics (indicates bugs).
     pub actor_panics: AtomicU64,
     /// Total messages processed across all actors.
@@ -336,56 +339,21 @@ pub struct ActorMetrics {
 }
 
 impl ActorMetrics {
-    /// Create a new shared metrics instance.
+    /// Create a new shared metrics instance. Build ONCE per process in
+    /// production: the connection count publishes its gauge by delta.
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
+        Arc::new(Self {
+            connections: LiveGauge::new(Some(prom::connections_active_sink())),
+            actor_panics: AtomicU64::new(0),
+            total_messages_processed: AtomicU64::new(0),
+        })
     }
 
-    /// Increment active meeting count.
-    ///
-    /// Updates internal counter and emits to Prometheus gauge.
-    pub fn meeting_created(&self) {
-        let count = self.active_meetings.fetch_add(1, Ordering::Relaxed) + 1;
-
-        // Emit to Prometheus (count is u64-safe for realistic meeting counts)
-        prom::set_meetings_active(count as u64);
-    }
-
-    /// Decrement active meeting count.
-    ///
-    /// Updates internal counter and emits to Prometheus gauge.
-    pub fn meeting_removed(&self) {
-        let count = self
-            .active_meetings
-            .fetch_sub(1, Ordering::Relaxed)
-            .saturating_sub(1);
-
-        // Emit to Prometheus
-        prom::set_meetings_active(count as u64);
-    }
-
-    /// Increment active connection count.
-    ///
-    /// Updates internal counter and emits to Prometheus gauge.
-    pub fn connection_created(&self) {
-        let count = self.active_connections.fetch_add(1, Ordering::Relaxed) + 1;
-
-        // Emit to Prometheus
-        prom::set_connections_active(count as u64);
-    }
-
-    /// Decrement active connection count.
-    ///
-    /// Updates internal counter and emits to Prometheus gauge.
-    pub fn connection_closed(&self) {
-        let count = self
-            .active_connections
-            .fetch_sub(1, Ordering::Relaxed)
-            .saturating_sub(1);
-
-        // Emit to Prometheus
-        prom::set_connections_active(count as u64);
+    /// The slot a meeting's managed connection carries while it is held.
+    #[must_use]
+    pub fn connection_slot(&self) -> LiveSlot {
+        self.connections.slot()
     }
 
     /// Record an actor panic.
@@ -411,16 +379,10 @@ impl ActorMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Get current meeting count.
-    #[must_use]
-    pub fn meeting_count(&self) -> usize {
-        self.active_meetings.load(Ordering::Relaxed)
-    }
-
     /// Get current connection count.
     #[must_use]
     pub fn connection_count(&self) -> usize {
-        self.active_connections.load(Ordering::Relaxed)
+        usize::try_from(self.connections.get()).unwrap_or(usize::MAX)
     }
 }
 
@@ -536,26 +498,19 @@ mod tests {
     }
 
     #[test]
-    fn test_actor_metrics() {
+    fn test_actor_metrics_connection_slots() {
         let metrics = ActorMetrics::new();
-
-        assert_eq!(metrics.meeting_count(), 0);
         assert_eq!(metrics.connection_count(), 0);
 
-        metrics.meeting_created();
-        metrics.meeting_created();
-        assert_eq!(metrics.meeting_count(), 2);
-
-        metrics.connection_created();
-        metrics.connection_created();
-        metrics.connection_created();
+        let a = metrics.connection_slot();
+        let b = metrics.connection_slot();
+        let c = metrics.connection_slot();
         assert_eq!(metrics.connection_count(), 3);
 
-        metrics.meeting_removed();
-        assert_eq!(metrics.meeting_count(), 1);
-
-        metrics.connection_closed();
+        drop(b);
         assert_eq!(metrics.connection_count(), 2);
+        drop((a, c));
+        assert_eq!(metrics.connection_count(), 0);
     }
 
     #[test]
@@ -577,68 +532,30 @@ mod tests {
     }
 
     #[test]
-    fn test_controller_metrics_meetings() {
+    fn test_controller_metrics_slots_feed_the_snapshot() {
         let metrics = ControllerMetrics::new();
+        let snapshot = metrics.snapshot();
+        assert_eq!((snapshot.meetings, snapshot.participants), (0, 0));
 
-        assert_eq!(metrics.meetings(), 0);
+        let m1 = metrics.meeting_slot();
+        let m2 = metrics.meeting_slot();
+        let p: Vec<_> = (0..4).map(|_| metrics.participant_slot()).collect();
+        let snapshot = metrics.snapshot();
+        assert_eq!((snapshot.meetings, snapshot.participants), (2, 4));
+        assert_eq!(metrics.meetings(), 2);
+        assert_eq!(metrics.participants(), 4);
 
-        metrics.set_meetings(10);
-        assert_eq!(metrics.meetings(), 10);
-
-        metrics.increment_meetings();
-        assert_eq!(metrics.meetings(), 11);
-
-        metrics.decrement_meetings();
-        assert_eq!(metrics.meetings(), 10);
+        drop(m1);
+        drop(p);
+        let snapshot = metrics.snapshot();
+        assert_eq!((snapshot.meetings, snapshot.participants), (1, 0));
+        drop(m2);
+        assert_eq!(metrics.snapshot().meetings, 0);
     }
 
     #[test]
-    fn test_controller_metrics_snapshot() {
-        let metrics = ControllerMetrics::new();
-
-        // Initial snapshot should be zero
-        let snapshot = metrics.snapshot();
-        assert_eq!(snapshot.meetings, 0);
-        assert_eq!(snapshot.participants, 0);
-
-        // Update metrics
-        metrics.set_meetings(5);
-        metrics.set_participants(42);
-
-        // Snapshot should reflect current values
-        let snapshot = metrics.snapshot();
-        assert_eq!(snapshot.meetings, 5);
-        assert_eq!(snapshot.participants, 42);
-
-        // Test atomic operations through snapshot
-        metrics.increment_meetings();
-        metrics.increment_participants();
-
-        let snapshot = metrics.snapshot();
-        assert_eq!(snapshot.meetings, 6);
-        assert_eq!(snapshot.participants, 43);
-    }
-
-    #[test]
-    fn test_controller_metrics_participants() {
-        let metrics = ControllerMetrics::new();
-
-        assert_eq!(metrics.participants(), 0);
-
-        metrics.set_participants(100);
-        assert_eq!(metrics.participants(), 100);
-
-        metrics.increment_participants();
-        assert_eq!(metrics.participants(), 101);
-
-        metrics.decrement_participants();
-        assert_eq!(metrics.participants(), 100);
-    }
-
-    #[test]
-    fn test_controller_metrics_default() {
-        let metrics = ControllerMetrics::default();
-        assert_eq!(metrics.meetings(), 0);
-        assert_eq!(metrics.participants(), 0);
+    fn test_controller_metrics_count_saturates_into_u32() {
+        assert_eq!(as_u32(5), 5);
+        assert_eq!(as_u32(u64::from(u32::MAX) + 1), u32::MAX);
     }
 }

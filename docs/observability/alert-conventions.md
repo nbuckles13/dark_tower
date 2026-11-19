@@ -55,7 +55,7 @@ during business hours.
 Anchor examples:
 - `GCHighMemory` — 85% memory utilization; OOM risk but no user impact yet.
 - `GCDatabaseSlow` — p99 query latency > 50ms; may cascade to SLO but hasn't.
-- `MCCapacityWarning` — 80% of active-meeting cap; scale out before hitting limit.
+- `MCFleetAdmissionSaturation` — fleet live meetings/participants above 80% of the configured admission caps; add capacity before every MC refuses.
 - `MCPodRestartingFrequently` — service instability signal; not yet outage.
 
 **"Ticket tier" is `warning`.** Story and task text sometimes says "ticket-tier alert" (for example

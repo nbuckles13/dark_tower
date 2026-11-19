@@ -61,8 +61,8 @@ pub struct AcceptLoopRig {
     pub session_manager: SessionManagerHandle,
     /// Cancellation token wired into the accept loop.
     cancel_token: CancellationToken,
-    /// The server's held-connection counter (`MH_MAX_CONNECTIONS` gate).
-    active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The server's live connection count (`MH_MAX_CONNECTIONS` gate).
+    active: std::sync::Arc<common::observability::live_gauge::LiveGauge>,
     /// Handle for the spawned accept-loop task.
     accept_loop_handle: Option<JoinHandle<()>>,
     /// TempDir for the PEM files — kept alive for the rig's lifetime so
@@ -209,7 +209,7 @@ impl AcceptLoopRig {
     /// (e.g. an incumbent that stays connected).
     pub async fn wait_held(&self, held: usize, within: Duration) {
         let stop = std::time::Instant::now() + within;
-        while self.active.load(std::sync::atomic::Ordering::SeqCst) != held {
+        while usize::try_from(self.active.get()).unwrap_or(usize::MAX) != held {
             assert!(
                 std::time::Instant::now() < stop,
                 "a connection handler did not return within {within:?}"

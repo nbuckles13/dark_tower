@@ -573,19 +573,31 @@ groups:
           impact: "Service instability. Investigate logs for crash causes."
           runbook_url: "docs/runbooks/mc-incident-response.md#scenario-4-complete-service-outage"
 
-      - alert: MCCapacityWarning
+      - alert: MCFleetAdmissionSaturation
+        # FLEET-level on purpose: one full MC is normal (it refuses
+        # at_capacity and GC routes to another MC). Refusals reach users only
+        # once every MC is full. The denominators are the caps the meeting
+        # controllers ENFORCE (mc_*_limit, config echoes of
+        # MC_MAX_MEETINGS / MC_MAX_PARTICIPANTS from the same AdmissionLimits
+        # value), never a hardcoded figure. Replaces MCCapacityWarning, which
+        # compared against a hardcoded 80 meetings.
+        # Skew: rules ship with the Prometheus config, not the MC image. With
+        # an MC image older than the live-meeting admission fix there is no
+        # mc_*_limit series and this alert is INERT (silence is not health).
         expr: |
-          sum(mc_meetings_active) > 80
+          (sum(mc_meetings_active) / sum(mc_meetings_limit) > 0.8)
+          or
+          (sum(mc_participants_active) / sum(mc_participants_limit) > 0.8)
         for: 10m
         labels:
           severity: warning
           service: mc-service
           component: capacity
         annotations:
-          summary: "MC approaching capacity ({{ $value }} active meetings)"
-          description: "Meeting Controller has {{ $value }} active meetings, approaching capacity threshold."
-          impact: "May need to scale out or reject new meetings soon."
-          runbook_url: "docs/runbooks/mc-incident-response.md#scenario-7-resource-pressure"
+          summary: "MC fleet admission above 80% of its configured caps"
+          description: "Fleet-wide live meetings or participants are above 80% of the configured admission caps (MC_MAX_MEETINGS / MC_MAX_PARTICIPANTS) for 10 minutes. New assignments are refused at_capacity once EVERY MC is full. Per-instance breakdown: mc_meetings_active / on(instance) mc_meetings_limit and mc_participants_active / on(instance) mc_participants_limit (MC Overview, Admission saturation): an evenly full fleet is load, one hot MC points at GC placement. The participant ratio understates proximity to refusal (admission also adds ESTIMATED_PARTICIPANTS_PER_MEETING for the new meeting; value in mc-incident-response.md Scenario 32). Levers: (a) raise MC_MAX_MEETINGS / MC_MAX_PARTICIPANTS via config.env after checking pod CPU/memory headroom; (b) add an mc-N instance. MC does not scale by replicas."
+          impact: "Approaching fleet-wide at_capacity refusals: new meetings will fail to be placed."
+          runbook_url: "docs/runbooks/mc-incident-response.md#scenario-32-capacity-saturation"
 
       - alert: MCHighJoinFailureRate
         expr: |

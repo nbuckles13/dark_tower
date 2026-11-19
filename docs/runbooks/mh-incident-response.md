@@ -396,7 +396,10 @@ is one rollout.
    to it mean a connection flood or a connection leak — not demand that has
    outgrown the deployment. Scaling out in response masks both. Establish
    which by comparing `mh_active_connections` against expected participant
-   count: a leak shows connections climbing while joins do not.
+   count: a leak shows connections climbing while joins do not. The count
+   can no longer drift from handler unwinds (each connection's slot is
+   released when its task ends, panic and abort included), so a climbing
+   count is connections actually held.
 
 **Root Cause Investigation**:
 

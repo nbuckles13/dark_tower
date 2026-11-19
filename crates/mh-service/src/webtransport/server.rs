@@ -18,7 +18,7 @@ use crate::media::MediaSetup;
 use crate::observability::metrics;
 use crate::session::SessionManagerHandle;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use common::observability::live_gauge::LiveGauge;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -53,7 +53,10 @@ pub struct WebTransportServer {
     /// the latency sample ratio. Cloned per connection, never re-resolved.
     media: MediaSetup,
     /// Active connection count.
-    active_connections: Arc<AtomicUsize>,
+    /// Live connection count: THE count the `MH_MAX_CONNECTIONS` gate reads
+    /// and `mh_active_connections` publishes. Each accepted connection's task
+    /// holds a slot, released when the task ends however it ends.
+    active_connections: Arc<LiveGauge>,
     /// Cancellation token for graceful shutdown.
     cancel_token: CancellationToken,
 }
@@ -89,18 +92,20 @@ impl WebTransportServer {
             max_connections,
             quic_transport,
             media,
-            active_connections: Arc::new(AtomicUsize::new(0)),
+            active_connections: LiveGauge::new(Some(metrics::active_connections_sink())),
             cancel_token,
         }
     }
 
-    /// The live count of connections this server is holding — the same counter
-    /// the `MH_MAX_CONNECTIONS` gate reads. A handler's slot is released (and
-    /// its `status` outcome recorded, in the same synchronous block) only when
-    /// `handle_connection` returns, which is AFTER its session close and
-    /// linger. Read-only; exposed so a test can wait for a handler to finish.
+    /// The live count of connections this server is holding — the same count
+    /// the `MH_MAX_CONNECTIONS` gate reads and `mh_active_connections`
+    /// publishes. A handler's slot is released only when its task ends: after
+    /// `handle_connection` returns (AFTER its session close and linger) and
+    /// its `status` outcome is recorded, in the same synchronous block — or
+    /// when the task is cancelled, aborted or unwinds. Read-only; exposed so a
+    /// test can wait for a handler to finish.
     #[must_use]
-    pub fn active_connection_count(&self) -> Arc<AtomicUsize> {
+    pub fn active_connection_count(&self) -> Arc<LiveGauge> {
         Arc::clone(&self.active_connections)
     }
 
@@ -182,7 +187,10 @@ impl WebTransportServer {
                     let incoming_session = incoming;
 
                     // Capacity check: reject before allocating handler resources
-                    let current = self.active_connections.load(Ordering::Relaxed);
+                    // The accept loop is the ONLY slot taker and concurrent
+                    // releases only lower the count, so check-then-slot is
+                    // race-free (the check can only be conservative).
+                    let current = usize::try_from(self.active_connections.get()).unwrap_or(usize::MAX);
                     if current >= self.max_connections {
                         warn!(
                             target: "mh.webtransport",
@@ -195,9 +203,11 @@ impl WebTransportServer {
                         continue;
                     }
 
-                    self.active_connections.fetch_add(1, Ordering::Relaxed);
+                    // Taken here (publishing `mh_active_connections` +1), MOVED
+                    // into the task below: released when the task ends however
+                    // it ends (return, error, cancel, abort, unwind).
+                    let slot = self.active_connections.slot();
                     metrics::record_webtransport_connection("accepted");
-                    let active_connections = Arc::clone(&self.active_connections);
                     let admission = self.admission;
                     let session_manager = self.session_manager.clone();
                     let mc_client = Arc::clone(&self.mc_client);
@@ -206,6 +216,12 @@ impl WebTransportServer {
                     let connection_token = self.cancel_token.child_token();
 
                     tokio::spawn(async move {
+                        // Binding the slot BY NAME is what moves it into this
+                        // task: an `async move` block captures only what it
+                        // mentions, and `let _ = slot;` would drop it at once
+                        // (the cap would never hold). It drops at the end of
+                        // this block, AFTER the status outcome is recorded.
+                        let _slot = slot;
                         let result = connection::handle_connection(
                             incoming_session,
                             admission,
@@ -217,10 +233,6 @@ impl WebTransportServer {
                         )
                         .await;
 
-                        let count = active_connections.fetch_sub(1, Ordering::Relaxed) - 1;
-                        #[expect(clippy::cast_precision_loss, reason = "connection counts << 2^52, no precision loss")]
-                        metrics::set_active_connections(count as f64);
-
                         if let Err(e) = result {
                             metrics::record_webtransport_connection("error");
                             warn!(
@@ -230,11 +242,6 @@ impl WebTransportServer {
                             );
                         }
                     });
-
-                    // Update gauge after incrementing
-                    let count = self.active_connections.load(Ordering::Relaxed);
-                    #[expect(clippy::cast_precision_loss, reason = "connection counts << 2^52, no precision loss")]
-                    metrics::set_active_connections(count as f64);
                 }
             }
         }

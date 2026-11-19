@@ -12,9 +12,10 @@ All MC service metrics follow ADR-0011 naming conventions with the `mc_` prefix.
 
 ### `mc_connections_active`
 - **Type**: Gauge
-- **Description**: Number of active WebTransport connections
+- **Description**: Number of live client connections the meeting actors hold
 - **Labels**: None
 - **Usage**: Monitor connection load and capacity utilization
+- **Live count, not paired calls**: each held connection carries a slot of one `LiveGauge` (published by delta, zero-initialised at boot), so it decrements on EVERY exit: disconnect, the health reap of a finished connection task, the shutdown drain, a meeting actor cancelled or panicking. Before the live-meeting admission fix the health reap, shutdown drain and panic paths never decremented it, so a floor that grew over a pod's lifetime was a counter leak, not load.
 - **Dashboard**: MC Overview - Active Connections gauge
 
 ### `mc_meetings_active`
@@ -22,8 +23,32 @@ All MC service metrics follow ADR-0011 naming conventions with the `mc_` prefix.
 - **Description**: Number of active meetings hosted by this MC instance
 - **Labels**: None
 - **Usage**: Monitor meeting load and capacity utilization
+- **One count, three readers**: this is the SAME count MC reports to GC in its heartbeats (`meeting_controllers.current_meetings`) and enforces `MC_MAX_MEETINGS` against (published as `mc_meetings_limit`): each meeting the controller holds carries a slot of one `LiveGauge`, published by delta and zero-initialised at boot. Before the live-meeting admission fix, admission compared a LIFETIME counter (refusing everything after `MC_MAX_MEETINGS` meetings ever) and the heartbeat reported 0.
 - **Counted from ASSIGNMENT, not from the first join**: GC's assignment creates the meeting actor, so a meeting nobody has joined yet is counted. MC never holds a meeting this gauge does not show. A never-joined meeting leaves at its join window (`mc_meeting_join_window_seconds`): MC ends a never-joined meeting AT the window (an exact deadline); an observer should allow up to one `LIFETIME_TICK` of tolerance and can check `age_ms` on the end line. A joined one leaves the moment its last participant does. **A floor that persists with zero connections for longer than the join window + one `LIFETIME_TICK` is a DEFECT** (a meeting-lifecycle leak, `MCLowConnectionCount`), never a "normal idle level".
 - **Dashboard**: MC Overview - Active Meetings gauge
+
+### `mc_participants_active`
+- **Type**: Gauge
+- **Description**: Number of participants on the roster of some meeting on this MC instance
+- **Labels**: None
+- **One count, three readers**: the SAME count MC reports to GC in its heartbeats and estimates `MC_MAX_PARTICIPANTS` headroom against (a new meeting is admitted only if this + `ESTIMATED_PARTICIPANTS_PER_MEETING` (`crates/mc-service/src/actors/admission.rs`) ≤ `mc_participants_limit`). Each rostered participant carries a slot of one `LiveGauge` (delta-published, zero-initialised), so a meeting cancelled or panicking with members still present releases them. Before the fix the cancel/panic paths leaked it upward and the admission check never read it.
+- **Dashboard**: MC Overview - Admission saturation
+
+### `mc_meetings_limit`
+- **Type**: Gauge
+- **Description**: CONFIG ECHO of `MC_MAX_MEETINGS` as the meeting controller enforces it, set once at boot from the same `AdmissionLimits` value the controller receives (`Config::admission_limits`), so published and enforced cannot drift
+- **Labels**: None (cardinality 1)
+- **Usage**: the denominator of meeting admission saturation, `mc_meetings_active / mc_meetings_limit` (per instance). At 1.0 that MC refuses new assignments `at_capacity`.
+- **Alert**: `MCFleetAdmissionSaturation` (fleet sums)
+- **Dashboard**: MC Overview - Admission saturation
+
+### `mc_participants_limit`
+- **Type**: Gauge
+- **Description**: CONFIG ECHO of `MC_MAX_PARTICIPANTS` as the meeting controller enforces it, set once at boot from the same `AdmissionLimits` value as `mc_meetings_limit`
+- **Labels**: None (cardinality 1)
+- **Usage**: the denominator of participant admission saturation, `mc_participants_active / mc_participants_limit` (per instance). The ratio UNDERSTATES proximity to refusal: admission also adds `ESTIMATED_PARTICIPANTS_PER_MEETING` (`crates/mc-service/src/actors/admission.rs`) for the new meeting.
+- **Alert**: `MCFleetAdmissionSaturation` (fleet sums)
+- **Dashboard**: MC Overview - Admission saturation
 
 ### `mc_meetings_ended_total`
 - **Type**: Counter
@@ -368,6 +393,7 @@ All MC service metrics follow ADR-0011 naming conventions with the `mc_` prefix.
   One deliberate difference remains: MC labels `invalid_request` as `status="rejected"`, GC as
   `status="error"` (from GC's side it is a fault in GC's own request). The `rejection_reason` values
   match, which is what makes the join work.
+- **Reachability**: `at_capacity` reflects LIVE meetings (or the live-participant estimate) as of the live-meeting admission fix — decided in the meeting controller in the same turn as the insert; the refusal's WARN line carries `limit="meetings"|"participants"`, `live` and `max`. `draining` is emitted when the controller is shutting down (it was mis-mapped to `unhealthy` before).
 - **Usage**: Attribute `GCMCAssignmentFailures` pages to an MC-side cause. Before this metric the
   RPC had no instrumentation at all, so a responder paged by that alert opened the MC dashboard and
   found nothing to look at.

@@ -1,15 +1,13 @@
 //! Wrapper-invocation coverage for `mc_meeting_assignments_total`.
 //!
-//! # Why wrapper invocation, not the real RPC
+//! # Why wrapper invocation here
 //!
-//! `McAssignmentService::new` takes an `Arc<FencedRedisClient>`, and
-//! `FencedRedisClient::new` calls `get_multiplexed_async_connection().await`
-//! eagerly — so it cannot be constructed without a live Redis. Driving
-//! `assign_meeting_with_mh` end to end would therefore need either a
-//! `ConnectionManager` trait abstraction in `redis/client.rs` or a real Redis
-//! fixture in `tests/`. That is the identical situation, and the identical
-//! resolution, already recorded at the top of `redis_metrics_integration.rs`
-//! and tracked in `docs/TODO.md §Observability Debt`.
+//! This file pins the vocabulary through the wrapper. The REAL handler is now
+//! driven end to end (its hand-off store is the `HandoffStore` seam, served by
+//! `mc_test_utils::MockRedis`) in `live_meeting_admission_integration.rs`, which
+//! asserts `success`/`none`, `at_capacity`, `unhealthy` and `draining` as the
+//! handler emits them. The production Redis store itself remains covered only by
+//! inspection (see `redis_metrics_integration.rs`).
 //!
 //! # What this file does and does NOT establish
 //!
@@ -19,11 +17,9 @@
 //! the part that has to match GC's `gc_mc_assignments_total` for the two ends of
 //! the RPC to be joinable.
 //!
-//! It does NOT establish that the four production call sites in
-//! `grpc/mc_service.rs` pass the right arguments. That gap is real and is why
-//! the label list below is derived from those call sites by inspection rather
-//! than invented: asserting a combination production cannot emit would be
-//! wrapper-only theater.
+//! The label list below is derived from the production call sites by
+//! inspection rather than invented: asserting a combination production cannot
+//! emit would be wrapper-only theater.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -33,10 +29,13 @@ use mc_service::observability::metrics::record_meeting_assignment;
 /// The `rejection_reason` values reachable from `assign_meeting_with_mh`'s four
 /// exit points (`grpc/mc_service.rs`), via `rejection_reason_label`:
 ///
-/// - `at_capacity` / `draining` / `unspecified` — `can_accept_meeting()`
-/// - `invalid_request` / `unhealthy` — `rejection_for_store_error()`
-/// - `unhealthy` — the `create_meeting` failure arm (includes meeting-KEK
+/// - `at_capacity` / `draining` / `unhealthy` — `rejection_for_create_error()`
+///   (the meeting controller's admission refusal, its shutdown, and the
+///   Conflict / other `create_meeting` failure arm, incl. meeting-KEK
 ///   generation failure)
+/// - `invalid_request` / `unhealthy` — `rejection_for_store_error()`
+/// - `unspecified` — kept: the proto enum's zero value, never emitted on a
+///   rejection today
 const PRODUCTION_REJECTION_REASONS: &[&str] = &[
     "at_capacity",
     "draining",

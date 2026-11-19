@@ -239,6 +239,92 @@ async fn accept_loop_emits_rejected_status_when_at_capacity() {
         .assert_delta(1);
 }
 
+/// Wait (bounded, real time) until the accept gate's live count reads `n`.
+async fn wait_for_active(rig: &AcceptLoopRig, n: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while rig.active_connections.get() != n {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "accept gate never reached {n} (at {})",
+            rig.active_connections.get()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The accept cap HOLDS and RECOVERS: while a session is held, the next dial
+/// is refused (which also catches a slot dropped at spawn, e.g. `let _ =
+/// slot;`); the slot lives for the session and is released when its handler
+/// returns (here through its ERROR exit), after which a dial is accepted. The
+/// error exit did not leak before the fix either: the leaking paths were task
+/// cancel, abort and unwind, now covered by moving the slot into the task plus
+/// `LiveSlot`'s `Drop` (unit-tested in `crates/common`). The cap comes from the
+/// rig's config value.
+#[tokio::test(flavor = "current_thread")]
+async fn accept_cap_recovers_after_a_handler_error_exit() {
+    use proto_gen::dark_tower::signaling::v1::MuteRequest;
+    const CAP: usize = 1;
+
+    let bundle = start_rig(CAP).await;
+    create_meeting_with_mh(&bundle, "meeting-cap-recovery").await;
+    let snap = MetricAssertion::snapshot();
+
+    // Session #1 holds the only slot: connected, its handler waiting for the
+    // first message.
+    let client = build_client();
+    let conn1 = client.connect(&bundle.rig.url).await.expect("connect #1");
+    let (mut send1, _recv1) = conn1
+        .open_bi()
+        .await
+        .expect("open_bi")
+        .await
+        .expect("bi stream ready");
+    wait_for_active(&bundle.rig, 1).await;
+
+    // POSITIVE CONTROL: at the cap, dial #2 is refused.
+    let refused_client = build_client();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(3),
+        refused_client.connect(&bundle.rig.url),
+    )
+    .await;
+    snap.counter("mc_webtransport_connections_total")
+        .with_labels(&[("status", "rejected")])
+        .assert_delta(1);
+
+    // Session #1 leaves through the handler's ERROR exit (wrong first message).
+    let mute = ClientMessage {
+        trace_parent: String::new(),
+        trace_state: String::new(),
+        message: Some(client_message::Message::MuteRequest(MuteRequest {
+            changes: vec![],
+        })),
+    };
+    let encoded = mute.encode_to_vec();
+    let mut frame = BytesMut::with_capacity(4 + encoded.len());
+    frame.put_u32(encoded.len() as u32);
+    frame.put_slice(&encoded);
+    send1.write_all(&frame).await.expect("write MuteRequest");
+    wait_for_active(&bundle.rig, 0).await;
+    // Released AFTER its outcome was recorded (one synchronous block).
+    snap.counter("mc_webtransport_connections_total")
+        .with_labels(&[("status", "error")])
+        .assert_delta(1);
+
+    // Recovery: dial #3 is admitted.
+    let claims = make_meeting_claims("meeting-cap-recovery");
+    let token = bundle.stack.keypair.sign_token(&claims);
+    let (_conn3, _send3, _recv3) =
+        open_bi_send_join(&bundle.rig.url, "meeting-cap-recovery", &token).await;
+    wait_for_active(&bundle.rig, 1).await;
+    snap.counter("mc_webtransport_connections_total")
+        .with_labels(&[("status", "accepted")])
+        .assert_delta(2);
+    snap.counter("mc_webtransport_connections_total")
+        .with_labels(&[("status", "rejected")])
+        .assert_delta(1);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn accept_loop_emits_error_status_when_handler_returns_err() {
     // Valid handshake to the WT layer but expired JWT — handler reaches

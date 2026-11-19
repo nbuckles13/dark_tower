@@ -5,6 +5,38 @@
 
 use thiserror::Error;
 
+/// Which admission ceiling refused a new meeting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapacityLimit {
+    /// `MC_MAX_MEETINGS`: live meetings reached the cap (exact).
+    Meetings,
+    /// `MC_MAX_PARTICIPANTS`: live participants plus the per-meeting estimate
+    /// would exceed the cap (an estimate by design).
+    Participants,
+}
+
+impl CapacityLimit {
+    /// Bounded log-field value: `meetings` | `participants`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Meetings => "meetings",
+            Self::Participants => "participants",
+        }
+    }
+}
+
+/// The values an admission refusal compared (see [`McError::McCapacityExceeded`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapacityRefusal {
+    /// The ceiling that tripped.
+    pub limit: CapacityLimit,
+    /// The live count compared (meetings, or participants).
+    pub live: u32,
+    /// The configured cap it was compared against.
+    pub max: u32,
+}
+
 /// Meeting Controller error type.
 ///
 /// Maps to signaling `ErrorCode` values:
@@ -55,9 +87,12 @@ pub enum McError {
     #[error("Meeting at capacity: {0}")]
     MeetingCapacityExceeded(String),
 
-    /// MC is at capacity (load shedding).
+    /// MC is at capacity (load shedding): the meeting controller's admission
+    /// refused a new meeting. Carries which ceiling tripped and the values it
+    /// compared, for the refusal log only (the wire answer stays a bare
+    /// `AT_CAPACITY`).
     #[error("MC at capacity")]
-    McCapacityExceeded,
+    McCapacityExceeded(CapacityRefusal),
 
     /// MC is draining (graceful shutdown).
     #[error("MC is draining")]
@@ -252,7 +287,7 @@ impl McError {
             | McError::PublishesAndReceivesNothing
             | McError::ReconnectPublishSetMismatch => 1, // INVALID_REQUEST
             McError::MeetingCapacityExceeded(_)
-            | McError::McCapacityExceeded
+            | McError::McCapacityExceeded(_)
             | McError::Draining
             | McError::Migrating { .. } => 7, // CAPACITY_EXCEEDED
         }
@@ -287,7 +322,7 @@ impl McError {
             McError::MeetingNotFound(_) => "meeting_not_found",
             McError::ParticipantNotFound(_) => "participant_not_found",
             McError::MeetingCapacityExceeded(_) => "meeting_capacity_exceeded",
-            McError::McCapacityExceeded => "mc_capacity_exceeded",
+            McError::McCapacityExceeded(_) => "mc_capacity_exceeded",
             McError::Draining => "draining",
             McError::Migrating { .. } => "migrating",
             McError::FencedOut(_) => "fenced_out",
@@ -326,7 +361,7 @@ impl McError {
             McError::SessionBinding(e) => e.to_string(),
             McError::MeetingNotFound(_) => "Meeting not found".to_string(),
             McError::ParticipantNotFound(_) => "Participant not found".to_string(),
-            McError::McCapacityExceeded => "Server is at capacity, please try again".to_string(),
+            McError::McCapacityExceeded(_) => "Server is at capacity, please try again".to_string(),
             McError::Draining => "Server is shutting down, please reconnect".to_string(),
             McError::Migrating { .. } => "Meeting is being migrated, please reconnect".to_string(),
             McError::FencedOut(_) => "An internal error occurred".to_string(),
@@ -371,6 +406,20 @@ impl From<common::jwt::JwtError> for McError {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    fn test_refusal() -> CapacityRefusal {
+        CapacityRefusal {
+            limit: CapacityLimit::Meetings,
+            live: 2,
+            max: 2,
+        }
+    }
+
+    #[test]
+    fn capacity_limit_labels_are_bounded() {
+        assert_eq!(CapacityLimit::Meetings.as_str(), "meetings");
+        assert_eq!(CapacityLimit::Participants.as_str(), "participants");
+    }
     use common::jwt::JwtError;
 
     #[test]
@@ -434,7 +483,7 @@ mod tests {
             McError::MeetingCapacityExceeded("max 100".to_string()).error_code(),
             7
         );
-        assert_eq!(McError::McCapacityExceeded.error_code(), 7);
+        assert_eq!(McError::McCapacityExceeded(test_refusal()).error_code(), 7);
         assert_eq!(McError::Draining.error_code(), 7);
         assert_eq!(
             McError::Migrating {
@@ -535,7 +584,7 @@ mod tests {
             McError::MeetingCapacityExceeded("test".to_string()).status_code(),
             7
         );
-        assert_eq!(McError::McCapacityExceeded.status_code(), 7);
+        assert_eq!(McError::McCapacityExceeded(test_refusal()).status_code(), 7);
         assert_eq!(McError::Draining.status_code(), 7);
         assert_eq!(
             McError::Migrating {
@@ -580,7 +629,7 @@ mod tests {
             "meeting_capacity_exceeded"
         );
         assert_eq!(
-            McError::McCapacityExceeded.error_type_label(),
+            McError::McCapacityExceeded(test_refusal()).error_type_label(),
             "mc_capacity_exceeded"
         );
         assert_eq!(McError::Draining.error_type_label(), "draining");

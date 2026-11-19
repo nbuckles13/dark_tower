@@ -1480,12 +1480,19 @@ pub fn record_webtransport_handshake_duration(duration: Duration) {
     histogram!("mh_webtransport_handshake_duration_seconds").record(duration.as_secs_f64());
 }
 
-/// Set the active WebTransport connections gauge (R-26).
+/// The publish hook for the live WebTransport connection count (R-26): the
+/// SAME count the `MH_MAX_CONNECTIONS` accept gate reads.
 ///
 /// Metric: `mh_active_connections`
 /// Labels: none
-pub fn set_active_connections(count: f64) {
-    gauge!("mh_active_connections").set(count);
+///
+/// Delta-published (`LiveGauge` hook protocol, `crates/common`): `+1`/`-1`
+/// commute, so racing connection tasks cannot leave the gauge stale; the
+/// construction `+0` registers the series at 0 from boot. Build ONCE, at boot (`WebTransportServer::new`): a
+/// delta-published gauge sums every `LiveGauge` publishing to it.
+pub fn active_connections_sink() -> common::observability::live_gauge::DeltaHook {
+    let gauge = gauge!("mh_active_connections");
+    Box::new(move |delta| gauge.increment(f64::from(delta)))
 }
 
 /// Record the terminal outcome of one logical MC notification (R-16/R-17) —
@@ -3448,10 +3455,19 @@ mod tests {
     }
 
     #[test]
-    fn test_set_active_connections() {
-        set_active_connections(0.0);
-        set_active_connections(42.0);
-        set_active_connections(0.0);
+    fn active_connections_sink_zero_inits_then_moves_by_delta() {
+        use common::observability::live_gauge::LiveGauge;
+        use common::observability::testing::MetricAssertion;
+        let snap = MetricAssertion::snapshot();
+        let gauge = LiveGauge::new(Some(active_connections_sink()));
+        snap.gauge("mh_active_connections").assert_value(0.0);
+        let a = gauge.slot();
+        let b = gauge.slot();
+        snap.gauge("mh_active_connections").assert_value(2.0);
+        drop(a);
+        snap.gauge("mh_active_connections").assert_value(1.0);
+        drop(b);
+        snap.gauge("mh_active_connections").assert_value(0.0);
     }
 
     #[test]

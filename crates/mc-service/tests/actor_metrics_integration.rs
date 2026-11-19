@@ -2,8 +2,8 @@
 //! `mc_connections_active`, `mc_actor_mailbox_depth`,
 //! `mc_actor_panics_total`, `mc_messages_dropped_total`.
 //!
-//! All emissions happen inside `ActorMetrics` / `MailboxMonitor` methods at
-//! `crates/mc-service/src/actors/metrics.rs:139,173,183,352,365,375,388,398`.
+//! All emissions happen inside `ActorMetrics` / `ControllerMetrics` /
+//! `MailboxMonitor` (the live counts through their `LiveGauge` delta sinks).
 //! These methods are synchronous; tests bind a `MetricAssertion` snapshot,
 //! invoke the methods, and assert per-`actor_type` deltas with `(0)` adjacency
 //! across all three sibling actor types (label-swap-bug catcher per ADR-0032
@@ -21,7 +21,7 @@
 //!      and the per-`actor_type` adjacency below catches that.
 //!   2. The production call sites are themselves covered by actor-loop unit
 //!      tests in `crates/mc-service/src/actors/*.rs::tests`, which exercise
-//!      the `meeting_created`/`record_panic`/`record_drop` calls under real
+//!      the `record_panic`/`record_drop` calls (and the live-count slots) under real
 //!      panic-and-recover paths.
 //!
 //! # Why a fresh `MailboxMonitor` per actor_type
@@ -35,7 +35,7 @@
 
 use ::common::observability::testing::MetricAssertion;
 use mc_service::actors::metrics::ActorType;
-use mc_service::actors::{ActorMetrics, MailboxMonitor};
+use mc_service::actors::{ActorMetrics, ControllerMetrics, MailboxMonitor};
 
 const ALL_ACTOR_TYPES: &[(&str, ActorType)] = &[
     ("controller", ActorType::Controller),
@@ -56,36 +56,46 @@ const ALL_ACTOR_TYPES: &[(&str, ActorType)] = &[
 // fidelity gap (note: not a blocker — the prod call sites are also covered by
 // `crates/mc-service/src/actors/*.rs::tests`).
 
+// The live-count gauges are delta-published from `LiveGauge`s whose metric
+// handles are resolved at construction, so each test binds the snapshot FIRST
+// and builds the metrics inside it; the construction-time zero-init (0) is the
+// reference every later absolute value is read against.
+
 #[test]
-fn actor_metrics_meeting_created_increments_meetings_active_gauge() {
-    let metrics = ActorMetrics::new();
+fn controller_metrics_slots_drive_meetings_and_participants_gauges() {
     let snap = MetricAssertion::snapshot();
+    let metrics = ControllerMetrics::new();
+    snap.gauge("mc_meetings_active").assert_value(0.0);
+    snap.gauge("mc_participants_active").assert_value(0.0);
 
-    metrics.meeting_created();
-    metrics.meeting_created();
-    metrics.meeting_created();
-
+    let mut meetings: Vec<_> = (0..3).map(|_| metrics.meeting_slot()).collect();
+    let participant = metrics.participant_slot();
     snap.gauge("mc_meetings_active").assert_value(3.0);
+    snap.gauge("mc_participants_active").assert_value(1.0);
+    assert_eq!(metrics.snapshot().meetings, 3);
 
-    metrics.meeting_removed();
+    meetings.remove(1);
     snap.gauge("mc_meetings_active").assert_value(2.0);
+    assert_eq!(metrics.snapshot().meetings, 2);
+    drop(meetings);
+    snap.gauge("mc_meetings_active").assert_value(0.0);
+    drop(participant);
+    snap.gauge("mc_participants_active").assert_value(0.0);
+    assert_eq!(metrics.snapshot().participants, 0);
 }
 
 #[test]
-fn actor_metrics_connection_created_increments_connections_active_gauge() {
-    let metrics = ActorMetrics::new();
+fn actor_metrics_connection_slots_drive_connections_active_gauge() {
     let snap = MetricAssertion::snapshot();
+    let metrics = ActorMetrics::new();
+    snap.gauge("mc_connections_active").assert_value(0.0);
 
-    metrics.connection_created();
-    metrics.connection_created();
-    metrics.connection_created();
-    metrics.connection_created();
-    metrics.connection_created();
-
+    let mut slots: Vec<_> = (0..5).map(|_| metrics.connection_slot()).collect();
     snap.gauge("mc_connections_active").assert_value(5.0);
 
-    metrics.connection_closed();
+    slots.pop();
     snap.gauge("mc_connections_active").assert_value(4.0);
+    assert_eq!(metrics.connection_count(), 4);
 }
 
 // ---------------------------------------------------------------------------
