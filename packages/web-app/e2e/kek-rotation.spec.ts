@@ -46,7 +46,6 @@ import {
 } from './cohortContexts.js';
 import { mcRotationBudget, ROTATION_POLL_MARGIN_MS } from './configEnv.js';
 import { bootstrapMeeting, kekGeneration } from './fixtures.js';
-import { mhAdmissionRejectionsByInstance } from './mcMetrics.js';
 import { expectHearsAtAllLayers } from './receiveEvidence.js';
 
 const TIMINGS = mcRotationBudget();
@@ -65,12 +64,11 @@ test.describe('story 2 S6 (joiner half): KEK rotation on leave', () => {
     try {
       for (let i = 0; i < 3; i += 1) opened.push(await openMember(browser, i));
       const meetingCode = await bootstrapMeeting(opened[0]!.token, 'E2E S6 rotation on leave');
-      const admissionBaseline = await mhAdmissionRejectionsByInstance();
       const members: JoinedMember[] = [];
       for (const m of opened) members.push(await joinMember(m, meetingCode));
       const [a, b, leaver] = members as [JoinedMember, JoinedMember, JoinedMember];
       const remaining = [a, b];
-      await expectHearsAtAllLayers(a, b, tonesOf(members), admissionBaseline);
+      await expectHearsAtAllLayers(a, b, tonesOf(members));
 
       const before = await Promise.all(remaining.map(memberKek));
       for (const [i, g] of before.entries()) {
@@ -111,10 +109,8 @@ test.describe('story 2 S6 (joiner half): KEK rotation on leave', () => {
         })
         .toBe(rotated);
       const cohort = [a.tone, b.tone, joiner.tone];
-      for (const sender of remaining)
-        await expectHearsAtAllLayers(joiner, sender, cohort, admissionBaseline);
-      for (const receiver of remaining)
-        await expectHearsAtAllLayers(receiver, joiner, cohort, admissionBaseline);
+      for (const sender of remaining) await expectHearsAtAllLayers(joiner, sender, cohort);
+      for (const receiver of remaining) await expectHearsAtAllLayers(receiver, joiner, cohort);
     } finally {
       await closeMembers(opened.filter((m) => !m.page.isClosed()));
     }

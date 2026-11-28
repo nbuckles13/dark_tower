@@ -42,7 +42,6 @@ import {
   handlerUrls,
   latestBusEventsOf,
 } from './fixtures.js';
-import { mhAdmissionRejectionsByInstance } from './mcMetrics.js';
 import {
   acceptedProbe,
   expectHearsAtAllLayers,
@@ -93,7 +92,6 @@ test.describe('story 2 S10a: partial connectivity (client handler lever)', () =>
       const aMember = await openMember(browser, 0);
       opened.push(aMember);
       const meetingCode = await bootstrapMeeting(aMember.token, 'E2E S10a partial connectivity');
-      const admissionBaseline = await mhAdmissionRejectionsByInstance();
       const a = await joinMember(aMember, meetingCode);
       const offered = handlerUrls(a.joined.handlerSet).sort();
       expect(
@@ -129,10 +127,10 @@ test.describe('story 2 S10a: partial connectivity (client handler lever)', () =>
 
       // A hears B and C; B and C each hear A — all three layers.
       const cohort = [a.tone, b.tone, c.tone];
-      await expectHearsAtAllLayers(a, b, cohort, admissionBaseline);
-      await expectHearsAtAllLayers(a, c, cohort, admissionBaseline);
-      await expectHearsAtAllLayers(b, a, cohort, admissionBaseline);
-      await expectHearsAtAllLayers(c, a, cohort, admissionBaseline);
+      await expectHearsAtAllLayers(a, b, cohort);
+      await expectHearsAtAllLayers(a, c, cohort);
+      await expectHearsAtAllLayers(b, a, cohort);
+      await expectHearsAtAllLayers(c, a, cohort);
 
       // B and C see each other ON the roster, marked with the WIRE token —
       // distinct from muted, and occupying no slot (so never fewer-sources).

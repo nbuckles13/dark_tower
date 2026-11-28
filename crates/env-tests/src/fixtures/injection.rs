@@ -6,12 +6,6 @@
 //! Built on [`super::mh_grpc`]; the ownership-gap caveat stated there applies
 //! to every injection here and is not restated.
 
-use std::time::Duration;
-
-use crate::fixtures::metrics::{
-    format_instance_map, gauge_by_instance_present, instance_for_pod_ip,
-};
-pub use crate::fixtures::metrics::{BASELINE_SETTLE_BOUND, PINNED_METRIC_BOUND};
 use crate::fixtures::mh_grpc::{self, Handler, ReleaseOnDrop};
 use crate::fixtures::participant::Participant;
 use crate::fixtures::PrometheusClient;
@@ -142,7 +136,8 @@ pub const INJECTION_MARGIN: u64 = 16;
 /// (`REDEPLOY_HINT`): pods whose image/config are unchanged are not restarted,
 /// so a converge leaves the wedge in place. A later run is not blocked by it —
 /// its meeting id is fresh — unless leaked registrations reach the cap, which
-/// [`injectable_handlers`] reports as a named PRECONDITION.
+/// MH then answers on the injection's own registration
+/// ([`Injection::register_full`] names it as a PRECONDITION).
 pub struct Injection<'a> {
     /// The pod this injection targets.
     pub handler: &'a Handler,
@@ -254,8 +249,22 @@ impl<'a> Injection<'a> {
             .register_meeting(mh_grpc::authed(self.token, request))
             .await
             .unwrap_or_else(|s| {
+                // RESOURCE_EXHAUSTED on a registration is MH's registered-meeting
+                // cap (its only whole-registration capacity refusal): THIS
+                // meeting id was new to the pod and the pod is full. Named as
+                // the leak it is, from MH's own reply for this meeting — no
+                // shared occupancy gauge is read to predict it.
+                let leak = if s.code() == tonic::Code::ResourceExhausted {
+                    " PRECONDITION (registration cap): the pod holds its maximum of registered \
+                     meetings, so this meeting id was refused. Registrations nothing releases: a \
+                     meeting's MC never completed EndMeeting (a killed harness, see Injection's \
+                     recovery note; compare mh_media_registered_meetings with pod uptime). An \
+                     environment/leak condition, not the behaviour under test."
+                } else {
+                    ""
+                };
                 panic!(
-                    "INJECT on {}: RegisterMeeting at generation {generation} refused ({:?}): {}",
+                    "INJECT on {}: RegisterMeeting at generation {generation} refused ({:?}): {}.{leak}",
                     self.handler.name,
                     s.code(),
                     s.message()
@@ -388,26 +397,23 @@ pub fn assert_mc_programmed_a_carrying_pod(injections: &[Injection<'_>]) {
 /// Every live MH pod IN `owner`'s HANDLER SET ([`mh_grpc::handlers`]: found by
 /// label, at least one, none Terminating or not Ready; filtered to the pods
 /// serving `owner`'s `media_handler_set` urls, through
-/// [`crate::fixtures::mh_address::pods_serving`]), after a PRECONDITION that
-/// each pod can register one more meeting: an injection registers the meeting
-/// on EVERY set pod, with the same policy, so no test needs to know which pod
-/// serves which WebTransport URL.
+/// [`crate::fixtures::mh_address::pods_serving`]): an injection registers the
+/// meeting on EVERY set pod, with the same policy, so no test needs to know
+/// which pod serves which WebTransport URL.
 ///
 /// ONLY SET MEMBERS (story 4 MH-2): an injection carries the REAL MC's
 /// endpoint and `mc_id`, so the pod HEARTBEATS that MC for the meeting. A set
 /// member is answered OWNED; a pod outside MC's set would be answered
 /// RELEASED (a misroute) within one interval and release the injected meeting
-/// mid-test, racing any per-pod assertion. Pods persist
-/// across runs (ADR-0038: nothing restarts an unchanged MH), so a pod can hold
-/// registrations a killed harness never released (see [`Injection`]'s "If
-/// cleanup is skipped"). At the cap, the injection would be refused as
-/// `rejected_meeting_cap` — a confusing registration refusal rather than the
-/// named leak it is. Read from the published gauges, per pinned pod.
-pub async fn injectable_handlers(
-    prom: &PrometheusClient,
-    settle_bound: Duration,
-    owner: &Participant,
-) -> Vec<Handler> {
+/// mid-test, racing any per-pod assertion.
+///
+/// No occupancy gauge is read here. The former precondition compared each
+/// pod's `mh_media_registered_meetings` with its limit, to name a pod full of
+/// leaked registrations before the injection met it. That is a pod-wide value
+/// other suites move, and the condition it predicted is answered per meeting
+/// anyway: MH refuses THIS meeting's registration with `RESOURCE_EXHAUSTED`,
+/// which [`Injection::register_full`] reports with the same leak triage.
+pub async fn injectable_handlers(owner: &Participant) -> Vec<Handler> {
     let set_pods = crate::fixtures::mh_address::pods_serving(
         owner.handler_set(),
         &crate::fixtures::mh_address::live_mh_addresses_by_pod().await,
@@ -422,43 +428,6 @@ pub async fn injectable_handlers(
         "PRECONDITION: {}'s handler set names no live MH pod ({set_pods:?}); nothing to inject on",
         owner.label
     );
-    let registered = gauge_by_instance_present(
-        prom,
-        "mh_media_registered_meetings",
-        handlers.len(),
-        settle_bound,
-    )
-    .await;
-    let limits = gauge_by_instance_present(
-        prom,
-        "mh_media_registered_meetings_limit",
-        handlers.len(),
-        settle_bound,
-    )
-    .await;
-    for h in &handlers {
-        let held = instance_for_pod_ip(&registered, &h.pod_ip).map(|(_, v)| v);
-        let limit = instance_for_pod_ip(&limits, &h.pod_ip).map(|(_, v)| v);
-        let (Some(held), Some(limit)) = (held, limit) else {
-            panic!(
-                "PRECONDITION: {} (pod IP {}) publishes no mh_media_registered_meetings / \
-                 _limit series (registered: {}, limit: {}) — a scrape/startup condition.",
-                h.name,
-                h.pod_ip,
-                format_instance_map(&registered),
-                format_instance_map(&limits),
-            );
-        };
-        assert!(
-            held + 1.0 <= limit,
-            "PRECONDITION: {} holds {held}/{limit} registered meetings, so the injection's new \
-             meeting id would be refused at the registration cap. Registrations nothing \
-             releases: a meeting's MC never completed EndMeeting (a killed harness, see \
-             Injection's recovery note; compare mh_media_registered_meetings with pod uptime). \
-             An environment/leak condition, not the behaviour under test.",
-            h.name
-        );
-    }
     handlers
 }
 
@@ -485,56 +454,6 @@ pub fn declared_source(
     disposition: SourceDisposition,
 ) -> SourceStream {
     source_stream(sender_id, u32::from(stream), mode, disposition)
-}
-
-/// Settled per-pod baselines for `promql` (shared by the MH attribution and
-/// video-forwarding suites), bounded by [`BASELINE_SETTLE_BOUND`].
-pub async fn baselines(
-    prom: &PrometheusClient,
-    promql: &str,
-) -> crate::fixtures::metrics::InstanceCounters {
-    crate::fixtures::metrics::settled_baseline(
-        prom,
-        promql,
-        BASELINE_SETTLE_BOUND,
-        "the assertion under test",
-    )
-    .await
-}
-
-/// Each pinned pod's counter rises by at least `at_least` past its baseline,
-/// within [`PINNED_METRIC_BOUND`]. A lower bound, so one stray event cannot
-/// satisfy it.
-pub async fn assert_rise(
-    prom: &PrometheusClient,
-    handlers: &[Handler],
-    promql: &str,
-    base: &crate::fixtures::metrics::InstanceCounters,
-    at_least: u32,
-    phase: &str,
-) {
-    for h in handlers {
-        let b = instance_for_pod_ip(base, &h.pod_ip).map_or(0.0, |(_, v)| v);
-        let target = b + f64::from(at_least);
-        crate::fixtures::metrics::poll_until_pinned_instance(
-            prom,
-            promql,
-            &h.pod_ip,
-            PINNED_METRIC_BOUND,
-            Duration::from_secs(2),
-            phase,
-            &format!(
-                ">= {target} (baseline {b} + the {at_least} test events sent to this pod). \
-                 If short, rule out TRANSPORT-OVERFLOW first: receive-buffer loss before \
-                 attribution is counted as transport_receive_dropped only at connection \
-                 TEARDOWN (it is forensic, not live), so read that series on this pod after \
-                 the run; a rise there is input-side loss, not an attribution fault, and is \
-                 never fixed by relaxing this gate"
-            ),
-            |v| v >= target,
-        )
-        .await;
-    }
 }
 
 /// Install `edges` + `declared` at `step` on every pod; require the apply and

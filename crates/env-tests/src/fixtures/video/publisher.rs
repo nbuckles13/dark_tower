@@ -50,6 +50,24 @@ pub enum PublisherMode {
     KeepSendingWhileMuted,
 }
 
+/// How the publisher ends a group's uni stream when the next group starts (or
+/// at [`VideoPublisher::finish`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GroupEnd {
+    /// FIN at the frame boundary: what a real publisher does.
+    #[default]
+    Fin,
+    /// FIXTURE-ONLY: instead of a FIN, write ONE more frame whose uplink label
+    /// differs from the stream's own, and wait for MH's STOP_SENDING. MH reads
+    /// a stream in order and stops it at a label change (a group is one
+    /// source), so the stop is per-stream evidence, on the publisher's own
+    /// connection, that MH has READ every frame the publisher wrote before it
+    /// — the group start included. A QUIC acknowledgement (what a FIN waits
+    /// for) says only that MH's transport received the bytes. The proven
+    /// groups are [`VideoPublisher::groups_read_by_peer`].
+    ReadProof,
+}
+
 /// A publisher's configuration. Build with [`Self::new`] and struct update.
 /// `Debug` omits the sender id, send id and label (stream identity, R-30).
 #[derive(Clone, Copy)]
@@ -70,6 +88,8 @@ pub struct VideoPublisherConfig {
     pub frame_interval: Duration,
     /// Payload bytes per frame (at least `KEY_ID_BYTES`).
     pub payload_len: usize,
+    /// How a group's stream is ended (default [`GroupEnd::Fin`]).
+    pub group_end: GroupEnd,
 }
 
 impl std::fmt::Debug for VideoPublisherConfig {
@@ -101,6 +121,7 @@ impl VideoPublisherConfig {
             mode: PublisherMode::Compliant,
             frame_interval: Duration::from_millis(20),
             payload_len: 200,
+            group_end: GroupEnd::Fin,
         }
     }
 
@@ -112,6 +133,10 @@ impl VideoPublisherConfig {
         );
     }
 }
+
+/// Failure bound on MH's STOP_SENDING for a [`GroupEnd::ReadProof`] frame
+/// (never a pass condition).
+const READ_PROOF_BOUND: Duration = Duration::from_secs(30);
 
 /// What one frame tick did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +165,10 @@ pub struct VideoPublisher<T: UplinkTransport> {
     transport: T,
     sched: GroupScheduler,
     stream: Option<T::Stream>,
+    /// The group the open stream carries.
+    stream_group: Option<u32>,
+    /// Groups whose stream ended in a [`GroupEnd::ReadProof`] stop.
+    read_by_peer: Vec<u32>,
     /// A decided group start whose first frame has not gone out yet.
     pending_group: bool,
     seq: u32,
@@ -165,6 +194,8 @@ impl<T: UplinkTransport> VideoPublisher<T> {
             cfg,
             transport,
             stream: None,
+            stream_group: None,
+            read_by_peer: Vec::new(),
             pending_group: false,
             seq: 0,
             directed: true,
@@ -196,18 +227,64 @@ impl<T: UplinkTransport> VideoPublisher<T> {
         }
     }
 
-    /// Finish the current group stream; a STOP_SENDING here is recorded, not
-    /// fatal (the stream is gone either way).
+    /// End the current group stream as [`GroupEnd`] says. A STOP_SENDING the
+    /// publisher did not ask for (on the FIN, or on the read-proof frame's
+    /// write) is recorded, not fatal (the stream is gone either way).
     async fn finish_stream(&mut self) {
-        if let Some(mut s) = self.stream.take() {
-            match s.finish().await {
-                Ok(()) => {}
-                Err(UplinkError::Stopped(_)) => self.sched.record_stopped_by_peer(),
-                Err(UplinkError::Other(e)) => {
-                    panic!("video publisher: finishing a group failed: {e}")
+        let Some(mut s) = self.stream.take() else {
+            return;
+        };
+        let group = self.stream_group.take();
+        let ended = match self.cfg.group_end {
+            GroupEnd::Fin => s.finish().await,
+            GroupEnd::ReadProof => {
+                let group = group.expect("an open stream carries a group");
+                self.seq = self.seq.wrapping_add(1);
+                let frame = encode_video_frame(&VideoFrameSpec {
+                    sender_id: self.cfg.sender_id,
+                    key_id_stream: self.cfg.directed_send_id,
+                    // Any label but the stream's own.
+                    label: !self.label(),
+                    stream_sequence: self.seq,
+                    gop_counter: group,
+                    group_start: false,
+                    payload_len: self.cfg.payload_len,
+                });
+                match s.write_all(&frame).await {
+                    // Stopped BEFORE the label change: not a proof.
+                    Err(e) => Err(e),
+                    Ok(()) => match tokio::time::timeout(READ_PROOF_BOUND, s.stopped()).await {
+                        Ok(Ok(_code)) => {
+                            self.read_by_peer.push(group);
+                            return;
+                        }
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => panic!(
+                            "video publisher: the peer did not stop a group stream within \
+                             {READ_PROOF_BOUND:?} of a frame whose label differs from the \
+                             stream's first (MH stops a stream at a label change)"
+                        ),
+                    },
                 }
             }
+        };
+        match ended {
+            Ok(()) => {}
+            Err(UplinkError::Stopped(_)) => self.sched.record_stopped_by_peer(),
+            Err(UplinkError::Other(e)) => panic!("video publisher: ending a group failed: {e}"),
         }
+    }
+
+    /// Change how the following group streams end (the open one included).
+    pub fn set_group_end(&mut self, group_end: GroupEnd) {
+        self.cfg.group_end = group_end;
+    }
+
+    /// The GoP counters of the groups whose stream ended in a
+    /// [`GroupEnd::ReadProof`] stop, in order: MH read every frame of each.
+    #[must_use]
+    pub fn groups_read_by_peer(&self) -> &[u32] {
+        &self.read_by_peer
     }
 
     /// MH stopped the stream under a write: record it, drop the stream, and
@@ -215,6 +292,7 @@ impl<T: UplinkTransport> VideoPublisher<T> {
     fn stopped_by_peer(&mut self) -> FrameOutcome {
         self.sched.record_stopped_by_peer();
         self.stream = None;
+        self.stream_group = None;
         self.awaiting_group = true;
         FrameOutcome::StoppedByPeer
     }
@@ -322,6 +400,7 @@ impl<T: UplinkTransport> VideoPublisher<T> {
                 Some(self.transport.open_uni().await.unwrap_or_else(|e| {
                     panic!("video publisher: opening a group stream failed: {e}")
                 }));
+            self.stream_group = Some(gop_counter);
         }
         let stream = self.stream.as_mut().expect("a group stream is open");
 
@@ -609,6 +688,71 @@ mod tests {
         let g = parse(&t, 2);
         assert_eq!(g.first_frame_group_start, Some(true));
         assert!(g.frames.iter().all(|f| f.gop_counter == 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_proof_group_ends_on_a_label_change_and_the_awaited_stop_never_a_fin() {
+        let every = Duration::from_millis(100);
+        let mut p = publisher(VideoPublisherConfig {
+            group_start: GroupStartSource::Periodic(every),
+            group_end: GroupEnd::ReadProof,
+            ..VideoPublisherConfig::new(4)
+        });
+        // 20 ms frames, 100 ms groups: groups 0 and 1 roll over, 2 is open.
+        p.run(12).await;
+        assert_eq!(
+            p.groups_read_by_peer(),
+            &[0, 1],
+            "a group is proven only once its stream was stopped: never the open one"
+        );
+        let t = p.transport().clone();
+        for (stream, group) in [(1, 0_u32), (2, 1)] {
+            let frames = parse(&t, stream).frames;
+            let (last, rest) = frames.split_last().expect("frames");
+            assert!(
+                rest.iter().all(|f| f.slot_id == VIDEO_SEND_ID),
+                "the group's own frames carry the directed label"
+            );
+            assert!(
+                last.slot_id != VIDEO_SEND_ID
+                    && !last.independently_decodable
+                    && last.gop_counter == group,
+                "the last frame is the label change, in the group it ends"
+            );
+        }
+        let wire = t.wire();
+        assert!(wire.contains(&Wire::Stopped(1)) && wire.contains(&Wire::Stopped(2)));
+        assert!(
+            !wire.iter().any(|w| matches!(w, Wire::Finished(_))),
+            "a read-proof group is never FINished"
+        );
+        assert!(
+            !p.events().contains(&PublisherEvent::StreamStoppedByPeer),
+            "the stop the publisher asked for is not an MH refusal of its media"
+        );
+        // Back to FIN: the open group ends cleanly and is NOT proven.
+        p.set_group_end(GroupEnd::Fin);
+        p.finish().await;
+        assert!(p.transport().wire().contains(&Wire::Finished(3)));
+        assert_eq!(p.groups_read_by_peer(), &[0, 1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_before_the_label_change_is_a_recorded_stop_not_a_read_proof() {
+        let mut t = MemoryTransport::new(None);
+        // Stream 1's third write is the read-proof frame.
+        t.stop.on_write = Some((1, 3));
+        let mut p = VideoPublisher::new(
+            t,
+            VideoPublisherConfig {
+                group_end: GroupEnd::ReadProof,
+                ..VideoPublisherConfig::new(4)
+            },
+        );
+        p.run(2).await;
+        p.finish().await;
+        assert!(p.groups_read_by_peer().is_empty());
+        assert!(p.events().contains(&PublisherEvent::StreamStoppedByPeer));
     }
 
     fn group_starts(p: &VideoPublisher<MemoryTransport>) -> Vec<GroupStartCause> {

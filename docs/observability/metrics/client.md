@@ -431,7 +431,7 @@ wrong side does not compile.
 handle exists from join, but constructing a handle emits nothing: video series are lazy
 or zero-initialised at first direction (`keyframes_produced`, `send_groups_abandoned`),
 and `send_directive_kind_missing` zero-inits for video at join only when video is
-published. The video read-back (`packages/web-app/e2e/multi-party-see.spec.ts`, story 3 C-C1) is baseline -> rise, not presence. **Cardinality:** each per-kind series doubles (x2) once
+published. The stored video kind labels are proven by `crates/env-tests/tests/31_gc_telemetry.rs` (`test_client_frame_counters_keep_their_names_and_kind_labels`), not by a browser read-back. **Cardinality:** each per-kind series doubles (x2) once
 video emits; `content_kind` adds no series today (one value per kind until screen share
 ships, when video gains a `screen` series); a patched client can add a third value, `invalid`, via the collector's
 exact rewrite (`collector.yaml` `delta_to_cumulative` figure).
@@ -443,10 +443,11 @@ datapoint carrying one kind key without the other (or one `invalid`) to `invalid
 (all or none at the store). **2026-10-26 rollout:** tabs still running a pre-2026-10-26
 SDK (`media_kind` only) read `invalid`/`invalid` until reloaded — that is not a patched
 client. Proven end
-to end by `crates/env-tests/tests/31_gc_telemetry.rs` (value rules) and the R-29 steps of
-`packages/web-app/e2e/multi-party-hear.spec.ts` / `multi-party-see.spec.ts` (read-backs
-select `media_kind` AND `content_kind="main"`; the kind-less arm fails on a series missing
-either label).
+to end by `crates/env-tests/tests/31_gc_telemetry.rs` (value rules, and
+`test_client_frame_counters_keep_their_names_and_kind_labels`: the sent and received frame
+counters posted with `media_kind` AND `content_kind="main"` are stored with exactly those
+labels and no kind-less twin), with the SDK's own emission pinned in
+`packages/sdk-core/src/media/setup/__tests__/mediaMetrics.test.ts`.
 
 ### The transmit/receive convention
 

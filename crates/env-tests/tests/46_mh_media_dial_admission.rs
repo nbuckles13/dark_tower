@@ -343,7 +343,8 @@ async fn a_left_participant_and_an_unheld_meeting_are_declined() {
             // held increments
             // `mh_media_meeting_teardowns_total{outcome="rejected_ownership"}`
             // and logs the ownership WARN; nothing alerts on that MH counter
-            // (precedent: 45), and 29 asserts >= baseline+1, so it tolerates it.
+            // (precedent: 45), and no env-test reads its value (29 checks only
+            // that the series EXISTS, so a rise cannot change its verdict).
             match mh_grpc::holding(&svc, h, &meeting_id, &owner_mc).await {
                 Holding::NotHeld => break,
                 Holding::Held => {

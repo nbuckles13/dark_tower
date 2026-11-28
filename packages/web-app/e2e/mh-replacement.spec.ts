@@ -60,8 +60,6 @@ import { expect } from 'playwright/test';
 import { joinMember, tonesOf, type JoinedMember } from './cohortContexts.js';
 import { withVideoDiagnostics } from './failureDiagnostics.js';
 import { connectedUrls, expectHearsSender, handlerSets, pollBus } from './fixtures.js';
-import type { InstanceCounters } from './instanceCounters.js';
-import { mhAdmissionRejectionsByInstance } from './mcMetrics.js';
 import { busContinuity, legTest as test } from './mhLeg.js';
 import { makeBeforeBreak, newRefs, refOf, refUnion } from './mhLegRules.js';
 import {
@@ -192,7 +190,6 @@ async function expectPairsResume(
     cohort,
     deadlineAt,
     fromMs,
-    admissionBaseline,
     phase,
   }: {
     readonly cohort: ReturnType<typeof tonesOf>;
@@ -200,19 +197,16 @@ async function expectPairsResume(
     readonly deadlineAt: number;
     /** Epoch ms: the event the recorded window is measured from. */
     readonly fromMs: number;
-    readonly admissionBaseline: InstanceCounters;
     readonly phase: string;
   },
 ): Promise<void> {
-  // On failure, the suite's ONE labelled dump (`failureDiagnostics.ts`: the S1
-  // MH-rejection classifier over the post-event baseline, MH/MC diagnostic
-  // reads, each page's own drops), appended to the ORIGINAL error.
+  // On failure, the suite's ONE labelled dump (`failureDiagnostics.ts`: each
+  // page's own drops and last video slots), appended to the ORIGINAL error.
   const pages = [...new Set(pairs.flatMap(([r, s]) => [r, s]))];
-  await withVideoDiagnostics(`${phase}: pairs resume`, admissionBaseline, pages, async () => {
+  await withVideoDiagnostics(`${phase}: pairs resume`, pages, async () => {
     for (const [r, s] of pairs) {
       await expectHearsSender(r.page, r.tone, s.tone, cohort, {
         timeoutMs: Math.max(1, deadlineAt - Date.now()),
-        admissionBaseline,
       });
       test.info().annotations.push({
         type: 'observed-resume-ms',
@@ -231,8 +225,6 @@ test.describe('story 4 C3: survive handler loss (MH replacement)', () => {
     leg,
   }) => {
     const owned = await leg.upScraped();
-    // Baseline only after Prometheus scraped the new MH, before any join.
-    const admission = await mhAdmissionRejectionsByInstance();
     const { probe: a, meetingCode, survivors } = await leg.placeOnOwned(0, owned, 'E2E C3 crash');
     const b = await joinMember(await leg.open(1, { blockHandlers: survivors }), meetingCode, {
       expectAllHandlers: false,
@@ -241,8 +233,7 @@ test.describe('story 4 C3: survive handler loss (MH replacement)', () => {
     const members = [a, b, c];
     const cohort = tonesOf(members);
     await expectConnectedOnlyTo(b, owned.address);
-    for (const [r, s] of orderedPairs(members))
-      await expectHearsAtAllLayers(r, s, cohort, admission);
+    for (const [r, s] of orderedPairs(members)) await expectHearsAtAllLayers(r, s, cohort);
 
     const pre = new Map(
       await Promise.all(members.map(async (m) => [m, await preEvent(m, owned.address)] as const)),
@@ -254,11 +245,7 @@ test.describe('story 4 C3: survive handler loss (MH replacement)', () => {
     // restart_count + 1, serving again within mh.sh's restart budget).
     const killedAt = Date.now();
     const restarted = await leg.pool.kill(owned.slot);
-    const restartObservedAt = Date.now();
     expect(restarted.pod_uid, 'CRASH: same pod, never a pod delete').toBe(owned.pod_uid);
-    // Same pod IP after an in-place restart: require a scrape of the NEW process.
-    await leg.waitScraped(restarted, restartObservedAt);
-    const postKillAdmission = await mhAdmissionRejectionsByInstance();
     const survivorBy = killedAt + leg.ceilings.survivorMs;
     const replacementBy = killedAt + leg.ceilings.replacementMs;
 
@@ -296,7 +283,6 @@ test.describe('story 4 C3: survive handler loss (MH replacement)', () => {
         cohort,
         deadlineAt: survivorBy,
         fromMs: killedAt,
-        admissionBaseline: postKillAdmission,
         phase: 'CRASH survivor',
       },
     );
@@ -306,7 +292,6 @@ test.describe('story 4 C3: survive handler loss (MH replacement)', () => {
         cohort,
         deadlineAt: replacementBy,
         fromMs: killedAt,
-        admissionBaseline: postKillAdmission,
         phase: 'CRASH replacement',
       },
     );
@@ -345,7 +330,6 @@ test.describe('story 4 C3: survive handler loss (MH replacement)', () => {
     leg,
   }) => {
     const owned = await leg.upScraped();
-    const admission = await mhAdmissionRejectionsByInstance();
     const { probe: a, meetingCode, survivors } = await leg.placeOnOwned(0, owned, 'E2E C3 planned');
     const b = await joinMember(await leg.open(1, { blockHandlers: survivors }), meetingCode, {
       expectAllHandlers: false,
@@ -354,8 +338,7 @@ test.describe('story 4 C3: survive handler loss (MH replacement)', () => {
     const members = [a, b, c];
     const cohort = tonesOf(members);
     await expectConnectedOnlyTo(b, owned.address);
-    for (const [r, s] of orderedPairs(members))
-      await expectHearsAtAllLayers(r, s, cohort, admission);
+    for (const [r, s] of orderedPairs(members)) await expectHearsAtAllLayers(r, s, cohort);
 
     // The NEGATIVE window opens here — BEFORE the target exists — and closes
     // only after the post-removal tone check.
@@ -410,7 +393,6 @@ test.describe('story 4 C3: survive handler loss (MH replacement)', () => {
       cohort,
       deadlineAt: drainedAt + leg.ceilings.survivorMs,
       fromMs: drainedAt,
-      admissionBaseline: admission,
       phase: 'PLANNED',
     });
 
@@ -430,7 +412,6 @@ test.describe('story 4 C3: survive handler loss (MH replacement)', () => {
     leg,
   }) => {
     const owned = await leg.upScraped();
-    const admission = await mhAdmissionRejectionsByInstance();
     // C (index 2, unblocked) probes the placement; A and B then join stranded.
     const {
       probe: c,
@@ -446,8 +427,7 @@ test.describe('story 4 C3: survive handler loss (MH replacement)', () => {
     const members = [a, b, c];
     const cohort = tonesOf(members);
     for (const m of [a, b]) await expectConnectedOnlyTo(m, owned.address);
-    for (const [r, s] of orderedPairs(members))
-      await expectHearsAtAllLayers(r, s, cohort, admission);
+    for (const [r, s] of orderedPairs(members)) await expectHearsAtAllLayers(r, s, cohort);
 
     const pre = new Map(
       await Promise.all(members.map(async (m) => [m, await preEvent(m, owned.address)] as const)),
@@ -455,10 +435,7 @@ test.describe('story 4 C3: survive handler loss (MH replacement)', () => {
 
     const killedAt = Date.now();
     const restarted = await leg.pool.kill(owned.slot);
-    const restartObservedAt = Date.now();
     expect(restarted.pod_uid, 'STRANDED: same pod, never a pod delete').toBe(owned.pod_uid);
-    await leg.waitScraped(restarted, restartObservedAt);
-    const postKillAdmission = await mhAdmissionRejectionsByInstance();
     const replacementBy = killedAt + leg.ceilings.replacementMs;
 
     for (const m of [a, b]) {
@@ -480,7 +457,6 @@ test.describe('story 4 C3: survive handler loss (MH replacement)', () => {
         cohort,
         deadlineAt: replacementBy,
         fromMs: killedAt,
-        admissionBaseline: postKillAdmission,
         phase: 'STRANDED',
       },
     );

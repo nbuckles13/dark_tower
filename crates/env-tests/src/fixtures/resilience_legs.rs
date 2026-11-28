@@ -19,9 +19,7 @@ use crate::fixtures::loki::{
 };
 use crate::fixtures::mc_session::MhSession;
 use crate::fixtures::media::{assert_relayed_on_slot, bind_until_received};
-use crate::fixtures::metrics::{poll_until_pinned_instance, PINNED_METRIC_BOUND};
 use crate::fixtures::participant::{reach, slots_of, HandlerSetView, Participant, AUDIO};
-use crate::fixtures::PrometheusClient;
 
 /// Shared poll interval for the config-gauge reads (a cadence, not a bound).
 pub const POLL: Duration = Duration::from_secs(2);
@@ -50,31 +48,6 @@ pub async fn connected_cluster() -> ClusterConnection {
     cluster.check_ac_health().await.expect("AC must be running");
     cluster.check_gc_health().await.expect("GC must be running");
     cluster
-}
-
-/// The owned MH's registered-meetings gauge. NOT read by the resilience legs
-/// any more (they ask the MH about their own meeting, `mh_grpc::holding`);
-/// its one remaining reader is `tests/28_mh_egress_admission.rs`, whose
-/// conversion is tracked separately. Delete it with that reader.
-pub const MH_REGISTERED_MEETINGS: &str = "sum by (instance) (mh_media_registered_meetings)";
-
-/// The pinned value of `promql` on the pod at `pod_ip`, waiting only for the
-/// series to be scraped. Every series read this way is zero-initialised at
-/// process start, so ABSENCE is a presence failure, never a zero. NOT used by
-/// the resilience legs any more; its one remaining caller is
-/// `tests/28_mh_egress_admission.rs` (see [`MH_REGISTERED_MEETINGS`]).
-pub async fn pinned(prom: &PrometheusClient, promql: &str, pod_ip: &str, phase: &str) -> f64 {
-    poll_until_pinned_instance(
-        prom,
-        promql,
-        pod_ip,
-        PINNED_METRIC_BOUND,
-        POLL,
-        phase,
-        "present (zero-initialised at start)",
-        |_| true,
-    )
-    .await
 }
 
 /// The handler id of the member THIS meeting's participants see as

@@ -2,28 +2,20 @@
 //
 // Story 3 C-C1: the ONE on-failure diagnostics wrapper for the video specs.
 //
-// A video scenario that fails can fail for three very different reasons, with
-// three different owners, and the dump labels each so triage starts in the
-// right place:
-//
-//   1. MH BUDGET REJECTION — the S1 classifier (`mcMetrics.diagnoseMissingSender`
-//      over the admission baseline taken BEFORE the joins);
-//   2. PENDING EDGES / MISSING KEYFRAME EVENTS — MH's pending gauge and keyframe
-//      request counters, MC's video slot-state distribution
-//      (`mcMetrics.videoDiagnosticReads`);
-//   3. CLIENT FAULT — each page's own bus: drops by the SDK's closed reject
-//      reason (`videoBusShape.parseReceiveDrops`) and the last `videoSlots`
-//      sample (lumas omitted).
-//
-// Pod- and fleet-level reads are DIAGNOSTICS ONLY, never assertions. This module
-// builds no PromQL (every query string lives in `mcMetrics.ts`).
+// The dump is PER ENTITY: each open page's own bus — receive drops by the
+// SDK's closed reject reason (`videoBusShape.parseReceiveDrops`) and the last
+// `videoSlots` sample (lumas omitted). It reads NO Prometheus series (operator
+// ruling, 2026-11-28): MH's admission and keyframe counters and MC's
+// slot-state counter are process-wide, so they say nothing about the meeting
+// that failed, and the suite no longer reads them even to decorate a failure.
+// Triage of an MH budget rejection or a stuck pending edge starts from MH's
+// and MC's own dashboards and logs, not from this dump.
 //
 // BOUNDED: the dump must finish before the test's own ceiling, or Playwright
 // reports "Test timeout exceeded" and the original failure is lost. Worst case
-// ≈ 15 s (the S1 settle) + 5 s (its reads) + 5 s (the parallel MH/MC reads,
-// each fetch bounded) + pages × `PAGE_READ_BOUND_MS` (3 s; a wedged renderer is
-// reported as TIMED OUT, never waited on) — ≈ 37 s for four pages, well inside
-// every video spec's margin (each ceiling is ≥ 3× its passing path).
+// is pages × `PAGE_READ_BOUND_MS` (3 s; a wedged renderer is reported as TIMED
+// OUT, never waited on) — 12 s for four pages, well inside every video spec's
+// margin (each ceiling is ≥ 3× its passing path).
 //
 // THE ORIGINAL ERROR IS RETHROWN UNCHANGED — the same object, with the dump
 // appended to its message and attached to the test — and a dump that itself
@@ -32,11 +24,9 @@
 
 import { test, type Page } from 'playwright/test';
 import { latestBusEventsOf } from './fixtures.js';
-import type { InstanceCounters } from './instanceCounters.js';
-import { diagnoseMissingSender, videoDiagnosticReads } from './mcMetrics.js';
 import { parseReceiveDrops, withoutLumas } from './videoBusShape.js';
 
-/** A page whose bus the client-fault section reads. */
+/** A page whose bus the dump reads. */
 export interface DiagnosedPage {
   readonly label: string;
   readonly page: Page;
@@ -90,27 +80,12 @@ async function clientSection(pages: readonly DiagnosedPage[]): Promise<string> {
 /** Build the labelled dump. Never throws. */
 export async function videoFailureDump(
   what: string,
-  admissionBaseline: InstanceCounters,
   pages: readonly DiagnosedPage[] = [],
 ): Promise<string> {
-  const sections: string[] = [`=== video failure diagnostics: ${what} ===`];
-  try {
-    const s1 = await diagnoseMissingSender(admissionBaseline, what);
-    sections.push(`[1] MH budget rejection (S1): ${s1.report}`);
-  } catch (err) {
-    sections.push(`[1] MH budget rejection (S1): READ FAILED: ${String(err)}`);
-  }
-  try {
-    const reads = await videoDiagnosticReads();
-    sections.push(
-      '[2] pending edges / keyframe events / MC video slot states:\n' +
-        reads.map((r) => `  ${r.label}: ${r.value}`).join('\n'),
-    );
-  } catch (err) {
-    sections.push(`[2] pending / keyframe reads: READ FAILED: ${String(err)}`);
-  }
-  sections.push(`[3] client fault (each page's own bus):\n${await clientSection(pages)}`);
-  return sections.join('\n');
+  return (
+    `=== video failure diagnostics: ${what} ===\n` +
+    `each page's own bus:\n${await clientSection(pages)}`
+  );
 }
 
 /**
@@ -119,7 +94,6 @@ export async function videoFailureDump(
  */
 export async function withVideoDiagnostics<T>(
   what: string,
-  admissionBaseline: InstanceCounters,
   pages: readonly DiagnosedPage[] | (() => readonly DiagnosedPage[]),
   fn: () => Promise<T>,
 ): Promise<T> {
@@ -128,11 +102,7 @@ export async function withVideoDiagnostics<T>(
   } catch (err) {
     let dump: string;
     try {
-      dump = await videoFailureDump(
-        what,
-        admissionBaseline,
-        typeof pages === 'function' ? pages() : pages,
-      );
+      dump = await videoFailureDump(what, typeof pages === 'function' ? pages() : pages);
     } catch (dumpErr) {
       dump = `video failure diagnostics FAILED: ${String(dumpErr)}`;
     }

@@ -148,10 +148,7 @@ export async function sampleWindow<T>(opts: SampleWindowOptions<T>): Promise<T[]
  * failure-only bound) has passed, calling `wait` between reads. Returns
  * whether it converged and the LAST read; the caller words its own failure.
  * An error thrown by `read` fails AT ONCE (never retried). `fixtures.ts:pollBus`
- * is it on the bus cadence; `mhLeg.ts`'s Prometheus waits and
- * `mcMetrics.ts:diagnoseMissingSender`'s settle wait use it on theirs. Here,
- * not in `fixtures.ts`, so `mcMetrics.ts` (which `fixtures.ts` imports) can
- * use it without an import cycle.
+ * is it on the bus cadence; `mhLeg.ts`'s Prometheus waits use it on theirs.
  */
 export async function pollConverge<T>(
   read: () => Promise<T>,

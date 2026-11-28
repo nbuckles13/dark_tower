@@ -23,6 +23,15 @@ export const SETTLE_RECOMPUTES = 2;
 export const METRICS_SCRAPE_CEILING_MS = 30_000;
 /** `eventual.rs` ConsistencyCategory::LogAggregation: the log-ingest (Loki) ceiling. */
 export const LOG_AGGREGATION_CEILING_MS = 45_000;
+/**
+ * The Prometheus scrape jobs the legs read `up` and config gauges from — SSoT
+ * the `job_name:` keys in `infra/kubernetes/observability/prometheus.yml`
+ * (drift-tested by `tests/scrapeJobNames.test.ts`: a rename would otherwise
+ * empty every read keyed on the job).
+ */
+export const MH_SCRAPE_JOB = 'mh-service';
+export const GC_SCRAPE_JOB = 'gc-service';
+export const MC_SCRAPE_JOB = 'mc-service';
 /** Reason tokens of this file's own waits (the Rust legs use the same words). */
 export const REMOVED_MH_STILL_SELECTABLE = 'removed-mh-still-selectable';
 

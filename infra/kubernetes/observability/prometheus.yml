@@ -48,15 +48,36 @@ rule_files:
 # left alone, so the infra jobs (prometheus, kube-state-metrics, node-exporter,
 # kubelet) keep the global cadence and their timeouts, and `otel-collector`
 # keeps its own per-job value.
-#   - MC and GC are 5s ON PURPOSE, finer than the 10s the local-only compose
-#     file (infra/docker/prometheus/prometheus.yml) intends. The env-test
-#     `mh_notifications` serial group gates on per-instance MC counters, so MC
-#     is on the fast path; do not "restore" 10s here.
-#   - The env-tests' stability-wait settle is derived from THIS value
-#     (`SERVICE_JOB_SCRAPE_INTERVAL_SECS` in
+#   - MC and GC are 5s, finer than the 10s the local-only compose file
+#     (infra/docker/prometheus/prometheus.yml) intends. The ORIGINAL reason is
+#     gone (2026-11-28): no env-test or browser e2e waits on a per-instance MC
+#     counter any more (the `mh_notifications` serial group and every such gate
+#     were removed). What still rides on the cadence:
+#       * GC — every MH-pool leg ends by waiting, per GC replica, until the
+#         SCRAPED `gc_mh_available` and recompute series show the removed MH
+#         unselectable (`wait_removed_mh_unselectable` in
+#         crates/env-tests/src/fixtures/gc_fleet.rs; browser twin in
+#         packages/web-app/e2e/mhLeg.ts). That is a pass-path wait of at least
+#         one GC scrape per leg, so GC's interval is test time until a GC API
+#         replaces the read.
+#       * MH — `MhSlot::wait_scraped` (crates/env-tests/src/fixtures/mh_pool.rs;
+#         twin in mhLeg.ts) waits for `up == 1` on each run-owned MH: one MH
+#         scrape per leg.
+#       * MC and AC — nothing waits on a moving series of either (config gauges
+#         are read for presence, bounded by a first scrape). They stay at 5s
+#         only because the four service jobs are treated as ONE cadence: the
+#         settle copy in the next bullet is checked against the MAX of the
+#         four, and the anchored alert `for:` derivations
+#         (crates/env-tests/tests/33_alert_rules_loaded.rs, term "service-job
+#         scrape_interval") add that same max. Raising MC or AC is therefore a
+#         change to those two, not a test-speed regression.
+#   - The env-tests' scrape settle — today the failure ceiling of
+#     `MhSlot::wait_scraped`, 2 x `service_job_scrape_settle` — is derived from
+#     a COPY of this value (`SERVICE_JOB_SCRAPE_INTERVAL_SECS` in
 #     crates/env-tests/src/fixtures/metrics.rs, ANCHOR (DRY)) and checked
-#     against the LIVE config before every wait: raising it here without that
-#     constant fails the env-tests loudly (`settle-not-above-scrape-interval`).
+#     against the LIVE config before it is used: raising the interval here
+#     without that constant fails the env-tests loudly
+#     (`settle-not-above-scrape-interval`).
 #   - TIMEOUT, a decision rather than an accident: these jobs set no
 #     `scrape_timeout`, so Prometheus clamps the global default (10s) to the
 #     job interval — 5s. If a pod's /metrics ever took longer than that, the

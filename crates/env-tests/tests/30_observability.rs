@@ -11,11 +11,8 @@ use env_tests::cluster::ClusterConnection;
 use env_tests::eventual::{assert_eventually, ConsistencyCategory};
 use env_tests::fixtures::collector::{assert_collector_log_has_no_secrets, collector_log};
 use env_tests::fixtures::loki::require_loki;
-use env_tests::fixtures::metrics::{
-    format_instance_map, instances_exceeding_baseline, poll_until_any_instance_above,
-};
 use env_tests::fixtures::PrometheusClient;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Helper to create a cluster connection for tests.
 async fn cluster() -> ClusterConnection {
@@ -604,24 +601,17 @@ async fn zero_initialized_counter_is_present_at_zero_on_a_running_pod() {
 // OTLP export, end to end (web-stack + OTel 0.33 upgrade devloop, 2026-10-04)
 // ============================================================================
 //
-// Unit/integration harnesses never exercise the real exporter; these two tests
-// do. The first proves spans ARRIVE at the collector; the second proves inbound
-// trace context CONTINUES across GC → MC and GC → AC (one trace_id under each
-// service), which is the deployed-config check for the request-span level and
+// Unit/integration harnesses never exercise the real exporter; this test does.
+// It sends ONE join carrying a trace id minted for this run and finds that id
+// under GC, MC and AC in the collector's own output: the spans ARRIVED at the
+// collector, and inbound trace context CONTINUES across GC → MC and GC → AC —
+// the deployed-config check for the request-span level and
 // `with_context_activation(false)`.
-
-/// The collector's own telemetry job (`otel-collector-telemetry` in
-/// `infra/kubernetes/observability/prometheus.yml`), scraped on port 8888.
-const COLLECTOR_TELEMETRY_JOB: &str = "otel-collector-telemetry";
-
-/// Greppable: the accepted-spans series did not exist before the test drove any
-/// traffic. Distinct from [`TRIAGE_COLLECTOR_NO_RISE`] — a missing series means
-/// the collector or its scrape is not wired at all, not that this test's spans
-/// were lost.
-const TRIAGE_COLLECTOR_SERIES_ABSENT: &str = "collector-accepted-spans-series-absent";
-
-/// Greppable: the series existed but did not rise after GC → MC traffic.
-const TRIAGE_COLLECTOR_NO_RISE: &str = "collector-accepted-spans-did-not-rise";
+//
+// No collector counter is read. `otelcol_receiver_accepted_spans` /
+// `_refused_spans` are process-wide (every service exports continuously), so a
+// rise or a non-rise says nothing about this test's spans; the trace id is the
+// per-entity evidence that they arrived.
 
 /// Greppable: the collector log holds no global-controller span at all in the
 /// window, so "continuity broken" cannot be judged (nothing was exported).
@@ -672,63 +662,6 @@ async fn join_fresh_meeting(
         response.status().is_success(),
         "GC join should succeed, got {}",
         response.status()
-    );
-}
-
-#[tokio::test]
-async fn otlp_spans_reach_the_collector_and_none_are_refused() {
-    let cluster_conn = cluster().await;
-    let cluster = &cluster_conn;
-    let prom = PrometheusClient::new(&cluster.prometheus_base_url);
-    let accepted = format!(
-        r#"sum by (instance) (otelcol_receiver_accepted_spans{{job="{COLLECTOR_TELEMETRY_JOB}"}})"#
-    );
-    let refused = format!(
-        r#"sum by (instance) (otelcol_receiver_refused_spans{{job="{COLLECTOR_TELEMETRY_JOB}"}})"#
-    );
-
-    // Precondition: the series must already exist. The services export spans
-    // continuously (MC/MH → GC heartbeats), so an absent series means the
-    // collector, its receiver or its scrape is broken — not a pass, and not
-    // the same failure as "did not rise".
-    let accepted_baseline = prom.instance_counter_map(&accepted).await;
-    assert!(
-        !accepted_baseline.is_empty(),
-        "{TRIAGE_COLLECTOR_SERIES_ABSENT}: `{accepted}` returned no series before any test \
-         traffic — check the collector pod, its OTLP receiver and the \
-         `{COLLECTOR_TELEMETRY_JOB}` scrape job"
-    );
-    // Refused is healthy-zero and may be absent until the first refusal; an
-    // absent instance reads as 0 in the comparison below.
-    let refused_baseline = prom.instance_counter_map(&refused).await;
-
-    let user = own_otlp_user(cluster).await;
-    join_fresh_meeting(cluster, &user, None).await;
-
-    poll_until_any_instance_above(
-        &prom,
-        &accepted,
-        &accepted_baseline,
-        ConsistencyCategory::MetricsScrape.timeout(),
-        Duration::from_secs(1),
-        |current| {
-            format!(
-                "{TRIAGE_COLLECTOR_NO_RISE}: `{accepted}` did not rise after a GC → MC join. \
-                 baseline={} current={}",
-                format_instance_map(&accepted_baseline),
-                format_instance_map(current)
-            )
-        },
-    )
-    .await;
-
-    let refused_now = prom.instance_counter_map(&refused).await;
-    let risen = instances_exceeding_baseline(&refused_baseline, &refused_now);
-    assert!(
-        risen.is_empty(),
-        "collector refused spans during the test on {risen:?}: baseline={} now={}",
-        format_instance_map(&refused_baseline),
-        format_instance_map(&refused_now)
     );
 }
 

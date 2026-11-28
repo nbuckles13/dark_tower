@@ -76,12 +76,7 @@ test.describe('story 3 R-16 / R-18: server video mute, per kind, and the resume 
       for (const r of [a, c, d]) await scenario.expectVideo(r.label, 'B video server-muted');
       // The OTHER kind keeps flowing.
       const audio = [a, b, c, d].map(asAudioMember);
-      await expectHearsAtAllLayers(
-        audio[0]!,
-        audio[1]!,
-        tonesOf(audio),
-        scenario.admissionBaseline,
-      );
+      await expectHearsAtAllLayers(audio[0]!, audio[1]!, tonesOf(audio));
       await expect(b.page.getByTestId('server-mute-state-video')).toHaveAttribute(
         'data-server-muted',
         'true',

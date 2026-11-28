@@ -75,18 +75,8 @@ test.describe('story 3: publish-capability mixes', () => {
       const audioSenders = [asAudioMember(a!), asAudioMember(c!)];
       const cohort = tonesOf(audioSenders);
       await scenario.diagnosed('audio of A and C', async () => {
-        await expectHearsAtAllLayers(
-          audioSenders[0]!,
-          audioSenders[1]!,
-          cohort,
-          scenario.admissionBaseline,
-        );
-        await expectHearsAtAllLayers(
-          audioSenders[1]!,
-          audioSenders[0]!,
-          cohort,
-          scenario.admissionBaseline,
-        );
+        await expectHearsAtAllLayers(audioSenders[0]!, audioSenders[1]!, cohort);
+        await expectHearsAtAllLayers(audioSenders[1]!, audioSenders[0]!, cohort);
         for (const r of [b!, d!]) {
           for (const s of audioSenders) await expectReceiveLayers(r, s);
         }
@@ -148,12 +138,7 @@ test.describe('story 3: publish-capability mixes', () => {
       const cohort = tonesOf([a!, b!, c!].map(asAudioMember));
       await scenario.diagnosed('B hears', async () => {
         for (const s of [a!, c!]) {
-          await expectHearsAtAllLayers(
-            asAudioMember(b!),
-            asAudioMember(s),
-            cohort,
-            scenario.admissionBaseline,
-          );
+          await expectHearsAtAllLayers(asAudioMember(b!), asAudioMember(s), cohort);
         }
       });
       // C sees and hears both.

@@ -20,7 +20,6 @@ import { expect, test } from 'playwright/test';
 import { closeMembers, joinMember, openMember, type Member } from './cohortContexts.js';
 import { cohortSize, SUITE_AUDIO_RECEIVE_SLOTS } from './cohort.js';
 import { bootstrapMeeting } from './fixtures.js';
-import { mhAdmissionRejectionsByInstance } from './mcMetrics.js';
 import {
   acceptedProbe,
   keyedProbe,
@@ -48,7 +47,6 @@ test.describe('story 2 S2: under-fill and over-subscription', () => {
       const receiver = await openMember(browser, 0, { audioReceiveSlots: String(R_SLOTS) });
       opened.push(receiver);
       const meetingCode = await bootstrapMeeting(receiver.token, 'E2E S2 over-subscription');
-      const admissionBaseline = await mhAdmissionRejectionsByInstance();
 
       const r = await joinMember(receiver, meetingCode, { expectedSlots: R_SLOTS });
 
@@ -64,7 +62,7 @@ test.describe('story 2 S2: under-fill and over-subscription', () => {
       await expect(r.page.getByTestId('slot-list').locator('li'), 'exactly N=2 cells').toHaveCount(
         R_SLOTS,
       );
-      await expectHearsAtAllLayers(r, s1, [r.tone, s1.tone], admissionBaseline);
+      await expectHearsAtAllLayers(r, s1, [r.tone, s1.tone]);
 
       // Phase 2 — over-subscription, one sender at a time.
       const s2m = await openMember(browser, 2);
@@ -78,8 +76,8 @@ test.describe('story 2 S2: under-fill and over-subscription', () => {
       await waitForSenderSlotState(s1, s3, 'active');
 
       const cohort = [r.tone, s1.tone, s2.tone, s3.tone];
-      await expectHearsAtAllLayers(r, s1, cohort, admissionBaseline);
-      await expectHearsAtAllLayers(r, s2, cohort, admissionBaseline);
+      await expectHearsAtAllLayers(r, s1, cohort);
+      await expectHearsAtAllLayers(r, s2, cohort);
       const assignments = await latestAssignments(r);
       expect(
         assignments.map((a) => a.senderId).sort(),
@@ -91,7 +89,7 @@ test.describe('story 2 S2: under-fill and over-subscription', () => {
       ).toBe(true);
 
       // The third sender: absent at R, WHILE it sends and a full-N receiver hears it.
-      await expectHearsAtAllLayers(s1, s3, cohort, admissionBaseline);
+      await expectHearsAtAllLayers(s1, s3, cohort);
       await observeWindow(
         [
           // Zero at BOTH layers at R: nothing keyed to s3 even arrives (L1), and so
