@@ -4,7 +4,7 @@
 //! # The rule (narrowed on purpose)
 //!
 //! A suite that releases MH state behind MC's back (the injection suites:
-//! `fixtures::injection`), or a meeting that `tests/40_resilience.rs`'s legs
+//! `fixtures::injection`), or a meeting that the `tests/40_resilience_*.rs` legs
 //! depend on (its legs and their placement misses), MUST end its meeting
 //! through this module before it returns. Such a meeting left alive is the
 //! orphan class: MC holds it for its disconnect grace, declares the handlers
