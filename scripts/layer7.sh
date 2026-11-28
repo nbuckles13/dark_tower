@@ -26,10 +26,10 @@
 #     the diff — and its edges on that MH break the env-test's own exclusivity checks
 #     (`foreign-mh-activity`).
 #   * the browser suite proves server-side effects by MC-wide counter rises
-#     (packages/web-app/e2e/mcMetrics.ts): mc_session_join_failures_total{jwt_validation},
-#     mc_participant_mh_status_total, mc_participant_leaves_total. The Rust suite drives the
-#     SAME series (24_join_flow.rs test_mc_rejects_invalid_meeting_token, 26_mh_quic.rs
-#     Scenario 7, every teardown), so concurrent runs turn those proofs into false greens.
+#     (packages/web-app/e2e/mcMetrics.ts): mc_participant_mh_status_total is the one MC
+#     series still read (the join-failure and leave reads were removed 2026-11-28; the rest
+#     go with the global-counter ban). The Rust suite drives the SAME series (26_mh_quic.rs
+#     Scenario 7), so concurrent runs turn that proof into a false green.
 # The supported way to overlap them is ONE SUITE PER CLUSTER: the CI-only DEVLOOP_LAYER7_SUITE
 # selector below, one CI job per suite, each with its own Kind cluster.
 #
@@ -326,6 +326,9 @@ __run_env_tests() {
   emit_step_duration env-test-build "$suite_start"
   if (( rc != 0 )); then
     printf 'Layer7: env-test build (%s --no-run) exited %s — no env-test binary ran (full output: %s).\n' "${base[*]}" "$rc" "$ENV_TEST_LOG" >&2
+    if (( (rc == 124 || rc == 137) && $(layer_now) - suite_start >= ENV_TEST_TIMEOUT )); then
+      printf 'Layer7: env-test suite hit DEVLOOP_ENV_TEST_TIMEOUT=%ss during the BUILD — not a compile error: a cold cache, or another cargo holding the build lock of this clone (devloop-validation.md §6.7).\n' "$ENV_TEST_TIMEOUT" >&2
+    fi
     emit_status FAIL env-tests-failed | tee_collect_statuses
     return 0
   fi
@@ -368,8 +371,10 @@ __run_env_tests() {
     rc=${PIPESTATUS[0]}
     set -e
     emit_step_duration "env-test:${u}" "$t0"
-    if (( rc == 124 || rc == 137 )); then
-      # timeout(1): 124 = killed at the limit, 137 = needed the SIGKILL follow-up.
+    # timeout(1): 124 = killed at the limit, 137 = needed the SIGKILL follow-up. Both are
+    # also what a binary that died on its OWN reports (137 = SIGKILLed, e.g. the OOM killer),
+    # so the exit code alone is never read as an overrun: the limit must have elapsed.
+    if (( (rc == 124 || rc == 137) && $(layer_now) - t0 >= limit )); then
       if (( limit < ENV_TEST_BINARY_BUDGET )); then
         suite_hit=1; notrun+=("${u} (killed mid-run)")
       else
