@@ -306,6 +306,18 @@ pub const MC_MH_DISCONNECTED: LogLine = LogLine {
     message: "Participant disconnected from MH",
 };
 
+/// `crates/mc-service/src/actors/meeting_media.rs` (`sync_routing`): the
+/// connectivity MC has OBSERVED for `participant_id` (the per-join id of MC's
+/// `JoinResponse`) changed; `connected_mh_ids` is the comma-joined set of
+/// handler ids it is now connected to. Server-observed (MH's notifications),
+/// never the client's `MediaConnectionUpdate`. Read by the browser suite
+/// (`packages/web-app/e2e/mcLoki.ts`, pinned to this const by name).
+pub const MC_CONNECTIVITY_CHANGED: LogLine = LogLine {
+    app: "mc-service",
+    target: "mc.actor.meeting",
+    message: "Participant media connectivity changed",
+};
+
 /// `crates/gc-service/src/services/mh_replacement.rs` (`emit_report`): GC
 /// answered one AcquireMediaHandler naming `handler_id` as the REPLACED
 /// handler, with `trigger` and `outcome` (`granted` | `no_capacity` | ...).
@@ -416,6 +428,21 @@ pub const MH_END_MEETING_NOT_HELD: LogLine = LogLine {
     message: "EndMeeting for a meeting this handler does not hold; acknowledged as a no-op",
 };
 
+/// `crates/mh-service/src/main.rs` (`main`): THE MH startup line, one per
+/// PROCESS incarnation, carrying the process's own `handler_id` and the
+/// `webtransport_advertise_address` it registers with GC (among every other
+/// effective config value). It has no explicit `target:`, so its target is
+/// the binary's module path (`mh_service`; the pin derives that from the
+/// emitter's path). It names no meeting and — for a reader that does not yet
+/// know the id — no key: read it from ONE pod's stream ([`ScopeKey::pod`]),
+/// from the current container's start
+/// ([`crate::fixtures::mh_address::startup_lines`], its one reader).
+pub const MH_STARTED: LogLine = LogLine {
+    app: "mh-service",
+    target: "mh_service",
+    message: "Configuration loaded successfully",
+};
+
 /// `release_kind` of [`MH_MEETING_RELEASED`] when MC removed the handler as
 /// Dead: `ReleaseKind::Removal(RemovalTrigger::HeartbeatTimeout)`, as `{:?}`
 /// prints it (`crates/mh-service/src/session/release.rs`,
@@ -516,6 +543,10 @@ pub struct Emitter {
     /// Per-arm pins, for fields only SOME emissions carry: each group must be
     /// carried, together, by at least one emission of the line.
     pub some: &'static [&'static [&'static str]],
+    /// The emitting macro names NO `target:`: the line's target is the
+    /// module path of `file`, which the pin derives (a crate root only) and
+    /// holds `line.target` to.
+    pub implicit_target: bool,
 }
 
 const fn emitter(line: LogLine, file: &'static str, fields: &'static [&'static str]) -> Emitter {
@@ -524,6 +555,7 @@ const fn emitter(line: LogLine, file: &'static str, fields: &'static [&'static s
         file,
         fields,
         some: &[],
+        implicit_target: false,
     }
 }
 
@@ -612,7 +644,13 @@ pub const EMITTERS: &[Emitter] = &[
         file: MC_PLANNED_SRC,
         fields: &["meeting_id", "old_handler_id", "trigger", "outcome"],
         some: &[&["target"], &["target", "new_handler_id"]],
+        implicit_target: false,
     },
+    emitter(
+        MC_CONNECTIVITY_CHANGED,
+        "crates/mc-service/src/actors/meeting_media.rs",
+        &["meeting_id", "participant_id", "connected_mh_ids"],
+    ),
     emitter(
         MC_MH_DISCONNECTED,
         "crates/mc-service/src/grpc/media_coordination.rs",
@@ -657,6 +695,16 @@ pub const EMITTERS: &[Emitter] = &[
         MH_SESSION_SRC,
         &["meeting_id", "caller_mc_id"],
     ),
+    Emitter {
+        line: MH_STARTED,
+        file: "crates/mh-service/src/main.rs",
+        fields: &[
+            crate::fixtures::mh_address::HANDLER_ID_FIELD,
+            crate::fixtures::mh_address::LOG_FIELD,
+        ],
+        some: &[],
+        implicit_target: true,
+    },
 ];
 
 /// Backward slack on a scope's start: host and MC-pod clocks can disagree by
@@ -745,12 +793,14 @@ pub fn control_grpc_path(marker: Uuid) -> String {
 
 /// What a scoped read is keyed by: ONE JSON field's exact value (a meeting
 /// id, a handler id), optionally narrowed to ONE pod's stream (promtail's
-/// `pod` label) for a line that names no emitter. Built only through its
-/// constructors, so the LogQL it renders cannot be broken by its value.
+/// `pod` label) for a line that names no emitter — or ONE pod's stream alone
+/// ([`ScopeKey::pod`]), for a line that carries no key the reader knows yet.
+/// Built only through its constructors, so the LogQL it renders cannot be
+/// broken by its value, and a key always names a field or a pod.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeKey {
-    field: &'static str,
-    value: String,
+    /// `(field name, exact value)`; `None` only for [`ScopeKey::pod`].
+    field: Option<(&'static str, String)>,
     pod: Option<String>,
 }
 
@@ -777,8 +827,7 @@ impl ScopeKey {
     #[must_use]
     pub fn meeting(meeting_id: Uuid) -> Self {
         Self {
-            field: "meeting_id",
-            value: meeting_id.to_string(),
+            field: Some(("meeting_id", meeting_id.to_string())),
             pod: None,
         }
     }
@@ -790,8 +839,7 @@ impl ScopeKey {
     pub fn handler(handler_id: &str) -> Result<Self, String> {
         logql_safe("handler id", handler_id)?;
         Ok(Self {
-            field: "handler_id",
-            value: handler_id.to_string(),
+            field: Some(("handler_id", handler_id.to_string())),
             pod: None,
         })
     }
@@ -802,10 +850,24 @@ impl ScopeKey {
     #[must_use]
     pub fn grpc_path(marker: Uuid) -> Self {
         Self {
-            field: "path",
-            value: control_grpc_path(marker),
+            field: Some(("path", control_grpc_path(marker))),
             pod: None,
         }
+    }
+
+    /// EVERY emission of a line in `pod`'s stream, whatever its fields: for
+    /// a line read to LEARN a value (the MH startup line, [`MH_STARTED`]).
+    /// The reader bounds it in time (`Scope::since_ns`) to one container
+    /// incarnation.
+    ///
+    /// # Errors
+    /// `pod` is not a plain name token.
+    pub fn pod(pod: &str) -> Result<Self, String> {
+        logql_safe("pod name", pod)?;
+        Ok(Self {
+            field: None,
+            pod: Some(pod.to_string()),
+        })
     }
 
     /// The same key, read only from `pod`'s stream.
@@ -826,17 +888,21 @@ impl ScopeKey {
             .as_ref()
             .map(|p| format!(",pod=\"{p}\""))
             .unwrap_or_default();
+        let value = self
+            .field
+            .as_ref()
+            .map(|(_, v)| format!(" |= \"{v}\""))
+            .unwrap_or_default();
         format!(
-            "{{app=\"{}\"{pod}}} |= \"{}\" |= \"{}\"",
+            "{{app=\"{}\"{pod}}}{value} |= \"{}\"",
             line.app,
-            self.value,
             logql_filter(line.message)
         )
     }
 
     /// PURE: the entries of `raw` that ARE `line` under this key,
     /// structurally (JSON `target`, `fields.message`, the key field's exact
-    /// value). A non-JSON line is not a match.
+    /// value when the key names one). A non-JSON line is not a match.
     #[must_use]
     pub fn matching(&self, line: LogLine, raw: Vec<LokiEntry>) -> Vec<Entry> {
         raw.into_iter()
@@ -848,7 +914,10 @@ impl ScopeKey {
             .filter(|e| {
                 e.json.get("target").and_then(serde_json::Value::as_str) == Some(line.target)
                     && e.field("message") == Some(line.message)
-                    && e.field(self.field) == Some(self.value.as_str())
+                    && self
+                        .field
+                        .as_ref()
+                        .is_none_or(|(name, value)| e.field(name) == Some(value.as_str()))
             })
             .collect()
     }
@@ -864,21 +933,19 @@ impl ScopeKey {
         query: &str,
         outcome: Result<Vec<LokiEntry>, LokiError>,
     ) -> Result<Vec<Entry>, String> {
-        outcome.map(|raw| self.matching(line, raw)).map_err(|e| {
-            format!(
-                "{LOKI_QUERY_FAILED}: `{query}` for {} {}: {e}",
-                self.field, self.value
-            )
-        })
+        outcome
+            .map(|raw| self.matching(line, raw))
+            .map_err(|e| format!("{LOKI_QUERY_FAILED}: `{query}` for {self}: {e}"))
     }
 }
 
 impl std::fmt::Display for ScopeKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {}", self.field, self.value)?;
-        match &self.pod {
-            Some(pod) => write!(f, " on pod {pod}"),
-            None => Ok(()),
+        match (&self.field, &self.pod) {
+            (Some((name, value)), Some(pod)) => write!(f, "{name} {value} on pod {pod}"),
+            (Some((name, value)), None) => write!(f, "{name} {value}"),
+            (None, Some(pod)) => write!(f, "pod {pod}"),
+            (None, None) => unreachable!("a ScopeKey names a field or a pod (its constructors)"),
         }
     }
 }
@@ -1395,6 +1462,128 @@ mod tests {
         Ok(())
     }
 
+    /// PURE: the tracing target of a macro WITHOUT `target:` in `file`: the
+    /// module path. Derived for a crate ROOT only (`crates/<name>/src/main.rs`
+    /// or `lib.rs` -> `<name>` with `-` as `_`); any other file is refused
+    /// rather than guessed.
+    fn module_target(file: &str) -> Result<String, String> {
+        file.strip_prefix("crates/")
+            .and_then(|r| {
+                r.strip_suffix("/src/main.rs")
+                    .or_else(|| r.strip_suffix("/src/lib.rs"))
+            })
+            .filter(|name| !name.contains('/'))
+            .map(|name| name.replace('-', "_"))
+            .ok_or_else(|| format!("{file} is not a crate root; its module path is not derived"))
+    }
+
+    /// PURE: [`emits`] for a line whose macro names NO `target:` (its target
+    /// is `module`, the emitting module's path): the exact `"{message}"`
+    /// literal, at least once, and at EVERY occurrence in a macro whose first
+    /// argument is not `target:`, with `line.target == module` and every one
+    /// of `fields` set between the macro's opening paren and the message.
+    fn emits_untargeted(
+        src: &str,
+        line: LogLine,
+        module: &str,
+        fields: &[&str],
+    ) -> Result<(), String> {
+        let lit = format!("\"{}\"", line.message);
+        let occurrences: Vec<usize> = src.match_indices(&lit).map(|(i, _)| i).collect();
+        if occurrences.is_empty() {
+            return Err(format!("no literal {lit}"));
+        }
+        if line.target != module {
+            return Err(format!(
+                "{lit} has no `target:`, so its target is `{module}`, not `{}`",
+                line.target
+            ));
+        }
+        for at in occurrences {
+            let before = &src[..at];
+            // The macro's own opening paren: the nearest `!(` the message is
+            // directly inside of (comments between them skipped).
+            let open = before
+                .rmatch_indices("!(")
+                .map(|(i, _)| i + 1)
+                .find(|open| macro_depth(&without_line_comments(&before[*open..])) == 1)
+                .ok_or_else(|| format!("{lit} is not a macro's direct argument"))?;
+            let args = &before[open..];
+            if without_line_comments(args)[1..]
+                .trim_start()
+                .starts_with("target:")
+            {
+                return Err(format!(
+                    "{lit} is emitted with an explicit `target:`; pin it as a targeted line"
+                ));
+            }
+            if let Some(missing) = fields.iter().find(|f| !sets_field(args, f)) {
+                return Err(format!("{lit} is emitted without the field `{missing}`"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_untargeted_pin_fails_on_a_reword_a_target_or_a_dropped_field() {
+        let line = MH_STARTED;
+        let fields = ["handler_id", "webtransport_advertise_address"];
+        let ok = format!(
+            "info!(\"Starting\");\ninfo!(\n    region = %c.region,\n    handler_id = %c.handler_id,\n    \
+             // a comment (with a paren\n    webtransport_advertise_address = %c.addr,\n    \
+             n = f(1),\n    \"{}\"\n);",
+            line.message
+        );
+        assert_eq!(emits_untargeted(&ok, line, "mh_service", &fields), Ok(()));
+        let reworded = ok.replace("loaded", "read");
+        assert!(emits_untargeted(&reworded, line, "mh_service", &fields).is_err());
+        let dropped = ok.replace("    handler_id = %c.handler_id,\n", "");
+        assert!(emits_untargeted(&dropped, line, "mh_service", &fields).is_err());
+        // A value ending in the name is not the field.
+        let renamed = ok.replace("    handler_id =", "    mh_id =");
+        assert!(emits_untargeted(&renamed, line, "mh_service", &fields).is_err());
+        // An explicit target, or another module, is not this line.
+        let targeted = ok.replace("info!(\n", "info!(\n    target: \"mh.boot\",\n");
+        assert!(emits_untargeted(&targeted, line, "mh_service", &fields).is_err());
+        assert!(emits_untargeted(&ok, line, "mc_service", &fields).is_err());
+        // The module path is derived for a crate root only.
+        assert_eq!(
+            module_target("crates/mh-service/src/main.rs"),
+            Ok("mh_service".to_string())
+        );
+        assert!(module_target("crates/mh-service/src/session/mod.rs").is_err());
+    }
+
+    #[test]
+    fn a_pod_key_takes_every_emission_of_the_line_in_that_pod_stream() {
+        let l = MH_STARTED;
+        let key = ScopeKey::pod("mh-s0-abc").unwrap();
+        assert_eq!(
+            key.logql(l),
+            "{app=\"mh-service\",pod=\"mh-s0-abc\"} |= \"Configuration loaded successfully\""
+        );
+        assert_eq!(key.to_string(), "pod mh-s0-abc");
+        let entry = |ts: u128, target: &str, message: &str| LokiEntry {
+            ts_ns: ts,
+            line: serde_json::json!({
+                "target": target,
+                "fields": {"message": message, "handler_id": format!("mh-{ts}")}
+            })
+            .to_string(),
+        };
+        let got = key.matching(
+            l,
+            vec![
+                entry(1, l.target, l.message),
+                entry(2, "mc_service", l.message),
+                entry(3, l.target, "Starting Media Handler"),
+                entry(4, l.target, l.message),
+            ],
+        );
+        assert_eq!(got.iter().map(|e| e.ts_ns).collect::<Vec<_>>(), vec![1, 4]);
+        assert!(ScopeKey::pod("a\"b").is_err());
+    }
+
     #[test]
     fn every_log_line_const_matches_its_emitter() {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1403,11 +1592,19 @@ mod tests {
             file,
             fields,
             some,
+            implicit_target,
         } in EMITTERS
         {
             let src = std::fs::read_to_string(repo.join(file))
                 .unwrap_or_else(|e| panic!("read emitter {file}: {e}"));
-            emits(&src, *line, fields, some).unwrap_or_else(|e| {
+            let pinned = if *implicit_target {
+                assert!(some.is_empty(), "{file}: per-arm pins need a targeted line");
+                module_target(file)
+                    .and_then(|module| emits_untargeted(&src, *line, &module, fields))
+            } else {
+                emits(&src, *line, fields, some)
+            };
+            pinned.unwrap_or_else(|e| {
                 panic!(
                     "log-line-drift: {file}: {e}. Update the LogLine const in \
                      fixtures/loki.rs (and its TS twin in packages/web-app/e2e/mcLoki.ts)"

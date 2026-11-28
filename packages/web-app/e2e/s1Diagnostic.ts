@@ -39,6 +39,8 @@ export const MH_SCRAPE_JOB = 'mh-service';
 export const GC_SCRAPE_JOB = 'gc-service';
 /** The MC scrape job (same file; story 4 C3's MC replica reads). */
 export const MC_SCRAPE_JOB = 'mc-service';
+/** The collector's client-series scrape job (`prometheus.yml`; port 8889). */
+export const COLLECTOR_SCRAPE_JOB = 'otel-collector';
 
 /** Counter, one series per `outcome`; zero-registered at MH boot. */
 export const MH_ADMISSION_TOTAL = 'mh_media_stream_admission_total';

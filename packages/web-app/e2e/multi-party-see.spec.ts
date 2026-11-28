@@ -18,11 +18,14 @@
 // S1's three audio layers). Every video publisher's announced pattern id is its
 // own join-bound sender id (a separate check; layer 3 never uses it).
 //
-// R-29: `dt_client_media_frames_{received,sent}_total{media_kind="video",
-// content_kind="main"}` rise
-// above baselines taken BEFORE the first join (the series is born when video is
-// first directed, so only a delta can see it), and nothing arrives missing
-// either kind label over the same window.
+// R-29: after every member's forced export has been scraped,
+// `dt_client_media_frames_{received,sent}_total{media_kind="video",
+// content_kind="main"}` are STORED for THIS RUN's organization (the `org_id`
+// GC stamps from the members' own tokens — the read's positive control), and
+// no received series of this run is stored missing either kind label. Presence
+// and label shape only (no baseline, no rise), per RUN, not per meeting
+// (`mcMetrics.ts`, "WHAT THEY DO NOT PROVE"): what this meeting's clients
+// counted is on their own buses (layer 2 above).
 //
 // No wall-clock gate: every wait is a liveness bound, every window uses the
 // shared stop rule (`windowSampling.ts`).
@@ -30,12 +33,9 @@
 import { test } from 'playwright/test';
 import { asAudioMember, tonesOf } from './cohortContexts.js';
 import type { CohortMemberPlan } from './cohort.js';
-import { flushTelemetry } from './fixtures.js';
-import {
-  clientCounterByInstance,
-  expectClientCounterNotAbove,
-  waitForClientCounterAbove,
-} from './mcMetrics.js';
+import { flushTelemetryAndAwaitScrape } from './fixtures.js';
+import { runOrgIdOf } from './clientMetricNames.js';
+import { expectClientSeriesStored, expectNoKindlessReceivedSeries } from './mcMetrics.js';
 import { expectHearsAtAllLayers, expectPatternAnnounced } from './receiveEvidence.js';
 import { VideoScenario } from './videoScenario.js';
 
@@ -46,10 +46,6 @@ test.describe('story 3: N+1 participants see and hear each other by content', ()
     browser,
   }) => {
     test.setTimeout(300_000);
-    // R-29 baselines BEFORE anything can direct video.
-    const receivedVideo = await clientCounterByInstance('received_video');
-    const sentVideo = await clientCounterByInstance('sent_video');
-    const receivedKindless = await clientCounterByInstance('received_kindless');
     const { scenario, host } = await VideoScenario.create(browser, 'E2E see-by-content', BOTH);
     try {
       await scenario.join(host, BOTH);
@@ -72,26 +68,27 @@ test.describe('story 3: N+1 participants see and hear each other by content', ()
         }
       }
 
-      await test.step('R-29: video client series carry media_kind="video", content_kind="main" end to end', async () => {
-        await Promise.all(members.map((m) => flushTelemetry(m.page)));
-        await waitForClientCounterAbove(
+      await test.step('R-29: video client series are stored with media_kind="video", content_kind="main", never without', async () => {
+        await flushTelemetryAndAwaitScrape(members.map((m) => m.page));
+        // THIS run's series: the org_id GC stamps from these members' tokens
+        // (`mcMetrics.ts`: the read's positive control, and its bound).
+        const runOrgId = runOrgIdOf(members.map((m) => m.token));
+        await expectClientSeriesStored(
           'received_video',
-          receivedVideo,
-          'R-29: the received-frames counter never reached Prometheus with media_kind="video", ' +
-            'content_kind="main". EMPTY means a kind label was stripped (GC MEDIA_DATAPOINT_EXTRA / ' +
-            'collector keep_keys) or no video was received.',
+          runOrgId,
+          'R-29: no received-frames series is stored with media_kind="video", ' +
+            'content_kind="main": a kind label was stripped (GC MEDIA_DATAPOINT_EXTRA / collector ' +
+            'keep_keys) or rewritten to invalid.',
         );
-        await waitForClientCounterAbove(
+        await expectClientSeriesStored(
           'sent_video',
-          sentVideo,
-          'R-29: the sent-frames counter never reached Prometheus with media_kind="video", ' +
-            'content_kind="main".',
+          runOrgId,
+          'R-29: no sent-frames series is stored with media_kind="video", content_kind="main".',
         );
-        // The absence half, over the SAME window the video arms just proved live.
-        await expectClientCounterNotAbove(
-          'received_kindless',
-          receivedKindless,
-          'R-29: received frames reached Prometheus WITHOUT media_kind or WITHOUT content_kind.',
+        // The absence half, read after the kinded series were found stored.
+        await expectNoKindlessReceivedSeries(
+          runOrgId,
+          'R-29: a received-frames series of this run is stored WITHOUT media_kind or WITHOUT content_kind.',
         );
       });
     } finally {

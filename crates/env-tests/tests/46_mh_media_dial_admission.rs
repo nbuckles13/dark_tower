@@ -40,7 +40,7 @@ use env_tests::fixtures::gc_client::GcClient;
 use env_tests::fixtures::mc_session::{self, connect_wt, JoinDeclaration, MhSession};
 use env_tests::fixtures::media::{bind_until_received, drain};
 use env_tests::fixtures::mh_address::{live_mh_addresses_by_pod, pods_serving};
-use env_tests::fixtures::mh_close::expect_session_close;
+use env_tests::fixtures::mh_close::{assert_held, expect_session_close, CLOSE_WITHIN};
 use env_tests::fixtures::mh_grpc::{self, Holding};
 use env_tests::fixtures::participant::{
     self, dial_token_for, filled_senders, meeting_of, two_offered_handlers, Invited, AUDIO,
@@ -48,13 +48,6 @@ use env_tests::fixtures::participant::{
 };
 use env_tests::fixtures::{AuthClient, PrometheusClient};
 use proto_gen::dark_tower::signaling::v1::MhCloseCode;
-
-/// How long a session must stay open to count as ADMITTED (MH's refusals all
-/// close well inside it: verification is local and the bind answer is one RPC).
-const HELD_FOR: Duration = Duration::from_millis(2500);
-
-/// Bound on a refusal's session close.
-const CLOSE_WITHIN: Duration = Duration::from_secs(10);
 
 /// Bound on MC's teardown + MH's release after the last participant leaves
 /// (covers MC's `teardown_fence_hold_max_seconds`; a failure bound only).
@@ -69,18 +62,6 @@ async fn cluster() -> ClusterConnection {
     cluster.check_ac_health().await.expect("AC must be running");
     cluster.check_gc_health().await.expect("GC must be running");
     cluster
-}
-
-/// Assert the session on `conn` is held open (ADMITTED): no close within
-/// [`HELD_FOR`].
-async fn assert_held(conn: &wtransport::Connection, ctx: &str) {
-    let closed = tokio::time::timeout(HELD_FOR, conn.closed()).await;
-    assert!(
-        closed.is_err(),
-        "{ctx}: MH ended a session that should have been ADMITTED ({closed:?}). Read \
-         mh_jwt_validations_total{{token_type=\"media_dial\"}} by failure_reason \
-         (docs/runbooks/mh-incident-response.md Scenario 24)"
-    );
 }
 
 /// Dial `url` with `frame` and return the live session, failing as an

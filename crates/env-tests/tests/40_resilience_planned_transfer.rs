@@ -116,7 +116,7 @@ async fn planned_with_target_leg(pool: Arc<MhPool>, prom_url: &str) {
     let slot = pool.up_scraped(&prom).await;
     let owned = slot.address.clone();
     // The id the run-owned MH registered with (read before it is drained).
-    let drained_id = live_handler_id(&slot.pod).await;
+    let drained_id = live_handler_id(&cluster, &slot.pod).await;
     let k = slot.slot;
     let grace = blocking(move || slot_termination_grace(k)).await;
     let cutover =
@@ -301,7 +301,7 @@ async fn planned_with_target_leg(pool: Arc<MhPool>, prom_url: &str) {
     )
     .await;
 
-    assert_addresses_unique().await;
+    assert_addresses_unique(&cluster).await;
     drop(sessions);
     leave_and_await_ended("PLANNED END", &cluster, &prom, ps, meeting.missed).await;
     logs.nothing_else("PLANNED").await;
@@ -331,9 +331,9 @@ async fn planned_with_target_leg(pool: Arc<MhPool>, prom_url: &str) {
 /// must move.
 ///
 /// The drained handler's id comes from MC's own line for THIS meeting (the
-/// member behind the ref the participants hold; `handler_id_of_ref`), never
-/// from the baseline pod's startup log line, which kubelet rotates out of a
-/// long-lived pod.
+/// member behind the ref the participants hold; `handler_id_of_ref`):
+/// per-meeting evidence of WHICH handler the meeting is on, where the pod's
+/// startup line would only say which process a pod runs.
 ///
 /// GC's line is keyed by the replaced handler, and here that is a BASELINE MH
 /// (which any earlier meeting may also have been placed on), so "GC granted
@@ -451,7 +451,8 @@ async fn planned_without_target_leg(pool: Arc<MhPool>, prom_url: &str) {
     };
     // The id the drained BASELINE MH is in this meeting under: MC's own
     // per-meeting record for the ref A holds for it (read before the drain).
-    // Never the pod's startup line: a long-lived pod's log rotates it out.
+    // Per-meeting evidence; the pod's startup line names a process, not this
+    // meeting's member.
     let drained_id = handler_id_of_ref("NO-TARGET", &meeting_logs, pre[0].dead_ref).await;
     let logs = PlannedLogs {
         meeting: meeting_logs,

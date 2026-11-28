@@ -43,7 +43,7 @@
 // refs and handler URLs (config, not identity) — never a token, an email or a
 // meeting code.
 
-import { test as base, type Browser, type Page, type TestInfo } from 'playwright/test';
+import { test as base, type Browser, type TestInfo } from 'playwright/test';
 import {
   closeMembers,
   joinMember,
@@ -58,9 +58,11 @@ import {
   handlerUrls,
   HEAR_SENDER_TIMEOUT_MS,
   JOIN_LIVENESS_MS,
-  pollConverge,
+  watchGcJoins,
+  type JoinWatch,
 } from './fixtures.js';
 import { instanceForPodIp } from './instanceCounters.js';
+import { pollConverge } from './windowSampling.js';
 import {
   gcRecomputeSuccessByInstance,
   gcSelectableByInstance,
@@ -153,7 +155,7 @@ export async function busContinuity(member: Pick<Member, 'label' | 'page'>): Pro
 // The Prometheus-cadence kernel and the waits built on it
 // ---------------------------------------------------------------------------
 
-/** `fixtures.ts:pollConverge` (THE poll loop) on a Prometheus cadence of `cadenceMs`. */
+/** `windowSampling.ts:pollConverge` (THE poll loop) on a Prometheus cadence of `cadenceMs`. */
 function pollProm<T>(
   read: () => Promise<T>,
   done: (value: T) => boolean,
@@ -322,41 +324,6 @@ async function beforeLeg(pool: MhPool, bounds: LegBounds): Promise<void> {
 // ---------------------------------------------------------------------------
 // The leg's meetings: what the per-meeting end proof needs (`mcLoki.ts`)
 // ---------------------------------------------------------------------------
-
-/** GC's join: `GET /api/v1/meetings/{code}` (create is a POST to the collection). */
-const GC_JOIN_PATH = /^\/api\/v1\/meetings\/[^/]+$/;
-
-/**
- * One member page's GC joins: the `meetingId` of EVERY 2xx GC join response the
- * page received (the SDK's join retry can make several). The listener is
- * installed when the member OPENS, before anything can trigger a join. Only
- * `meetingId` is read from the parsed body; the body (it carries the meeting
- * token) is never kept, logged or annotated.
- */
-interface JoinWatch {
-  readonly meetingIds: string[];
-  readonly pending: Promise<void>[];
-}
-
-function watchGcJoins(page: Page): JoinWatch {
-  const watch: JoinWatch = { meetingIds: [], pending: [] };
-  page.on('response', (response) => {
-    if (response.request().method() !== 'GET' || !response.ok()) return;
-    if (!GC_JOIN_PATH.test(new URL(response.url()).pathname)) return;
-    watch.pending.push(
-      response.json().then(
-        (body: unknown) => {
-          const id = (body as { meetingId?: unknown } | null)?.meetingId;
-          watch.meetingIds.push(typeof id === 'string' ? id : '<no meetingId>');
-        },
-        () => {
-          watch.meetingIds.push('<unparseable join response>');
-        },
-      ),
-    );
-  });
-  return watch;
-}
 
 /**
  * What `member` contributes to the end proof, read BEFORE it closes: its GC

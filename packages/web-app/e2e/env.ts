@@ -168,8 +168,9 @@ if (devServerHost !== DEV_SERVER_HOST) {
 const acUrl = readUrl('E2E_AC_URL', 'http://127.0.0.1:8443');
 const gcUrl = readUrl('E2E_GC_URL', 'http://127.0.0.1:8444');
 const prometheusUrl = readUrl('E2E_PROMETHEUS_URL', 'http://127.0.0.1:9090');
-// No default: the only consumer (`mcLoki.ts`, the MH-replacement legs' per-meeting
-// end proof) FAILS LOUDLY when it is unset rather than querying a guessed port —
+// No default: its consumer (`mcLoki.ts`: the MH-replacement legs' per-meeting
+// end proof and the happy-path join's MC connectivity proof) FAILS LOUDLY when
+// it is unset rather than querying a guessed port —
 // Layer 7 exports it from ENV_TEST_LOKI_URL (scripts/layer7.sh).
 const lokiUrl = readOptionalUrl('E2E_LOKI_URL');
 
@@ -209,7 +210,7 @@ export const e2eEnv = {
   acUrl: acUrl.value,
   /** GC NodePort (health probe + `bootstrapMeeting`'s direct POST /api/v1/meetings). */
   gcUrl: gcUrl.value,
-  /** Prometheus (assertion (d): `mc_participant_mh_status_total` — see mcMetrics.ts). */
+  /** Prometheus (diagnostics, client-series presence, config gauges — see mcMetrics.ts). */
   prometheusUrl: prometheusUrl.value,
   /** Loki, or `undefined` when unset (`mcLoki.ts` fails loudly on use). */
   lokiUrl: lokiUrl?.value,

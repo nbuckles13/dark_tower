@@ -141,3 +141,29 @@ export async function sampleWindow<T>(opts: SampleWindowOptions<T>): Promise<T[]
     await sleep(opts.intervalMs);
   }
 }
+
+/**
+ * THE poll loop (page-free; every browser-e2e wait that is "read until done,
+ * bounded" is this): `read` until `done`, or until `boundMs` (a liveness /
+ * failure-only bound) has passed, calling `wait` between reads. Returns
+ * whether it converged and the LAST read; the caller words its own failure.
+ * An error thrown by `read` fails AT ONCE (never retried). `fixtures.ts:pollBus`
+ * is it on the bus cadence; `mhLeg.ts`'s Prometheus waits and
+ * `mcMetrics.ts:diagnoseMissingSender`'s settle wait use it on theirs. Here,
+ * not in `fixtures.ts`, so `mcMetrics.ts` (which `fixtures.ts` imports) can
+ * use it without an import cycle.
+ */
+export async function pollConverge<T>(
+  read: () => Promise<T>,
+  done: (value: T) => boolean,
+  boundMs: number,
+  wait: () => Promise<void>,
+): Promise<{ readonly converged: boolean; readonly last: T }> {
+  const deadline = Date.now() + boundMs;
+  for (;;) {
+    const last = await read();
+    if (done(last)) return { converged: true, last };
+    if (Date.now() > deadline) return { converged: false, last };
+    await wait();
+  }
+}

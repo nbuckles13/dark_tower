@@ -68,6 +68,7 @@
 #![cfg(feature = "resilience")]
 
 use env_tests::canary::{CanaryConfig, CanaryPod};
+use env_tests::cluster::ClusterConnection;
 use env_tests::fixtures::kube::blocking;
 use env_tests::fixtures::mh_address::assert_addresses_unique;
 use env_tests::fixtures::mh_pool::MhPool;
@@ -142,7 +143,10 @@ async fn mh_injector_freeze_resume_then_kill_restarts_in_place() {
         );
         // R-28 on the RESTARTED incarnation (its fresh startup log and its slot
         // address) while it is still in the pool; the gather settles all pods.
-        assert_addresses_unique().await;
+        let cluster = ClusterConnection::new()
+            .await
+            .expect("Failed to connect to cluster - ensure port-forwards are running");
+        assert_addresses_unique(&cluster).await;
     })
     .await;
 }

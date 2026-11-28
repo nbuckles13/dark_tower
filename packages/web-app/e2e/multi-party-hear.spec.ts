@@ -1,10 +1,16 @@
 // File: packages/web-app/e2e/multi-party-hear.spec.ts
 //
 // Story 2 S1 — HEAR BY CONTENT (R-1, R-2, R-30, R-31; ADR-0036 §5, §6, §9), plus
-// the R-27 client-metrics read-back that needs a multi-party meeting, plus story 3
-// R-29: the received-frames counter reaches Prometheus split by
-// `media_kind="audio", content_kind="main"` (all three hops carry both labels)
-// and nothing arrives missing either kind label.
+// the R-27 / story 3 R-29 client-series read-back, run here because it needs
+// clients that have sent AND received: after every member's forced export has
+// been scraped, the send and received-frames series are STORED, FOR THIS RUN's
+// organization (the `org_id` GC stamps from the members' own tokens — the
+// read's positive control), under their exact exported names, the received
+// one with `media_kind="audio", content_kind="main"` (all three hops carry
+// both labels), and no received series of this run is stored missing either
+// kind label. Presence and label shape only, and per RUN, not per meeting
+// (`mcMetrics.ts`, "WHAT THEY DO NOT PROVE") — what this meeting's clients
+// counted is on their own buses (the three layers below).
 //
 // Four participants (N = SUITE_AUDIO_RECEIVE_SLOTS = 3), every one connected to every
 // handler MC offers. Each receiver, for each other sender — all 12 ordered pairs
@@ -29,17 +35,21 @@ import {
   type Member,
 } from './cohortContexts.js';
 import { cohortSize, SUITE_AUDIO_RECEIVE_SLOTS } from './cohort.js';
-import { bootstrapMeeting, flushTelemetry, waitForFirstMediaFrame } from './fixtures.js';
 import {
-  clientCounterByInstance,
-  expectClientCounterNotAbove,
+  bootstrapMeeting,
+  flushTelemetryAndAwaitScrape,
+  waitForFirstMediaFrame,
+} from './fixtures.js';
+import {
+  expectClientSeriesStored,
+  expectNoKindlessReceivedSeries,
   loadedAlertClientNames,
   mhAdmissionRejectionsByInstance,
-  waitForClientCounterAbove,
 } from './mcMetrics.js';
 import {
   MISSING_KEY_MATERIAL_ALERT,
   MISSING_KEY_MATERIAL_SELECTED_NAMES,
+  runOrgIdOf,
 } from './clientMetricNames.js';
 import { expectHearsAtAllLayers } from './receiveEvidence.js';
 
@@ -58,14 +68,6 @@ test.describe('story 2 S1: N+1 participants hear each other by content', () => {
       // Taken BEFORE the joins: a baseline after them would hide the rejection
       // the diagnostic looks for.
       const admissionBaseline = await mhAdmissionRejectionsByInstance();
-      // R-27 part 1 / part 2 baselines, before any member exports media counts.
-      const sentBaseline = await clientCounterByInstance('sent');
-      const receivedBaseline = await clientCounterByInstance('received');
-      // R-29 baselines (story 3 OBS-A), same moment: a delta, never bare presence,
-      // because Prometheus outlives runs and an earlier run's series would make
-      // "present" pass vacuously.
-      const receivedAudioBaseline = await clientCounterByInstance('received_audio');
-      const receivedKindlessBaseline = await clientCounterByInstance('received_kindless');
 
       const members: JoinedMember[] = [];
       for (const member of opened) members.push(await joinMember(member, meetingCode));
@@ -87,19 +89,21 @@ test.describe('story 2 S1: N+1 participants hear each other by content', () => {
         }
       }
 
-      // Every participant has sent and received: force one export from each
-      // before reading the pipe back.
-      await Promise.all(members.map((m) => flushTelemetry(m.page)));
+      // Every participant has sent and received (asserted above, per pair, on
+      // their own buses): force one export from each, then wait for Prometheus
+      // to have sampled the collector after it, so the reads below see a pipe
+      // that carried this meeting's export. They select THIS run's series: the
+      // org_id GC stamps from these members' own tokens.
+      await flushTelemetryAndAwaitScrape(members.map((m) => m.page));
+      const runOrgId = runOrgIdOf(members.map((m) => m.token));
 
-      await test.step('R-27 part 1: send-counter pipe liveness and _total survival', async () => {
-        // A SOLO client sends nothing (R-3: its audio stream has no targets), so
-        // this runs here, where every client is held by the others. The query is
-        // by the exact exported `_total` name: a rise proves both the pipe and
-        // the suffix; a lost suffix returns empty and fails loudly.
-        await waitForClientCounterAbove(
+      await test.step('R-27 part 1: the send series is stored under its exact _total name', async () => {
+        // The selector is the exact exported `_total` name: a pipe that lost
+        // the suffix stores nothing under it and fails loudly.
+        await expectClientSeriesStored(
           'sent',
-          sentBaseline,
-          'R-27 part 1: the send counter this meeting drove never reached Prometheus under its exact name.',
+          runOrgId,
+          'R-27 part 1: no send-counter series of this run is stored under its exact exported name.',
         );
       });
 
@@ -110,12 +114,12 @@ test.describe('story 2 S1: N+1 participants hear each other by content', () => {
           `selector-drift: the loaded ${MISSING_KEY_MATERIAL_ALERT} rule selects different ` +
             `dt_client_* names from the shared constant (e2e/clientMetricNames.ts)`,
         ).toEqual([...MISSING_KEY_MATERIAL_SELECTED_NAMES].sort());
-        // The rule's denominator, read back by that exact string.
-        await waitForClientCounterAbove(
+        // The rule's denominator is stored under that exact string.
+        await expectClientSeriesStored(
           'received',
-          receivedBaseline,
-          'R-27 part 2: the alert denominator this meeting drove never reached Prometheus under ' +
-            'the exact name the loaded rule selects.',
+          runOrgId,
+          'R-27 part 2: no series is stored under the exact name the loaded rule selects as its ' +
+            'denominator.',
         );
         // RESIDUAL (recorded in main.md): `dt_client_media_frames_dropped_total`
         // is registered lazily and a healthy meeting drops nothing, so its LIVE
@@ -126,19 +130,18 @@ test.describe('story 2 S1: N+1 participants hear each other by content', () => {
         // verbatim, and by the loaded-rule equality above.
       });
 
-      await test.step('R-29: received frames carry media_kind="audio", content_kind="main" end to end', async () => {
-        await waitForClientCounterAbove(
+      await test.step('R-29: received frames are stored with media_kind="audio", content_kind="main", never without', async () => {
+        await expectClientSeriesStored(
           'received_audio',
-          receivedAudioBaseline,
-          'R-29: the received-frames counter this meeting drove never reached Prometheus with ' +
-            'media_kind="audio", content_kind="main". EMPTY means a kind label was stripped (GC ' +
-            'MEDIA_DATAPOINT_EXTRA / collector keep_keys) or rewritten to invalid (collector value rule).',
+          runOrgId,
+          'R-29: no received-frames series is stored with media_kind="audio", ' +
+            'content_kind="main": a kind label was stripped (GC MEDIA_DATAPOINT_EXTRA / collector ' +
+            'keep_keys) or rewritten to invalid (collector value rule).',
         );
-        // The absence half, over the SAME window the audio arm just proved live.
-        await expectClientCounterNotAbove(
-          'received_kindless',
-          receivedKindlessBaseline,
-          'R-29: received frames reached Prometheus WITHOUT media_kind or WITHOUT content_kind — ' +
+        // The absence half, read after the kinded series was found stored.
+        await expectNoKindlessReceivedSeries(
+          runOrgId,
+          'R-29: a received-frames series of this run is stored WITHOUT media_kind or WITHOUT content_kind — ' +
             'some SDK path emits a bag missing a kind label, or a hop dropped the key.',
         );
       });

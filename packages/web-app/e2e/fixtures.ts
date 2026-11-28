@@ -40,7 +40,7 @@ import {
 } from './cohort.js';
 import { E2E_FRAME_COUNT_SAMPLE_INTERVAL_MS, type BusHandlerSet } from '../src/lib/e2eBus.js';
 import { scanRecordedRequests, type RecordedRequest, type ScanReport } from './credentialScan.js';
-import { windowStep } from './windowSampling.js';
+import { pollConverge, windowStep } from './windowSampling.js';
 import { parseVideoSlots, withoutLumas, type VideoSlotSample } from './videoBusShape.js';
 import { e2eEnv, toLoopbackUrl } from './env.js';
 import {
@@ -48,8 +48,9 @@ import {
   MC_MAX_VIDEO_RECEIVE_SLOTS_KEY,
   ROTATION_POLL_MARGIN_MS,
 } from './configEnv.js';
-import type { InstanceCounters } from './instanceCounters.js';
-import { diagnoseMissingSender } from './mcMetrics.js';
+import { formatInstanceMap, recordScrapes, type InstanceCounters } from './instanceCounters.js';
+import { collectorScrapeTimestampByInstance, diagnoseMissingSender } from './mcMetrics.js';
+import { METRICS_SCRAPE_CEILING_MS } from './mhLegRules.js';
 import {
   evaluateSenderLane,
   type BusLaneAnalysis,
@@ -761,6 +762,41 @@ export async function signInExpectingRejection(
   return response.status();
 }
 
+/** GC's join: `GET /api/v1/meetings/{code}` (create is a POST to the collection). */
+const GC_JOIN_PATH = /^\/api\/v1\/meetings\/[^/]+$/;
+
+/**
+ * One member page's GC joins: the `meetingId` of EVERY 2xx GC join response the
+ * page received (the SDK's join retry can make several). The listener is
+ * installed when the member OPENS, before anything can trigger a join. Only
+ * `meetingId` is read from the parsed body; the body (it carries the meeting
+ * token) is never kept, logged or annotated.
+ */
+export interface JoinWatch {
+  readonly meetingIds: string[];
+  readonly pending: Promise<void>[];
+}
+
+export function watchGcJoins(page: Page): JoinWatch {
+  const watch: JoinWatch = { meetingIds: [], pending: [] };
+  page.on('response', (response) => {
+    if (response.request().method() !== 'GET' || !response.ok()) return;
+    if (!GC_JOIN_PATH.test(new URL(response.url()).pathname)) return;
+    watch.pending.push(
+      response.json().then(
+        (body: unknown) => {
+          const id = (body as { meetingId?: unknown } | null)?.meetingId;
+          watch.meetingIds.push(typeof id === 'string' ? id : '<no meetingId>');
+        },
+        () => {
+          watch.meetingIds.push('<unparseable join response>');
+        },
+      ),
+    );
+  });
+  return watch;
+}
+
 /**
  * Intercept GC's join response for `meetingCode` and rewrite ONLY `meetingId`
  * to a random UUID (task #19 mc-token-rejection): the SDK proceeds holding the
@@ -1264,28 +1300,6 @@ export async function pollBus<T>(
   );
 }
 
-/**
- * THE poll loop (page-free): `read` until `done`, or until `boundMs` (a
- * liveness / failure-only bound) has passed, calling `wait` between reads.
- * Returns whether it converged and the LAST read; the caller words its own
- * failure. An error thrown by `read` fails AT ONCE (never retried). `pollBus`
- * is it on the bus cadence; `mhLeg.ts`'s Prometheus waits use it on theirs.
- */
-export async function pollConverge<T>(
-  read: () => Promise<T>,
-  done: (value: T) => boolean,
-  boundMs: number,
-  wait: () => Promise<void>,
-): Promise<{ readonly converged: boolean; readonly last: T }> {
-  const deadline = Date.now() + boundMs;
-  for (;;) {
-    const last = await read();
-    if (done(last)) return { converged: true, last };
-    if (Date.now() > deadline) return { converged: false, last };
-    await wait();
-  }
-}
-
 /** One sampled video slot as `waitForVideoSlotState` hands it to its predicate. */
 export type ObservedVideoSlot = VideoSlotSample | undefined;
 
@@ -1653,6 +1667,45 @@ export async function flushTelemetry(page: Page): Promise<void> {
     if (bus === undefined) throw new Error('E2E bus absent: cannot flush telemetry');
     await bus.flushMetrics();
   });
+}
+
+/** Samples of the collector after a flush before its series are read. */
+const COLLECTOR_SCRAPES_AFTER_FLUSH = 2;
+
+/**
+ * {@link flushTelemetry} on every page, then wait until Prometheus has SAMPLED
+ * every up collector instance {@link COLLECTOR_SCRAPES_AFTER_FLUSH} times after
+ * the last flush resolved (a flush awaits GC's answer, i.e. the collector has
+ * accepted the export). The second sample is a whole scrape interval after the
+ * first, which covers the collector's batch processor. After this, a client
+ * series the export should have produced is stored — so a presence read needs
+ * no polling and an ABSENCE read is bounded by something that arrived.
+ *
+ * The wait reads scrape health only (`timestamp(up)`), never a client series;
+ * its bound is a failure bound (two scrape-visibility ceilings).
+ */
+export async function flushTelemetryAndAwaitScrape(pages: readonly Page[]): Promise<void> {
+  await Promise.all(pages.map((page) => flushTelemetry(page)));
+  const flushedAtMs = Date.now();
+  const seen = new Map<string, Set<number>>();
+  const boundMs = COLLECTOR_SCRAPES_AFTER_FLUSH * METRICS_SCRAPE_CEILING_MS;
+  const { converged, last } = await pollConverge(
+    async () => {
+      const sampledAt = await collectorScrapeTimestampByInstance();
+      return { sampledAt, scrapes: recordScrapes(seen, sampledAt, flushedAtMs) };
+    },
+    ({ scrapes }) => scrapes >= COLLECTOR_SCRAPES_AFTER_FLUSH,
+    boundMs,
+    () => new Promise((resolveSleep) => setTimeout(resolveSleep, 1_000)),
+  );
+  if (!converged) {
+    throw new Error(
+      `collector-scrape-timeout: Prometheus did not sample the collector ` +
+        `${COLLECTOR_SCRAPES_AFTER_FLUSH} times after the telemetry flush within ${boundMs} ms ` +
+        `(last sample times, s: ${formatInstanceMap(last.sampledAt)}). Triage the collector pod ` +
+        'and its scrape job, not the SDK.',
+    );
+  }
 }
 
 /**

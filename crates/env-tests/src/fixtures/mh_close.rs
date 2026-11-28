@@ -14,6 +14,27 @@
 use proto_gen::dark_tower::signaling::v1::MhCloseCode;
 use std::time::Duration;
 
+/// How long a session must stay open to count as ADMITTED (MH's refusals all
+/// close well inside it: verification is local and the bind answer is one
+/// RPC). One home for every env-test that claims "this dial was admitted".
+pub const HELD_FOR: Duration = Duration::from_millis(2500);
+
+/// Bound on a refusal's session close.
+pub const CLOSE_WITHIN: Duration = Duration::from_secs(10);
+
+/// Assert the session on `conn` is held open (ADMITTED): no close within
+/// [`HELD_FOR`]. A window, never a single poll: a refusal still in flight
+/// when the caller looks would read as "held".
+pub async fn assert_held(conn: &wtransport::Connection, ctx: &str) {
+    let closed = tokio::time::timeout(HELD_FOR, conn.closed()).await;
+    assert!(
+        closed.is_err(),
+        "{ctx}: MH ended a session that should have been ADMITTED ({closed:?}). Read \
+         mh_jwt_validations_total{{token_type=\"media_dial\"}} by failure_reason \
+         (docs/runbooks/mh-incident-response.md Scenario 24)"
+    );
+}
+
 /// Assert MH closed the session with `expected`: a session-close capsule with
 /// exactly that code and an EMPTY message (numeric only, no reason string).
 pub async fn expect_session_close(

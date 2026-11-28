@@ -14,22 +14,35 @@
 #      the browser suite with a loud stderr note — fixing the Rust failures comes first;
 #      the browser suite runs on the retry).
 #
-# NEVER CONCURRENTLY ON ONE CLUSTER (analysed 2026-10-26 when CI time was the motive; do not
-# "parallelise" Phase 2 without re-reading this). The two suites share pods, and the overlap
-# is not benign in either direction:
-#   * the env-tests bring up RUN-OWNED MHs that GC places ANY new meeting on, a browser
-#     meeting included (placement is weighted-random over every registered MH). Env-test S9
-#     (crates/env-tests/tests/28_mh_egress_admission.rs) deliberately drives its run-owned MH
-#     past its stream ceiling (it no longer overloads a baseline MH), and the pool legs
-#     (40_resilience*.rs, 44) kill, freeze and drain theirs. A browser meeting placed on one
-#     gets refused streams or loses a handler mid-spec, i.e. a flaky browser FAIL billed to
-#     the diff — and its edges on that MH break the env-test's own exclusivity checks
-#     (`foreign-mh-activity`).
-#   * the browser suite proves server-side effects by MC-wide counter rises
-#     (packages/web-app/e2e/mcMetrics.ts): mc_participant_mh_status_total is the one MC
-#     series still read (the join-failure and leave reads were removed 2026-11-28; the rest
-#     go with the global-counter ban). The Rust suite drives the SAME series (26_mh_quic.rs
-#     Scenario 7), so concurrent runs turn that proof into a false green.
+# NEVER CONCURRENTLY ON ONE CLUSTER (analysed 2026-10-26 when CI time was the motive,
+# re-derived 2026-11-28; do not "parallelise" Phase 2 without re-reading this). THIS BLOCK IS
+# THE ONE HOME of the reasons — the runbook (docs/runbooks/devloop-validation.md, Layer 7) points
+# here and does not restate them. Neither suite reads a process-wide counter as proof any more
+# (operator ruling 2026-11-28: per-meeting log lines and per-session evidence instead), so
+# "both suites drive the same counter" is no longer a reason. What the two suites STILL share,
+# and why each overlap is not benign:
+#   * THE MH SLOT POOL. Both suites bring up RUN-OWNED MHs (env-tests: fixtures/mh_pool.rs;
+#     browser: e2e/mhPool.ts for mh-replacement.spec.ts) and both then break them on purpose:
+#     env-test S9 (28_mh_egress_admission.rs) drives its own past its stream ceiling, and the
+#     pool legs (40_resilience*.rs, 44; the browser MH-replacement legs) kill, freeze and drain
+#     theirs. GC places ANY new meeting on ANY registered MH (weighted-random), the other
+#     suite's meetings included: such a meeting gets refused streams or loses a handler
+#     mid-test — a flaky FAIL billed to the diff — and its edges on that MH break the owner's
+#     exclusivity check (`foreign-mh-activity`). The pool's SHAPE is shared too: both suites
+#     assert "baseline slots only" around their legs, 42/43 judge every serving slot (43 needs
+#     them all to fit one meeting's handler set), and the slots are finite (`mh-no-free-slot`).
+#   * GC's VIEW OF THE POOL. After removing an MH each suite waits for every GC replica's
+#     selectable-MH count to fall to the serving slots (fixtures/gc_fleet.rs, e2e/mhLeg.ts: the
+#     `gc_mh_available` gauge plus the recompute tick). That is a fleet-wide read by nature;
+#     the other suite adding or removing an MH meanwhile moves it.
+#   * THE PER-RUN ORGANIZATION. One Layer-7 run provisions ONE org and hands it to both suites
+#     (Phase 1h). The browser client-series read-backs (e2e/mcMetrics.ts) select on that org's
+#     `org_id`, and the Rust suite posts `dt_client_*` series through the same GC proxy and
+#     collector under the same org (31_gc_telemetry.rs); everything else keyed by org (the
+#     live-meeting cap) is one budget for both.
+#   * AC's REGISTRATION RATE WINDOW, keyed by source IP, above the org: the browser cohort is
+#     sized against the whole window (e2e/cohort.ts), and the Rust suite registers users from
+#     the same address.
 # The supported way to overlap them is ONE SUITE PER CLUSTER: the CI-only DEVLOOP_LAYER7_SUITE
 # selector below, one CI job per suite, each with its own Kind cluster.
 #
@@ -1662,8 +1675,8 @@ __layer7_main() {
     if [[ -n "${ENV_TEST_PROMETHEUS_URL:-}" ]]; then
       export E2E_PROMETHEUS_URL="$ENV_TEST_PROMETHEUS_URL"
     fi
-    # The MH-replacement legs prove each meeting ended from per-meeting MC log
-    # lines (e2e/mcLoki.ts); unset, they fail loudly.
+    # The MH-replacement legs and join-happy-path prove server-side effects from
+    # per-meeting MC log lines (e2e/mcLoki.ts); unset, they fail loudly.
     if [[ -n "${ENV_TEST_LOKI_URL:-}" ]]; then
       export E2E_LOKI_URL="$ENV_TEST_LOKI_URL"
     fi

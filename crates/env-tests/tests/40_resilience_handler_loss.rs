@@ -130,7 +130,7 @@ async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
     let mut slot = pool.up_scraped(&prom).await;
     let owned = slot.address.clone();
     // The id the incarnation about to be killed registered with.
-    let dead_id = live_handler_id(&slot.pod).await;
+    let dead_id = live_handler_id(&cluster, &slot.pod).await;
     let attempts = live_placement_attempts(&pool).await;
 
     // PLACEMENT: a two-handler meeting holding the owned MH (precondition: a
@@ -198,7 +198,7 @@ async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
     assert_eq!(slot.pod_uid, uid, "CRASH: same pod, never a pod delete");
     // A handler id names one process: the restarted incarnation has its own,
     // so the two incarnations' GC lines are two disjoint handler scopes.
-    let restarted_id = live_handler_id(&slot.pod).await;
+    let restarted_id = live_handler_id(&cluster, &slot.pod).await;
     assert_ne!(
         restarted_id, dead_id,
         "PRECONDITION (handler-id-per-incarnation): the restarted MH reused its predecessor's \
@@ -304,7 +304,7 @@ async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
     .await;
 
     // R-28 on the restarted incarnation (and whatever the replacement is).
-    assert_addresses_unique().await;
+    assert_addresses_unique(&cluster).await;
 
     // Hygiene: end the meeting INSIDE the leg (module doc).
     drop(sessions);
@@ -411,7 +411,7 @@ async fn zombie_leg(pool: Arc<MhPool>, prom_url: &str) {
     let slot = pool.up_scraped(&prom).await;
     let owned = slot.address.clone();
     let owned_pod = slot.pod.clone();
-    let owned_id = live_handler_id(&owned_pod).await;
+    let owned_id = live_handler_id(&cluster, &owned_pod).await;
     // A config-published gauge (MH's own owner-silence timeout), read from
     // the owned pod: a config echo, never a counter.
     let owner_silence = Duration::from_secs_f64(
@@ -597,7 +597,7 @@ async fn zombie_leg(pool: Arc<MhPool>, prom_url: &str) {
         "ZOMBIE (removed-once): MC must remove the zombie from the meeting exactly once: {:?}",
         fields_of(&removals)
     );
-    assert_addresses_unique().await;
+    assert_addresses_unique(&cluster).await;
 }
 
 // ============================================================================
@@ -733,7 +733,7 @@ async fn stranded_leg(pool: Arc<MhPool>, prom_url: &str) {
         );
     }
 
-    assert_addresses_unique().await;
+    assert_addresses_unique(&cluster).await;
     drop(sessions);
     leave_and_await_ended("STRANDED END", &cluster, &prom, ps, meeting.missed).await;
 }

@@ -75,6 +75,61 @@ export const ALL_ASSERTED_CLIENT_NAMES: readonly string[] = [
 ];
 
 /**
+ * THE run marker on stored client series: the label GC STAMPS, server-side,
+ * from the exporting user's authenticated `org_id` claim
+ * (`crates/gc-service/src/services/telemetry_filter.rs` `stamp_org_id`; the
+ * client-sent value is discarded) and the collector keeps (`keep_keys`,
+ * `infra/services/otel-collector/collector.yaml`). Layer 7 provisions a fresh
+ * organization per run, so `org_id="<this run's org>"` selects series exported
+ * by THIS run's browsers only — the positive control every client-series
+ * read-back selects on (`mcMetrics.ts`). Pinned to both hops by
+ * `tests/clientMetricNames.test.ts`.
+ */
+export const CLIENT_RUN_LABEL = 'org_id';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * PURE: the ONE organization the given AC access tokens were issued in — their
+ * `org_id` claim, i.e. exactly the value GC stamps onto what their holders
+ * export. Decoded Node-side (payload only; the signature is the services'
+ * business); NO part of a token is ever put in an error. Throws unless every
+ * token carries the same canonical lower-case UUID — which is also what makes
+ * the value safe inside a PromQL string.
+ */
+export function runOrgIdOf(accessTokens: readonly string[]): string {
+  if (accessTokens.length === 0) {
+    throw new Error('run-org-unknown: no access token was given to read the org_id claim from');
+  }
+  const orgs = new Set<string>();
+  accessTokens.forEach((token, i) => {
+    const payload = token.split('.')[1];
+    let claim: unknown;
+    try {
+      const claims: unknown = JSON.parse(Buffer.from(payload ?? '', 'base64url').toString('utf8'));
+      claim = (claims as { org_id?: unknown } | null)?.org_id;
+    } catch {
+      claim = undefined;
+    }
+    if (typeof claim !== 'string' || !UUID.test(claim)) {
+      throw new Error(
+        `run-org-unknown: access token #${i} carries no canonical-UUID \`${CLIENT_RUN_LABEL}\` ` +
+          'claim (crates/common/src/jwt.rs UserClaims.org_id). Without it the client-series ' +
+          "read-back cannot select this run's own series.",
+      );
+    }
+    orgs.add(claim);
+  });
+  if (orgs.size !== 1) {
+    throw new Error(
+      `run-org-ambiguous: the ${accessTokens.length} access tokens name ${orgs.size} ` +
+        `organizations; one meeting's members export under ONE ${CLIENT_RUN_LABEL}`,
+    );
+  }
+  return [...orgs][0]!;
+}
+
+/**
  * Pull every `dt_client_*` metric name out of a PromQL expression. Shared by the
  * static drift guard (the committed rule) and the live read-back (the LOADED
  * rule), so both compare the same way.

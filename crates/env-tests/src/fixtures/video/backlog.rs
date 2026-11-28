@@ -18,9 +18,18 @@ pub const CLIENT_STREAM_RECEIVE_WINDOW_BYTES: u64 = 1_250_000;
 /// Margin over the bytes a held destination can absorb before MH's cap trips.
 pub const BACKLOG_MARGIN: u64 = 2;
 
+/// Everything a HELD destination can absorb of one stream before MH's cap
+/// trips: the client's stream window, MH's send window and MH's deployed
+/// `backlog_cap`. Once MH has been handed more than this of one group for a
+/// destination that reads nothing, it has abandoned that group there.
+#[must_use]
+pub fn absorbable_bytes(backlog_cap: u64) -> u64 {
+    CLIENT_STREAM_RECEIVE_WINDOW_BYTES + MH_CONNECTION_SEND_WINDOW_BYTES + backlog_cap
+}
+
 /// The payload length per frame such that `frames_per_group` frames carry
-/// [`BACKLOG_MARGIN`] x everything a held destination can absorb (client
-/// stream window + MH send window + MH's deployed `backlog_cap`).
+/// [`BACKLOG_MARGIN`] x everything a held destination can absorb
+/// ([`absorbable_bytes`]).
 ///
 /// # Panics
 ///
@@ -28,9 +37,7 @@ pub const BACKLOG_MARGIN: u64 = 2;
 /// group at `<= MAX_PAYLOAD_BYTES` per frame.
 #[must_use]
 pub fn backlog_payload_len(backlog_cap: u64, frames_per_group: u64) -> usize {
-    let absorbable =
-        CLIENT_STREAM_RECEIVE_WINDOW_BYTES + MH_CONNECTION_SEND_WINDOW_BYTES + backlog_cap;
-    let per_group = BACKLOG_MARGIN * absorbable;
+    let per_group = BACKLOG_MARGIN * absorbable_bytes(backlog_cap);
     let payload_len = usize::try_from(per_group / frames_per_group).expect("fits");
     assert!(
         payload_len < media_protocol::frame::MAX_PAYLOAD_BYTES,

@@ -25,6 +25,12 @@
 //   4. RELEASED: exactly one "Meeting released on its media handlers" after it:
 //      handlers >= 1, released == handlers, failed == 0, no quiesce timeout.
 //
+// ALSO HERE (`join-happy-path.spec.ts`): MC's own record that ONE participant
+// of the spec's meeting is media-connected — {@link proveMcObservedMediaConnected},
+// read from "Participant media connectivity changed", the per-participant line
+// MC writes when the connectivity IT observed (MH's notifications, never the
+// client's report) changes.
+//
 // The meeting id comes from an INDEPENDENT source (never from the lines being
 // verified): the GC join responses the page itself received (`mhLeg.ts`).
 // Every log string and shared token is pinned to its Rust const by
@@ -80,6 +86,18 @@ export const MC_GRACE_EXPIRED: LogLine = {
   message: 'Disconnect grace period expired, removing participant',
 };
 
+/**
+ * `loki.rs` MC_CONNECTIVITY_CHANGED: MC's per-participant connectivity line.
+ * Fields read: `participant_id`, `connected_mh_ids` (comma-joined handler ids
+ * MC has OBSERVED this participant connected to — server-observed, from MH's
+ * notifications; `crates/mc-service/src/actors/meeting_media.rs`).
+ */
+export const MC_CONNECTIVITY_CHANGED: LogLine = {
+  app: 'mc-service',
+  target: 'mc.actor.meeting',
+  message: 'Participant media connectivity changed',
+};
+
 /** `loki.rs` SCOPE_SKEW_SLACK: widens a scope start only; never orders. */
 export const SCOPE_SKEW_SLACK_MS = 5_000;
 
@@ -96,6 +114,7 @@ export const MEETING_ID_UNRESOLVED = 'meeting-id-unresolved';
 export const PARTICIPANT_ID_UNRESOLVED = 'participant-id-unresolved';
 export const CREATED_NEVER_SEEN = 'created-never-seen';
 export const DEPARTURE_NEVER_SEEN = 'departure-never-seen';
+export const MEDIA_CONNECTIVITY_NEVER_SEEN = 'media-connectivity-never-seen';
 
 /** One matched entry: Loki ts (ns, exact) and the parsed JSON line. */
 export interface Entry {
@@ -378,6 +397,27 @@ export function releasedVerdict(rels: readonly Entry[], endTs: bigint): Entry | 
   return one;
 }
 
+/**
+ * PURE: the most DISTINCT handler ids any one {@link MC_CONNECTIVITY_CHANGED}
+ * line among `entries` names for `participantId` (0: no line for it, or only
+ * lines naming none). Each line is the participant's whole observed set at
+ * that moment, so the count is per line, never a union across lines.
+ */
+export function mostHandlersObserved(participantId: string, entries: readonly Entry[]): number {
+  return entries
+    .filter((e) => field(e, 'participant_id') === participantId)
+    .map(
+      (e) =>
+        new Set(
+          (field(e, 'connected_mh_ids') ?? '')
+            .split(',')
+            .map((id) => id.trim())
+            .filter((id) => id !== ''),
+        ).size,
+    )
+    .reduce((max, n) => (n > max ? n : max), 0);
+}
+
 // ---------------------------------------------------------------------------
 // I/O
 // ---------------------------------------------------------------------------
@@ -401,9 +441,11 @@ async function lokiUrl(): Promise<string> {
   const url = e2eEnv.lokiUrl;
   if (url === undefined) {
     throw new Error(
-      `${PRECONDITION_LOKI_UNAVAILABLE}: E2E_LOKI_URL is unset. The MH-replacement legs prove each ` +
-        'meeting ended from per-meeting MC log lines; Layer 7 exports it from ENV_TEST_LOKI_URL ' +
-        '(scripts/layer7.sh). An unset Loki FAILS the leg, never skips the proof.',
+      `${PRECONDITION_LOKI_UNAVAILABLE}: E2E_LOKI_URL is unset. This suite proves what MC did ` +
+        'for its own meetings from per-meeting MC log lines (the MH-replacement legs: the ' +
+        'meeting ended; the happy-path join: MC observed the participant connected); Layer 7 ' +
+        'exports it from ENV_TEST_LOKI_URL (scripts/layer7.sh). An unset Loki FAILS the test, ' +
+        'never skips the proof.',
     );
   }
   return url;
@@ -535,4 +577,47 @@ export async function proveMeetingsEnded(
 /** The Playwright budget {@link proveMeetingsEnded} can spend at most: 2 x its ceiling. */
 export function meetingEndBudgetMs(ceilingMs: number): number {
   return 2 * ceilingMs;
+}
+
+/**
+ * Prove MC itself recorded `participantId` of `meetingId` as media-connected
+ * to at least `handlers` handlers: a {@link MC_CONNECTIVITY_CHANGED} line for
+ * that participant, since `sinceNs`, naming that many distinct handler ids.
+ * Polled to `ceilingMs` (the log-ingest ceiling: MC writes the line in the
+ * turn it learns of the connection, so only ingest lag is waited out).
+ *
+ * WHAT THIS IS EVIDENCE OF: MH told MC about this participant's connections
+ * and MC bound them (the server-observed connectivity MC routes on). It is NOT
+ * evidence that the SDK's `MediaConnectionUpdate` reached MC: MC logs nothing
+ * per participant for that report.
+ */
+export async function proveMcObservedMediaConnected(
+  meetingId: string,
+  participantId: string,
+  handlers: number,
+  sinceNs: bigint,
+  ceilingMs: number,
+): Promise<void> {
+  if (handlers < 1) {
+    throw new Error(`PRECONDITION: ${handlers} handler(s) to be observed connected to`);
+  }
+  let most = 0;
+  let lines = 0;
+  await poll(
+    () => entries(MC_CONNECTIVITY_CHANGED, meetingId, sinceNs),
+    (es) => {
+      lines = es.length;
+      most = mostHandlersObserved(participantId, es);
+      return most >= handlers ? most : undefined;
+    },
+    Date.now() + ceilingMs,
+    () =>
+      `${MEDIA_CONNECTIVITY_NEVER_SEEN}: meeting ${meetingId}: MC logged no ` +
+      `"${MC_CONNECTIVITY_CHANGED.message}" line naming ${handlers} handler(s) for this ` +
+      `participant within ${ceilingMs} ms (${lines} such line(s) for the meeting; the most ` +
+      `handlers one names for this participant is ${most}). LogQL ` +
+      `\`${meetingLogql(MC_CONNECTIVITY_CHANGED, meetingId)}\`. The page reported every ` +
+      'handler connected, so either MH never notified MC (NotifyParticipantConnected), MC did ' +
+      'not bind it, or Loki is not ingesting mc-service.',
+  );
 }

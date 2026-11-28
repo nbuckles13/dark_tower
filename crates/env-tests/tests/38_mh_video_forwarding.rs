@@ -24,10 +24,12 @@
 //! (d) TRANSPORT MISMATCH: A labels its uni streams with the AUDIO (DATAGRAM)
 //!     send id — MH stops A's own streams (STOP_SENDING) and nothing lands;
 //! (e) PAUSED: A's video PAUSED (client mute) still forwards;
-//! (f) BACKLOG: B's readers are HELD; MH resets B's group past its backlog cap
-//!     (`subscriber_backlog`) and B resumes at a LATER group once released,
-//!     while C receives every group, contiguous, finished, never reset — and
-//!     B's audio keeps arriving while its video is held.
+//! (f) BACKLOG: B's readers are HELD until C — same publisher, same handler —
+//!     has finished a group carrying more bytes than a held destination can
+//!     absorb (the deployed backlog cap plus both flow-control windows); B,
+//!     once released, finds a group RESET and resumes at a LATER one, while C
+//!     receives every group, contiguous, finished, never reset — and B's
+//!     audio keeps arriving while its video is held.
 //!
 //! # Evidence (crates/env-tests/README.md evidence rule)
 //!
@@ -47,8 +49,12 @@
 //! `crates/mh-service/tests/media_stream_forward_integration.rs::stream_path_attribution_rows`
 //! and
 //! `media_attribution_integration.rs::a_paused_stream_forwards_and_is_counted_as_a_paused_arrival`.
-//! Phases (c) and (f) still order on a pinned pod counter (pending their own
-//! conversion). The story-2 audio suites are untouched by this file.
+//! Phase (f) reads no counter either: B is released on what C's own
+//! connection received, and the reset is what B's own streams report (that MH
+//! counted it as `subscriber_backlog` is proven in-process:
+//! `crates/mh-service/tests/media_stream_abandonment_integration.rs`).
+//! Phase (c) still orders on a pinned pod counter (pending a ruling). The
+//! story-2 audio suites are untouched by this file.
 //!
 //! No wall-clock pass condition anywhere: every bound below is a FAILURE
 //! bound or a send cadence.
@@ -67,7 +73,7 @@ use env_tests::fixtures::injection::{
     self, assert_mc_programmed_a_carrying_pod, injectable_handlers, install_all, Injection,
 };
 use env_tests::fixtures::media::{audio_datagram, AUDIO_SEND_ID, VIDEO_SEND_ID};
-use env_tests::fixtures::metrics::{gauge_by_pods, group_reset_promql, reason_promql};
+use env_tests::fixtures::metrics::{gauge_by_pods, reason_promql};
 use env_tests::fixtures::mh_grpc::{self, ReleaseOnDrop};
 use env_tests::fixtures::participant::{self, open_sessions, AUDIO};
 use env_tests::fixtures::video::{
@@ -727,7 +733,9 @@ async fn test_stream_per_group_video_forwarding() {
     let backlog = backlog as u64;
     let payload_len =
         env_tests::fixtures::video::backlog::backlog_payload_len(backlog, BACKLOG_FRAMES_PER_GROUP);
-    let reset_base = injection::baselines(&prom, &group_reset_promql("subscriber_backlog")).await;
+    // What a held destination can absorb of one stream before MH's cap trips
+    // (derived from the deployed cap just read, never a literal).
+    let absorbable = env_tests::fixtures::video::backlog::absorbable_bytes(backlog);
     for sub in &mut b_subs {
         let _ = drain(sub).await;
     }
@@ -773,16 +781,29 @@ async fn test_stream_per_group_video_forwarding() {
             "VIDEO (f): B (pod {i})'s AUDIO keeps arriving while its video is held"
         );
     }
-    injection::assert_rise(
-        &prom,
-        &handlers,
-        &group_reset_promql("subscriber_backlog"),
-        &reset_base,
-        1,
-        "VIDEO (f) SUBSCRIBER_BACKLOG (secondary)",
-    )
-    .await;
-    eprintln!("[38] phase (f): subscriber_backlog rose; releasing B");
+    // Release B only once C — fed the SAME frames by the same handler — has
+    // FINISHED a group carrying more than a held destination can absorb: MH
+    // was by then handed more of that group for B than B's windows plus the
+    // cap hold, so it has abandoned it there. What C received on its own
+    // connection is the ordering; the reset itself is asserted below on what
+    // B's own streams report once released.
+    let mut c_seen_f: Vec<Vec<SubscriberEvent>> = vec![Vec::new(), Vec::new()];
+    for (pod, (sub, seen)) in c_subs.iter_mut().zip(c_seen_f.iter_mut()).enumerate() {
+        let deadline = Instant::now() + PHASE_DEADLINE;
+        while !ended(seen).iter().any(|s| {
+            s.end == StreamEnd::Finished && s.frames.len() as u64 * payload_len as u64 > absorbable
+        }) {
+            assert!(
+                Instant::now() < deadline,
+                "VIDEO-NOT-OBSERVED: VIDEO (f): C (pod {pod}) finished no group of more than \
+                 {absorbable} B ({payload_len} B per frame) within {PHASE_DEADLINE:?} while B was \
+                 held; {} stream(s) ended",
+                ended(seen).len()
+            );
+            seen.extend(drain(sub).await);
+        }
+    }
+    eprintln!("[38] phase (f): C finished a group past what held B can absorb; releasing B");
     for sub in &b_held {
         sub.release();
     }
@@ -821,7 +842,7 @@ async fn test_stream_per_group_video_forwarding() {
             })
             .collect();
         // C: every group the publisher sent, contiguous, all finished.
-        let mut c_seen = Vec::new();
+        let mut c_seen = std::mem::take(&mut c_seen_f[pod]);
         let deadline = Instant::now() + PHASE_DEADLINE;
         while ended(&c_seen).len() < sent.len() {
             assert!(

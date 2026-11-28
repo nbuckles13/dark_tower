@@ -97,6 +97,11 @@ tonic-prost = { workspace = true }
 # `media_dial_public_key` is not exactly 32 bytes). Same crate MC mints with.
 ring = { workspace = true }
 
+# RFC 3339 parsing of a pod's container `startedAt` (`src/fixtures/mh_address.rs`
+# `container_started_ns`: the lower bound of the MH startup-line read), and the
+# tests' own timestamp checks.
+chrono = { workspace = true }
+
 [dev-dependencies]
 # Paused tokio time for the hermetic video-fixture self-tests (`src/fixtures/video`):
 # no wall-clock sleeps anywhere (ADR-0036 §10). Same feature the service crates use.
@@ -116,9 +121,6 @@ serial_test = "4.0"
 # `serial_test::serial` must not defeat it, which a line grep cannot promise.
 # Already in Cargo.lock (proc-macro dependency of the workspace).
 syn = { version = "3", features = ["full", "visit"] }
-
-# Time utilities for timestamp checks
-chrono = { workspace = true }
 
 # OTLP message structs for building telemetry-proxy payloads (31_gc_telemetry.rs).
 # Same crate/version GC's telemetry proxy decodes with (root Cargo.toml), so the

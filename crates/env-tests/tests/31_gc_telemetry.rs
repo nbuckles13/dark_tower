@@ -11,14 +11,22 @@
 //! The dev OTel collector's debug exporter runs at `verbosity: normal`
 //! (`infra/services/otel-collector/collector.yaml`), which logs metric/span
 //! names+counts only — never attribute keys/values (a deliberate @security
-//! control so PII never lands in the collector pod log). So we CANNOT read back
-//! the forwarded attributes from the collector. Instead the filter is verified
-//! two ways that ARE observable: (1) a **202** is returned only after the
-//! handler forwards the filtered bytes and the live collector accepts them
+//! control so PII never lands in the collector pod log). So the forwarded
+//! attributes cannot be read from the collector's log. The filter is verified
+//! by what IS observable: (1) a **202** is returned only after the handler
+//! forwards the filtered bytes and the live collector accepts them
 //! (`handlers/telemetry.rs:317-327`) — so 202 ⇔ collector reachable + accepted
 //! (this also makes every test fail LOUDLY with a 502 if the collector is down);
-//! (2) GC's own `gc_telemetry_pii_attributes_dropped_total{kind}` counter proves
-//! the filter actually dropped the planted attribute.
+//! (2) on the METRICS path, the test reads back ITS OWN series from Prometheus
+//! — a gauge point carrying a per-run marker — and asserts the planted
+//! attribute left no label on it (see "PII read-back" below for why each
+//! planted attribute is one the collector would otherwise have stored).
+//! No process-wide counter is read for the metrics path: GC's
+//! `gc_telemetry_pii_attributes_dropped_total{kind}` cannot be attributed to
+//! one request (its emission per kind is asserted in-process,
+//! `crates/gc-service/tests/telemetry_proxy_tests.rs::telemetry_drops_pii_but_forwards_filtered_bytes`).
+//! The TRACE path has no query backend (the collector's traces pipeline
+//! exports to `debug` only), so the span test still reads that counter.
 //!
 //! # Prerequisites
 //! - Kind cluster with AC + GC deployed; AC `devtest` org seeded.
@@ -48,9 +56,10 @@ use opentelemetry_proto::tonic::metrics::v1::{
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 
-// PII-filter verification (C2′) reads GC's drop counter via Prometheus, aggregated
-// across the 2 GC replicas — only needed under the `observability` feature
-// (flows-only ⇒ the (g)/(h)/(t-c) tests degrade to 202-only).
+// PII-filter verification reads Prometheus (the metrics tests their own
+// marker series, the span test GC's drop counter) — only under the
+// `observability` feature (flows-only ⇒ the (g)/(h)/(t-c) tests degrade to
+// 202-only).
 #[cfg(feature = "observability")]
 use env_tests::eventual::ConsistencyCategory;
 #[cfg(feature = "observability")]
@@ -215,26 +224,37 @@ fn minimal_traces_payload() -> Vec<u8> {
     .encode_to_vec()
 }
 
-/// (g) builder: a non-allowlisted attribute key at RESOURCE level (synthetic
-/// value per R6), beside an allowlisted scalar that survives. Drops exactly one
-/// attribute at `kind="resource"` (the datapoint carries no attributes).
-fn metrics_payload_pii_resource() -> Vec<u8> {
+/// The value every planted attribute carries (synthetic, per R6).
+const PLANTED_VALUE: &str = "synthetic-pii-marker";
+
+/// A resource key GC's allowlist does NOT admit and that — forwarded — the
+/// collector's Prometheus exporter turns into the series' `instance` label
+/// (stored as [`PLANTED_RESOURCE_LABEL`]). See "PII read-back".
+const PLANTED_RESOURCE_KEY: &str = "service.instance.id";
+
+/// One gauge point of the exported probe metric at 0, stamped now, whose
+/// `client_version` is a per-run MARKER (kept and shape-checked by the
+/// collector) so the read-back selects this test's own series only.
+fn pii_probe_point(marker: &str, extra: Vec<KeyValue>) -> NumberDataPoint {
+    let mut attributes = vec![string_attr("client_version", marker)];
+    attributes.extend(extra);
+    NumberDataPoint {
+        attributes,
+        time_unix_nano: now_unix_ns(),
+        value: Some(opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(0)),
+        ..Default::default()
+    }
+}
+
+fn pii_probe_request(resource: Option<Resource>, data_points: Vec<NumberDataPoint>) -> Vec<u8> {
     ExportMetricsServiceRequest {
         resource_metrics: vec![ResourceMetrics {
-            resource: Some(Resource {
-                entity_refs: vec![],
-                attributes: vec![
-                    string_attr("org_id", "env-test"), // allowlisted scalar → kept
-                    string_attr("dt_not_allowlisted", "synthetic-pii-marker"), // → dropped
-                ],
-                dropped_attributes_count: 0,
-            }),
+            resource,
             scope_metrics: vec![ScopeMetrics {
                 scope: None,
                 metrics: vec![Metric {
-                    data: Some(Data::Gauge(Gauge {
-                        data_points: vec![NumberDataPoint::default()],
-                    })),
+                    name: MEDIA_KIND_PROBE_METRIC.to_string(),
+                    data: Some(Data::Gauge(Gauge { data_points })),
                     ..Default::default()
                 }],
                 schema_url: String::new(),
@@ -245,40 +265,59 @@ fn metrics_payload_pii_resource() -> Vec<u8> {
     .encode_to_vec()
 }
 
-/// (h) builder: an ALLOWLISTED key (`org_id`) at DATAPOINT level whose value is a
-/// NON-scalar (`KvlistValue` carrying a synthetic value) — the scalar-only rule
-/// drops the whole attribute. Drops exactly one at `kind="datapoint"` (no
-/// resource/scope attributes present).
-fn metrics_payload_pii_nonscalar_datapoint() -> Vec<u8> {
+/// (g) builder: two non-allowlisted attribute keys at RESOURCE level (synthetic
+/// values per R6) beside the allowlisted `service.name`, which survives and
+/// carries `service` (the read-back's positive control). The one point is
+/// `marker`'s.
+fn metrics_payload_pii_resource(marker: &str, service: &str) -> Vec<u8> {
+    pii_probe_request(
+        Some(Resource {
+            entity_refs: vec![],
+            attributes: vec![
+                string_attr("service.name", service), // allowlisted scalar → kept
+                string_attr(PLANTED_RESOURCE_KEY, PLANTED_VALUE), // → dropped
+                string_attr("dt_not_allowlisted", PLANTED_VALUE), // → dropped
+            ],
+            dropped_attributes_count: 0,
+        }),
+        vec![pii_probe_point(marker, vec![])],
+    )
+}
+
+/// A datapoint key GC admits on metric datapoints, and the scalar value the
+/// control point carries on it.
+const PLANTED_DATAPOINT_KEY: &str = "reason";
+const CONTROL_REASON: &str = "env_test_control";
+
+/// (h) builder: an ALLOWLISTED datapoint key ([`PLANTED_DATAPOINT_KEY`]) whose
+/// value is a NON-scalar (`KvlistValue` carrying a synthetic value) on
+/// `planted`'s point — the scalar-only rule drops the whole attribute — and
+/// the same key with a SCALAR on `control`'s point, which survives. (Not
+/// `org_id`: GC stamps that key from the authenticated claim on every
+/// datapoint, so what a client sent on it is not readable afterwards.)
+fn metrics_payload_pii_nonscalar_datapoint(planted: &str, control: &str) -> Vec<u8> {
     let nested = Value::KvlistValue(KeyValueList {
-        values: vec![string_attr("smuggled", "synthetic-pii-marker")],
+        values: vec![string_attr("smuggled", PLANTED_VALUE)],
     });
-    ExportMetricsServiceRequest {
-        resource_metrics: vec![ResourceMetrics {
-            resource: None,
-            scope_metrics: vec![ScopeMetrics {
-                scope: None,
-                metrics: vec![Metric {
-                    data: Some(Data::Gauge(Gauge {
-                        data_points: vec![NumberDataPoint {
-                            attributes: vec![KeyValue {
-                                key_strindex: 0,
-                                key: "org_id".to_string(),
-                                value: Some(AnyValue {
-                                    value: Some(nested),
-                                }),
-                            }],
-                            ..Default::default()
-                        }],
-                    })),
-                    ..Default::default()
+    pii_probe_request(
+        None,
+        vec![
+            pii_probe_point(
+                planted,
+                vec![KeyValue {
+                    key_strindex: 0,
+                    key: PLANTED_DATAPOINT_KEY.to_string(),
+                    value: Some(AnyValue {
+                        value: Some(nested),
+                    }),
                 }],
-                schema_url: String::new(),
-            }],
-            schema_url: String::new(),
-        }],
-    }
-    .encode_to_vec()
+            ),
+            pii_probe_point(
+                control,
+                vec![string_attr(PLANTED_DATAPOINT_KEY, CONTROL_REASON)],
+            ),
+        ],
+    )
 }
 
 /// (t-c) builder: a non-allowlisted attribute key at SPAN level (synthetic value
@@ -296,7 +335,7 @@ fn traces_payload_pii_span() -> Vec<u8> {
                     name: "env-test-span".to_string(),
                     attributes: vec![
                         string_attr("org_id", "env-test"), // allowlisted scalar → kept
-                        string_attr("dt_not_allowlisted", "synthetic-pii-marker"), // → dropped
+                        string_attr("dt_not_allowlisted", PLANTED_VALUE), // → dropped
                     ],
                     ..Default::default()
                 }],
@@ -309,11 +348,100 @@ fn traces_payload_pii_span() -> Vec<u8> {
 }
 
 // ============================================================================
-// PII-filter verification helper (C2′ — ratified). Reads GC's drop counter PER
-// INSTANCE (`sum by (instance)`, one per GC pod), so the assertion is correct
-// regardless of which pod served the POST, and robust to a pod rollover (each
-// pod is compared with its OWN baseline; a pod absent from the baseline counts
-// from 0). Only compiled under the `observability` feature.
+// PII read-back (metrics path): the test's OWN marker series, from Prometheus.
+//
+// "The planted attribute left no label" is only evidence if the pipeline past
+// GC would have STORED it. Most planted attributes would not be: the collector
+// keeps an explicit datapoint key list (`keep_keys`) and does not copy resource
+// attributes onto series (`resource_to_telemetry_conversion: false`), so a
+// `dt_not_allowlisted` key is absent from Prometheus whether or not GC dropped
+// it. Each test therefore plants an attribute the collector DOES surface, and
+// carries a control showing the neighbouring attribute came through:
+//
+// - RESOURCE: `service.instance.id` (not in GC's allowlist). The collector's
+//   Prometheus exporter maps it to the series' `instance`, which Prometheus
+//   stores as `exported_instance` — exactly as it maps the allowlisted
+//   `service.name` to `exported_job`, the control.
+// - DATAPOINT: a non-scalar on `reason` (a key GC admits on datapoints and the
+//   collector keeps). Forwarded, the collector's shape rule rewrites it to
+//   `reason="invalid"`; dropped by GC, the series has no `reason` at all. The
+//   control point's scalar `reason` arrives intact.
+//
+// Both "would have been stored" facts were observed on the deployed collector
+// by posting the same attributes to it directly (2026-11-28); they follow
+// from `infra/services/otel-collector/collector.yaml` and are re-proved on
+// every run only through their controls.
+// ============================================================================
+
+/// The label Prometheus stores a scraped series' own `instance` under (the
+/// scrape target's `instance` wins; `honor_labels` is off for the collector
+/// job, which is also why the control reads `exported_job`).
+#[cfg(feature = "observability")]
+const PLANTED_RESOURCE_LABEL: &str = "exported_instance";
+#[cfg(feature = "observability")]
+const CONTROL_RESOURCE_LABEL: &str = "exported_job";
+
+/// The probe series carrying each of `markers` as `client_version`, once every
+/// marker has at least one (the positive control every read-back needs: only
+/// then is a label's absence meaningful). Returned grouped in `markers` order.
+///
+/// # Panics
+/// `triage` if a marker's series never reaches Prometheus within the
+/// `MetricsScrape` budget.
+#[cfg(feature = "observability")]
+async fn marker_series(
+    cluster: &'static ClusterConnection,
+    markers: &[String],
+    triage: &str,
+) -> Vec<Vec<std::collections::HashMap<String, String>>> {
+    let selector = format!(
+        "{MEDIA_KIND_PROBE_METRIC}{{client_version=~\"{}\"}}",
+        markers.join("|")
+    );
+    let grouped = |result: &[env_tests::fixtures::metrics::QueryResult]| {
+        markers
+            .iter()
+            .map(|m| {
+                result
+                    .iter()
+                    .filter(|s| s.metric.get("client_version") == Some(m))
+                    .map(|s| s.metric.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let found = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let arrived =
+        env_tests::eventual::assert_eventually(ConsistencyCategory::MetricsScrape, || {
+            let prom = PrometheusClient::new(&cluster.prometheus_base_url);
+            let (selector, found) = (selector.clone(), std::sync::Arc::clone(&found));
+            let grouped = &grouped;
+            async move {
+                let Ok(r) = prom.query_promql(&selector).await else {
+                    return false;
+                };
+                let by_marker = grouped(&r.data.result);
+                let all = by_marker.iter().all(|series| !series.is_empty());
+                *found.lock().expect("not poisoned") = by_marker;
+                all
+            }
+        })
+        .await;
+    assert!(
+        arrived.is_ok(),
+        "{triage}: the marker series {markers:?} never reached Prometheus via GC -> collector \
+         -> scrape. Every assertion on their labels would be vacuous; investigate the collector \
+         name filter / scrape first."
+    );
+    let by_marker = found.lock().expect("not poisoned").clone();
+    by_marker
+}
+
+// ============================================================================
+// PII-filter verification on the TRACE path: GC's drop counter PER INSTANCE
+// (`sum by (instance)`, one per GC pod). Process-wide — kept only because the
+// trace pipeline has no query backend to read the test's own span from. Only
+// compiled under the `observability` feature.
 // ============================================================================
 
 /// Bound on the drop-counter baseline settling. The three PII tests run
@@ -627,22 +755,23 @@ async fn test_metrics_rate_limit_returns_429() {
 // ============================================================================
 
 /// (g) Non-allowlisted attribute key (RESOURCE level) → 202 (filtered, not
-/// rejected) + the `{kind="resource"}` drop counter rises.
+/// rejected) + this test's own series reached Prometheus without it.
 #[tokio::test]
 async fn test_metrics_pii_nonallowlisted_key_filtered() {
     let cluster = cluster().await;
     let token = &own_user_token(cluster, "Telemetry User 5").await;
     let gc = GcClient::new(&cluster.gc_base_url);
 
-    #[cfg(feature = "observability")]
-    let before = pii_dropped_baseline(cluster, "resource").await;
+    let run = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let marker = format!("et31-pii-res-{run}");
+    let service = format!("et31-pii-svc-{run}");
 
     let resp = gc
         .raw_ingest_telemetry(
             "metrics",
             Some(token),
             Some(PROTOBUF_CT),
-            metrics_payload_pii_resource(),
+            metrics_payload_pii_resource(&marker, &service),
         )
         .await
         .expect("network request should succeed");
@@ -654,26 +783,55 @@ async fn test_metrics_pii_nonallowlisted_key_filtered() {
     );
 
     #[cfg(feature = "observability")]
-    assert_drop_counter_increased(cluster, "resource", before).await;
+    {
+        let mine = marker_series(cluster, &[marker], "pii-resource-probe-not-stored")
+            .await
+            .remove(0);
+        assert_eq!(
+            mine.len(),
+            1,
+            "pii-resource-filter: one point was posted; got {mine:?}"
+        );
+        // Control: the allowlisted resource attribute beside the planted one
+        // shaped this series, so resource attributes do reach it.
+        assert_eq!(
+            mine[0].get(CONTROL_RESOURCE_LABEL),
+            Some(&service),
+            "pii-resource-filter: the allowlisted `service.name` must arrive as \
+             {CONTROL_RESOURCE_LABEL}; without it the absence below proves nothing. Got {mine:?}"
+        );
+        assert!(
+            !mine[0].contains_key(PLANTED_RESOURCE_LABEL),
+            "pii-resource-filter: the non-allowlisted resource key `{PLANTED_RESOURCE_KEY}` \
+             reached the collector and was stored as {PLANTED_RESOURCE_LABEL} — the deployed GC \
+             filter did not drop it. Got {mine:?}"
+        );
+        assert!(
+            !mine[0].values().any(|v| v.contains(PLANTED_VALUE)),
+            "pii-resource-filter: the planted value was stored on the series: {mine:?}"
+        );
+    }
 }
 
-/// (h) Non-scalar value on an ALLOWLISTED key (DATAPOINT level) → 202 + the
-/// `{kind="datapoint"}` drop counter rises (scalar-only rule).
+/// (h) Non-scalar value on an ALLOWLISTED key (DATAPOINT level) → 202 + this
+/// test's own series reached Prometheus without that attribute (scalar-only
+/// rule), while the control point's scalar on the same key arrived.
 #[tokio::test]
 async fn test_metrics_pii_nonscalar_value_dropped() {
     let cluster = cluster().await;
     let token = &own_user_token(cluster, "Telemetry User 6").await;
     let gc = GcClient::new(&cluster.gc_base_url);
 
-    #[cfg(feature = "observability")]
-    let before = pii_dropped_baseline(cluster, "datapoint").await;
+    let run = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let planted = format!("et31-pii-dp-{run}");
+    let control = format!("et31-pii-dpc-{run}");
 
     let resp = gc
         .raw_ingest_telemetry(
             "metrics",
             Some(token),
             Some(PROTOBUF_CT),
-            metrics_payload_pii_nonscalar_datapoint(),
+            metrics_payload_pii_nonscalar_datapoint(&planted, &control),
         )
         .await
         .expect("network request should succeed");
@@ -685,7 +843,44 @@ async fn test_metrics_pii_nonscalar_value_dropped() {
     );
 
     #[cfg(feature = "observability")]
-    assert_drop_counter_increased(cluster, "datapoint", before).await;
+    {
+        let series = marker_series(
+            cluster,
+            &[planted, control],
+            "pii-datapoint-probe-not-stored",
+        )
+        .await;
+        let reasons = |i: usize| -> Vec<Option<&String>> {
+            series[i]
+                .iter()
+                .map(|s| s.get(PLANTED_DATAPOINT_KEY))
+                .collect()
+        };
+        // Control: a scalar on the same key, in the same export, is stored.
+        assert_eq!(
+            reasons(1),
+            vec![Some(&CONTROL_REASON.to_string())],
+            "pii-datapoint-filter: the control point's scalar `{PLANTED_DATAPOINT_KEY}` must \
+             arrive intact; without it the absence below proves nothing. Got {:?}",
+            series[1]
+        );
+        assert_eq!(
+            reasons(0),
+            vec![None],
+            "pii-datapoint-filter: the planted point must arrive as exactly one series with NO \
+             `{PLANTED_DATAPOINT_KEY}` label. `invalid` means the non-scalar reached the \
+             collector (its shape rule rewrote it) — the deployed GC filter did not drop it. \
+             Got {:?}",
+            series[0]
+        );
+        assert!(
+            !series[0]
+                .iter()
+                .any(|s| s.values().any(|v| v.contains(PLANTED_VALUE))),
+            "pii-datapoint-filter: the planted value was stored on the series: {:?}",
+            series[0]
+        );
+    }
 }
 
 /// (t-c) Non-allowlisted SPAN attribute → 202 + the `{kind="span"}` drop counter
@@ -729,12 +924,11 @@ async fn test_traces_pii_nonallowlisted_span_attr_filtered() {
 use env_tests::fixtures::metric_hygiene::{CONTENT_KIND_KEY, MEDIA_KIND_KEY};
 
 /// An EXPORTED, per-kind client name that NO alert or browser read-back
-/// selects on, written at value 0. Not `frames_received`: that feeds
+/// selects on, written at value 0 (also the PII read-back's probe metric). Not `frames_received`: that feeds
 /// `MCMediaMissingKeyMaterial` and the R-29 browser read-back, and a synthetic
 /// `media_kind="video"` series living there for `metric_expiration` would let a
 /// later video read-back pass vacuously. A gauge also sidesteps
 /// `delta_to_cumulative` temporality.
-#[cfg(feature = "observability")]
 const MEDIA_KIND_PROBE_METRIC: &str = "dt_client_media_send_queue_depth";
 
 /// One gauge datapoint at 0 whose `client_version` is a per-case MARKER (kept
@@ -880,49 +1074,11 @@ async fn kind_value_rule_fires_and_applies(
         "media_kind probe POST must be accepted"
     );
 
-    let prom = PrometheusClient::new(&cluster.prometheus_base_url);
-    let selector = format!(
-        "{MEDIA_KIND_PROBE_METRIC}{{client_version=~\"{}\"}}",
-        markers.join("|")
-    );
     // Positive control: every marker's series arrived. Only then are the
     // per-case value checks (including "bogus is absent") meaningful.
-    let arrived =
-        env_tests::eventual::assert_eventually(ConsistencyCategory::MetricsScrape, || {
-            let prom = PrometheusClient::new(&cluster.prometheus_base_url);
-            let selector = selector.clone();
-            let markers = markers.clone();
-            async move {
-                prom.query_promql(&selector).await.ok().is_some_and(|r| {
-                    markers.iter().all(|m| {
-                        r.data
-                            .result
-                            .iter()
-                            .any(|s| s.metric.get("client_version") == Some(m))
-                    })
-                })
-            }
-        })
-        .await;
-    assert!(
-        arrived.is_ok(),
-        "media-kind-probe-not-stored: the marker series {markers:?} never reached \
-         Prometheus via GC -> collector -> scrape. The value-rule assertions would be \
-         vacuous; investigate the collector name filter / scrape before the rule."
-    );
-
-    let result = prom
-        .query_promql(&selector)
-        .await
-        .expect("Prometheus query should succeed")
-        .data
-        .result;
-    for ((name, _, want), marker) in cases.iter().zip(&markers) {
-        let mine: Vec<_> = result
-            .iter()
-            .filter(|s| s.metric.get("client_version") == Some(marker))
-            .collect();
-        let kinds: Vec<Option<&String>> = mine.iter().map(|s| s.metric.get(key)).collect();
+    let result = marker_series(cluster, &markers, "media-kind-probe-not-stored").await;
+    for ((name, _, want), mine) in cases.iter().zip(&result) {
+        let kinds: Vec<Option<&String>> = mine.iter().map(|s| s.get(key)).collect();
         assert_eq!(
             kinds,
             vec![want.map(str::to_string).as_ref()],
@@ -937,7 +1093,8 @@ async fn kind_value_rule_fires_and_applies(
     assert!(
         !result
             .iter()
-            .any(|s| s.metric.get(key).map(String::as_str) == Some("bogus")),
+            .flatten()
+            .any(|s| s.get(key).map(String::as_str) == Some("bogus")),
         "media-kind-value-rule: a `{key}=\"bogus\"` series was stored"
     );
 }
@@ -952,7 +1109,6 @@ async fn kind_value_rule_fires_and_applies(
 #[cfg(feature = "observability")]
 const CLIENT_RULES_FILE: &str = "client-alerts.yaml";
 
-#[cfg(feature = "observability")]
 fn now_unix_ns() -> u64 {
     u64::try_from(
         std::time::SystemTime::now()
