@@ -288,20 +288,38 @@ exit "\${FAKE_SUITE_RC:-0}"
 EOF
 chmod +x "$SUITE_STUB"
 
-# A hermetic stand-in for crates/env-tests: layer7.sh asks CARGO for the crate's test targets
-# (`cargo metadata`, no build), so every case runs against this three-binary crate. 02_c is a
-# DIRECTORY target (tests/02_c/main.rs): a `tests/*.rs` glob would build it and never run it.
-fake_env_tests_crate() {  # $1 = dir, $2... = test target names ("name/" = directory target)
-  local dir="$1" t; shift
-  mkdir -p "${dir}/src" "${dir}/tests"; : > "${dir}/src/lib.rs"
-  printf '[package]\nname = "env-tests"\nversion = "0.0.0"\nedition = "2021"\n[workspace]\n' > "${dir}/Cargo.toml"
-  for t in "$@"; do
-    if [[ "$t" == */ ]]; then mkdir -p "${dir}/tests/${t%/}"; : > "${dir}/tests/${t}main.rs"
-    else : > "${dir}/tests/${t}.rs"; fi
-  done
+# layer7.sh takes its env-test units from the BUILD's own artifact stream
+# (`cargo test --no-run --message-format=json…`) and runs each test executable directly, so a
+# fake `cargo test` must (1) print a compiler-artifact line per fake executable when handed
+# --no-run and (2) be the doctest unit when handed --doc. artifact_line prints one such line.
+artifact_line() {  # $1 = kind (lib|test)  $2 = target name  $3 = executable path
+  printf '{"reason":"compiler-artifact","profile":{"test":true},"target":{"kind":["%s"],"name":"%s"},"executable":"%s"}\n' "$1" "$2" "$3"
 }
-fake_env_tests_crate "${WORK}/env-tests-units" 00_a 01_b 02_c/
-UNITS_MANIFEST="${WORK}/env-tests-units/Cargo.toml"
+# fake_cargo_for <suite command>: prints the path of a fake `cargo test` whose build names
+# <suite command> as its ONE test executable (unit `00_suite`) and whose doctest unit passes.
+# Lets a case keep describing "the suite" as one command (true, false, a marker stub).
+fake_cargo_for() {
+  local exe; exe="$(command -v "$1")"
+  local stub="${WORK}/fake-cargo-$(printf '%s' "$exe" | cksum | cut -d' ' -f1).sh"
+  cat > "$stub" <<EOF
+#!/usr/bin/env bash
+case "\${1:-}" in
+  --no-run) printf '%s\n' '$(artifact_line test 00_suite "$exe")' ;;
+  --doc) ;;
+  *) echo "fake cargo: unexpected arguments: \$*" >&2; exit 97 ;;
+esac
+EOF
+  chmod +x "$stub"; printf '%s' "$stub"
+}
+# The value run_layer7 hands to DEVLOOP_ENV_TEST_CMD: unset stays unset, a unit_stub (already
+# a fake cargo) passes through, anything else is one suite command to wrap.
+envcmd_as_cargo() {
+  case "${ENVCMD:-}" in
+    "") ;;
+    "${WORK}"/unit-stub-*) printf '%s' "$ENVCMD" ;;
+    *) fake_cargo_for "$ENVCMD" ;;
+  esac
+}
 
 BROWSER_STUB="${WORK}/suite-browser.sh"
 cat > "$BROWSER_STUB" <<EOF
@@ -339,7 +357,6 @@ run_layer7() {
       ${CI_FLAG:+GITHUB_ACTIONS="$CI_FLAG"} \
       ${SUITE_SEL:+DEVLOOP_LAYER7_SUITE="$SUITE_SEL"} \
       ${FMT_CHECK_ONLY:+DEVLOOP_FMT_CHECK_ONLY="$FMT_CHECK_ONLY"} \
-      DEVLOOP_ENV_TESTS_MANIFEST="${ENV_TESTS_MANIFEST_OVERRIDE:-$UNITS_MANIFEST}" \
       ${BINARY_BUDGET:+DEVLOOP_ENV_TEST_BINARY_BUDGET="$BINARY_BUDGET"} \
       ${SUITE_TIMEOUT:+DEVLOOP_ENV_TEST_TIMEOUT="$SUITE_TIMEOUT"} \
       DEVLOOP_TEST=1 \
@@ -347,7 +364,7 @@ run_layer7() {
       DEVLOOP_HELPER_SOCKET="${SOCK}" \
       DEVLOOP_DEV_CLUSTER_BIN="${FAKE_DC}" \
       DEVLOOP_PORTS_JSON="${PORTS_JSON_OVERRIDE:-$PORTS}" \
-      DEVLOOP_ENV_TEST_CMD="${ENVCMD:-}" \
+      DEVLOOP_ENV_TEST_CMD="$(envcmd_as_cargo)" \
       DEVLOOP_HTTP_PROBE="${FAKE_PROBE}" \
       DEVLOOP_HEALTH_BUDGET=0 \
       DEVLOOP_SETUP_SH="${SETUP_SH_OVERRIDE:-$FAKE_SETUP}" \
@@ -404,7 +421,7 @@ reset_case() {
         FAKE_DC_PROVISION_RC FAKE_DC_PROVISION_OUT FAKE_DC_DEPLOY_RC FAKE_DC_DEPLOY_OUT \
         FAKE_PROM_READY FAKE_LOKI_READY \
         ENVCMD CI_FLAG SUITE_SEL FMT_CHECK_ONLY BROWSER_CMD FP_JSON PW_DIR \
-        ENV_TESTS_MANIFEST_OVERRIDE BINARY_BUDGET SUITE_TIMEOUT \
+        BINARY_BUDGET SUITE_TIMEOUT \
         FAKE_PROVISION_RC FAKE_PROVISION_TOKEN FAKE_PROVISION_SLEEP FAKE_PROBE_CODE \
         FAKE_AC_READY FAKE_SUITE_RC PORTS_JSON_OVERRIDE SETUP_SH_OVERRIDE \
         ORG_PROBE_OVERRIDE PROVISION_TIMEOUT \
@@ -758,29 +775,43 @@ assert_status "phase2-fail-status" "STATUS=FAIL REASON=env-tests-failed" "$(cat 
 reset_case
 
 # === Phase 2 runs ONE BINARY AT A TIME, each under one per-binary budget =======================
-# The hermetic three-binary crate (fake_env_tests_crate, above) and a fake `cargo test` that
-# records the selector it was handed, sleeps for one named binary and exits 1 for another.
+# A fake `cargo test` whose build reports the lib unit tests plus three test executables
+# (deliberately NOT in name order), each a script that records its unit name, sleeps if it is
+# the named slow one and exits 1 if it is the named red one.
 UNIT_CALLS="${WORK}/unit.calls"
 unit_stub() {  # $1 = slow unit ('' = none)  $2 = red unit ('' = none) -> prints the stub path
-  local stub="${WORK}/unit-stub-${1:-none}-${2:-none}.sh"
+  local tag="${1:-none}-${2:-none}" u kind
+  local stub="${WORK}/unit-stub-${tag}.sh" lines=""
+  for u in 02_c lib 00_a 01_b; do
+    kind=test; [[ "$u" == lib ]] && kind=lib
+    cat > "${WORK}/unit-exe-${tag}-${u}.sh" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "$u" >> "${UNIT_CALLS}"
+if [[ "$u" == "$1" ]]; then sleep 20; fi
+if [[ "$u" == "$2" ]]; then exit 1; fi
+exit 0
+EOF
+    chmod +x "${WORK}/unit-exe-${tag}-${u}.sh"
+    # The real target name of the lib unit tests is the crate's, never "lib".
+    lines+="$(artifact_line "$kind" "$([[ "$u" == lib ]] && echo env_tests || echo "$u")" "${WORK}/unit-exe-${tag}-${u}.sh")"$'\n'
+  done
   cat > "$stub" <<EOF
 #!/usr/bin/env bash
-printf '%s\n' "\$*" >> "${UNIT_CALLS}"
-if [[ -n "$1" && "\$*" == "--test $1" ]]; then sleep 20; fi
-if [[ -n "$2" && "\$*" == "--test $2" ]]; then exit 1; fi
+printf '%s\n' "\$1" >> "${UNIT_CALLS}"
+if [[ "\$1" == "--no-run" ]]; then printf '%s' '${lines}'; fi
 exit 0
 EOF
   chmod +x "$stub"; printf '%s' "$stub"
 }
 
-# (a) all green: built once FIRST, then lib, every test target cargo reports (incl. the
-#     directory target 02_c) in order, doc — and a per-binary DURATION line for each.
+# (a) all green: built once FIRST, then the lib unit tests, every test executable the build
+#     reported in NAME order, then doc — and a per-binary DURATION line for each.
 reset_case; rm -f "$UNIT_CALLS"
 SOCK="$PRESENT_SOCK"; ENVCMD="$(unit_stub "" "")"; export ENVCMD
 run_layer7 "$OUT" "$ERR"
 assert_exit   "units-ok-exit0"   0 "$RC"
 assert_status "units-ok-status"  "STATUS=OK REASON=env-tests-passed" "$(cat "$OUT")"
-assert_rc "units-ok-order" 0 "$([[ "$(tr '\n' '|' < "$UNIT_CALLS")" == "--no-run|--lib|--test 00_a|--test 01_b|--test 02_c|--doc|" ]] && echo 0 || echo "1 ($(tr '\n' '|' < "$UNIT_CALLS"))")"
+assert_rc "units-ok-order" 0 "$([[ "$(tr '\n' '|' < "$UNIT_CALLS")" == "--no-run|lib|00_a|01_b|02_c|--doc|" ]] && echo 0 || echo "1 ($(tr '\n' '|' < "$UNIT_CALLS"))")"
 assert_status "units-ok-duration-line" "STEP=env-test:01_b DURATION=" "$(cat "$ERR")"
 
 # (b) one binary over the budget: KILLED at the budget, named, its own FAIL reason — and the
@@ -793,7 +824,7 @@ assert_status "budget-status"  "STATUS=FAIL REASON=env-test-budget-exceeded" "$(
 assert_absent "budget-one-status-line" "REASON=env-tests-" "$(cat "$OUT")"
 assert_status "budget-names-the-var"    "DEVLOOP_ENV_TEST_BINARY_BUDGET=1s" "$(cat "$ERR")"
 assert_status "budget-names-the-binary" "  - 01_b" "$(cat "$ERR")"
-assert_status "budget-later-binaries-still-run" "--test 02_c" "$(cat "$UNIT_CALLS")"
+assert_status "budget-later-binaries-still-run" "02_c" "$(cat "$UNIT_CALLS")"
 assert_absent "budget-not-a-suite-timeout" "hit DEVLOOP_ENV_TEST_TIMEOUT=" "$(cat "$ERR")"
 assert_rc "budget-killed-not-waited-out" 0 "$(( took < 15 ? 0 : 1 ))"
 
@@ -820,23 +851,33 @@ assert_status "suite-timeout-status"  "STATUS=FAIL REASON=env-tests-failed" "$(c
 assert_status "suite-timeout-line"    "hit DEVLOOP_ENV_TEST_TIMEOUT=6s" "$(cat "$ERR")"
 assert_status "suite-timeout-names-killed" "  - 01_b (killed mid-run)" "$(cat "$ERR")"
 assert_status "suite-timeout-names-not-run" "  - 02_c" "$(cat "$ERR")"
-assert_absent "suite-timeout-later-not-run" "--test 02_c" "$(cat "$UNIT_CALLS")"
+assert_absent "suite-timeout-later-not-run" "02_c" "$(cat "$UNIT_CALLS")"
 
-# (e) a crate with no test targets, or one cargo cannot read, is a FAIL — never a green suite
-#     that ran nothing.
-reset_case; rm -f "$UNIT_CALLS"; fake_env_tests_crate "${WORK}/env-tests-empty"
-SOCK="$PRESENT_SOCK"; ENVCMD="$(unit_stub "" "")"; export ENVCMD ENV_TESTS_MANIFEST_OVERRIDE="${WORK}/env-tests-empty/Cargo.toml"
+# (e) a build that reports no test executables, or whose artifact stream is unreadable, is a
+#     FAIL — never a green suite that ran nothing.
+NO_UNITS_CARGO="${WORK}/unit-stub-empty.sh"; printf '#!/usr/bin/env bash\nexit 0\n' > "$NO_UNITS_CARGO"; chmod +x "$NO_UNITS_CARGO"
+reset_case; rm -f "$UNIT_CALLS"
+SOCK="$PRESENT_SOCK"; export ENVCMD="$NO_UNITS_CARGO"
 run_layer7 "$OUT" "$ERR"
 assert_exit   "no-units-exit1"  1 "$RC"
 assert_status "no-units-status" "STATUS=FAIL REASON=env-tests-failed" "$(cat "$OUT")"
-assert_status "no-units-loud"   "no env-test test targets" "$(cat "$ERR")"
+assert_status "no-units-loud"   "produced no test executables" "$(cat "$ERR")"
+BAD_JSON_CARGO="${WORK}/unit-stub-badjson.sh"; printf '#!/usr/bin/env bash\necho "not json {"\n' > "$BAD_JSON_CARGO"; chmod +x "$BAD_JSON_CARGO"
 reset_case; rm -f "$UNIT_CALLS"
-SOCK="$PRESENT_SOCK"; ENVCMD="$(unit_stub "" "")"; export ENVCMD ENV_TESTS_MANIFEST_OVERRIDE="${WORK}/no-such-crate/Cargo.toml"
+SOCK="$PRESENT_SOCK"; export ENVCMD="$BAD_JSON_CARGO"
 run_layer7 "$OUT" "$ERR"
 assert_exit   "unlistable-exit1"  1 "$RC"
 assert_status "unlistable-status" "STATUS=FAIL REASON=env-tests-failed" "$(cat "$OUT")"
-assert_status "unlistable-loud"   "could not list the env-test targets" "$(cat "$ERR")"
-assert_rc "unlistable-ran-nothing" 0 "$([[ -s "$UNIT_CALLS" ]] && echo 1 || echo 0)"
+assert_status "unlistable-loud"   "could not read the env-test executables" "$(cat "$ERR")"
+# ... and a failed BUILD is the ordinary FAIL with nothing run.
+BUILD_RED_CARGO="${WORK}/unit-stub-buildred.sh"; printf '#!/usr/bin/env bash\necho "error[E0425]: nope" >&2; exit 101\n' > "$BUILD_RED_CARGO"; chmod +x "$BUILD_RED_CARGO"
+reset_case; rm -f "$UNIT_CALLS"
+SOCK="$PRESENT_SOCK"; export ENVCMD="$BUILD_RED_CARGO"
+run_layer7 "$OUT" "$ERR"
+assert_exit   "build-red-exit1"  1 "$RC"
+assert_status "build-red-status" "STATUS=FAIL REASON=env-tests-failed" "$(cat "$OUT")"
+assert_status "build-red-loud"   "env-test build" "$(cat "$ERR")"
+assert_status "build-red-shows-compiler-error" "error[E0425]" "$(cat "$ERR")"
 
 # (f) a budget that is not a positive integer is refused BEFORE any cluster work (operator
 #     lane): a unit suffix would die in arithmetic mid-suite, and 0 means "no limit" to timeout.
@@ -1134,12 +1175,7 @@ done
 DIFFREPO="${WORK}/diffrepo"; GITSTUB="${WORK}/gitstub"
 rm -rf "$DIFFREPO" "$GITSTUB"; mkdir -p "$DIFFREPO" "$GITSTUB"
 cp -r "${REPO_ROOT}/scripts" "$DIFFREPO/"
-fake_env_tests_crate "${DIFFREPO}/crates/env-tests" 00_probe
-# layer7.sh asks cargo for the env-test targets from inside this scratch repo, and the rustup
-# cargo proxy picks its toolchain from the tree's pin — carry the pin over.
-for f in rust-toolchain.toml rust-toolchain; do
-  if [[ -f "${REPO_ROOT}/${f}" ]]; then cp "${REPO_ROOT}/${f}" "$DIFFREPO/"; fi
-done
+mkdir -p "${DIFFREPO}/crates/env-tests"  # layer7.sh runs each test executable from the crate dir
 REAL_GIT="$(command -v git)"
 cat > "${GITSTUB}/git" <<EOF
 #!/usr/bin/env bash
@@ -1161,7 +1197,7 @@ GIT_PROBE_SUITE="${WORK}/suite-git-probe.sh"
 printf '#!/usr/bin/env bash\ngit rev-parse HEAD >/dev/null\n' > "$GIT_PROBE_SUITE"; chmod +x "$GIT_PROBE_SUITE"
 ( cd "$DIFFREPO" && env -i PATH="${GITSTUB}:$PATH" HOME="$HOME" DEVLOOP_TEST=1 \
     DEVLOOP_TMP="${WORK}/devloop-tmp" DEVLOOP_HELPER_SOCKET="$SOCK" DEVLOOP_DEV_CLUSTER_BIN="$FAKE_DC" \
-    DEVLOOP_PORTS_JSON="$PORTS" DEVLOOP_ENV_TEST_CMD="$GIT_PROBE_SUITE" DEVLOOP_HTTP_PROBE="$FAKE_PROBE" \
+    DEVLOOP_PORTS_JSON="$PORTS" DEVLOOP_ENV_TEST_CMD="$(fake_cargo_for "$GIT_PROBE_SUITE")" DEVLOOP_HTTP_PROBE="$FAKE_PROBE" \
     DEVLOOP_HEALTH_BUDGET=0 DEVLOOP_SETUP_SH="$FAKE_SETUP" DEVLOOP_ORG_PROBE="$FAKE_ORG_PROBE_BIN" \
     FAKE_PROBE_CODE=401 FAKE_AC_READY=1 FAKE_PROM_READY=1 FAKE_LOKI_READY=1 \
     DEVLOOP_BROWSER_E2E_CMD=true DEVLOOP_FINGERPRINTS_JSON="$GOOD_FP" PLAYWRIGHT_BROWSERS_PATH="$GOOD_PW_DIR" \
@@ -1859,6 +1895,9 @@ assert_status "no-fail-fast-nextest-layer4-profile" 'fail-fast = false' "$(code_
 assert_status "zero-retries-nextest-layer4-profile" 'retries = 0' "$(code_of "$NEXTEST_TOML" | sed -n '/^\[profile\.layer4\]/,/^\[/p')"
 assert_rc "zero-retries-no-cli-override" 0 "$(code_of "$RUST_TEST_SH" | grep -qE -- '--retries|NEXTEST_RETRIES' && echo 1 || echo 0)"
 assert_status "env-tests-l7-real-command" 'base=(cargo test -p env-tests --features all)' "$(code_of "$LAYER7")"
+# ... and the test executables are run directly, never through a per-binary `cargo test`
+# (cargo's build lock / a mid-run rebuild must not be billed to a binary's budget).
+assert_absent "env-tests-l7-no-per-binary-cargo" '--test "' "$(code_of "$LAYER7")"
 # Non-vacuous: each file actually carries the runner being pinned.
 assert_status "runner-present-ts-l4" 'nx run-many -t test:unit' "$(code_of "$TS_TEST_SH")"
 assert_status "runner-present-pw-l7" 'defineConfig' "$(code_of "$PW_CONFIG")"
