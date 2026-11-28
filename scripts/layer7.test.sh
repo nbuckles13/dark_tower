@@ -840,6 +840,19 @@ assert_status "red-unit-later-binaries-still-run" "--doc" "$(cat "$UNIT_CALLS")"
 assert_absent "red-unit-no-budget-claim" "DEVLOOP_ENV_TEST_BINARY_BUDGET" "$(cat "$ERR")"
 assert_absent "red-unit-no-suite-timeout-claim" "hit DEVLOOP_ENV_TEST_TIMEOUT=" "$(cat "$ERR")"
 
+# (c2) a binary that dies with 137 (SIGKILL — e.g. the OOM killer) or 124 LONG BEFORE its limit
+#      is a crash, never a budget overrun: the exit code alone must not be read as one.
+for code in 137 124; do
+  CRASH_EXE="${WORK}/unit-exe-crash-${code}.sh"
+  printf '#!/usr/bin/env bash\nexit %s\n' "$code" > "$CRASH_EXE"; chmod +x "$CRASH_EXE"
+  reset_case; rm -f "$UNIT_CALLS"
+  SOCK="$PRESENT_SOCK"; export ENVCMD="$CRASH_EXE"
+  run_layer7 "$OUT" "$ERR"
+  assert_status "crash-${code}-status" "STATUS=FAIL REASON=env-tests-failed" "$(cat "$OUT")"
+  assert_status "crash-${code}-named"  "  - 00_suite (rc ${code})" "$(cat "$ERR")"
+  assert_absent "crash-${code}-no-budget-claim" "DEVLOOP_ENV_TEST_BINARY_BUDGET" "$(cat "$ERR")"
+done
+
 # (d) the SUITE budget still bounds the sum: a binary killed by the clamped limit and every
 #     binary that never started are named; the ordinary FAIL reason, plus the suite line.
 reset_case; rm -f "$UNIT_CALLS"
