@@ -4,8 +4,8 @@
 # TWO Phase-2 suites since task #19 (R-48), run SEQUENTIALLY against the same cluster
 # under the same single-attempt budget:
 #   1. Rust env-tests — ALWAYS attempted. Built once (`cargo test -p env-tests --features all
-#      --no-run`), then ONE BINARY AT A TIME (`… --lib`, `… --test <name>` for every test target
-#      cargo reports, `… --doc`), each under the single per-binary budget
+#      --no-run`), then ONE BINARY AT A TIME (each test executable that build reports, run
+#      directly; then `… --doc`), each under the single per-binary budget
 #      DEVLOOP_ENV_TEST_BINARY_BUDGET; every binary runs whatever the earlier ones did
 #      (__run_env_tests).
 #   2. Browser E2E (`pnpm exec nx run web-app:test:e2e`) — runs WHENEVER Layer 7
@@ -17,12 +17,14 @@
 # NEVER CONCURRENTLY ON ONE CLUSTER (analysed 2026-10-26 when CI time was the motive; do not
 # "parallelise" Phase 2 without re-reading this). The two suites share pods, and the overlap
 # is not benign in either direction:
-#   * env-test S9 (crates/env-tests/tests/28_mh_egress_admission.rs) deliberately drives one
-#     MH past its stream ceiling for up to ADMISSION_BOUND. Meanwhile GC drops that handler
-#     from new-meeting placement (gc-service mc_assignment.rs, `current_streams <
-#     max_streams`) and MH refuses new streams — so a browser meeting started then gets one
-#     handler (partial-connectivity S10a needs two) or refused streams (the multi-party
-#     specs), i.e. a flaky browser FAIL billed to the diff.
+#   * the env-tests bring up RUN-OWNED MHs that GC places ANY new meeting on, a browser
+#     meeting included (placement is weighted-random over every registered MH). Env-test S9
+#     (crates/env-tests/tests/28_mh_egress_admission.rs) deliberately drives its run-owned MH
+#     past its stream ceiling (it no longer overloads a baseline MH), and the pool legs
+#     (40_resilience*.rs, 44) kill, freeze and drain theirs. A browser meeting placed on one
+#     gets refused streams or loses a handler mid-spec, i.e. a flaky browser FAIL billed to
+#     the diff — and its edges on that MH break the env-test's own exclusivity checks
+#     (`foreign-mh-activity`).
 #   * the browser suite proves server-side effects by MC-wide counter rises
 #     (packages/web-app/e2e/mcMetrics.ts): mc_session_join_failures_total{jwt_validation},
 #     mc_participant_mh_status_total, mc_participant_leaves_total. The Rust suite drives the
@@ -157,7 +159,6 @@ if [[ "${DEVLOOP_TEST:-}" == "1" ]]; then
   # Phase-1g media-codec-profile resolution: the EXECUTED kubectl. Same trust boundary as
   # DEVLOOP_DEV_CLUSTER_BIN — a stub kubectl would fake which profile the browser suite probes.
   KUBECTL_BIN="${DEVLOOP_KUBECTL:-kubectl}"
-  ENV_TESTS_MANIFEST="${DEVLOOP_ENV_TESTS_MANIFEST:-${__repo_root}/crates/env-tests/Cargo.toml}"
 else
   DEV_CLUSTER="${__repo_root}/infra/devloop/dev-cluster"
   DEVLOOP_HELPER_SOCKET="/tmp/devloop/helper.sock"
@@ -168,7 +169,6 @@ else
   SETUP_SH="${__repo_root}/infra/kind/scripts/setup.sh"
   ORG_PROBE="curl -s -o /dev/null -w %{http_code} --max-time ${DEVLOOP_ORG_PROBE_TIMEOUT:-10}"
   KUBECTL_BIN="kubectl"
-  ENV_TESTS_MANIFEST="${__repo_root}/crates/env-tests/Cargo.toml"
 fi
 
 # NOT a DEVLOOP_TEST-gated seam, deliberately: PLAYWRIGHT_BROWSERS_PATH is Playwright's OWN
@@ -185,6 +185,7 @@ PLAYWRIGHT_BROWSERS_DIR="${PLAYWRIGHT_BROWSERS_PATH:-/opt/ms-playwright}"
 # (traces/screenshots under packages/web-app/test-results/) live OUTSIDE DEVLOOP_TMP and are
 # retained across runs by design — gitignored, local-only, and they CAN contain live tokens;
 # see packages/web-app/e2e/README.md §Artifacts and runbook §6.7.
+ENV_TESTS_CRATE_DIR="${__repo_root}/crates/env-tests"
 ENV_TEST_LOG="${DEVLOOP_TMP}/layer-7-env-test.log"
 BROWSER_E2E_LOG="${DEVLOOP_TMP}/layer-7-browser-e2e.log"
 
@@ -208,10 +209,11 @@ readonly VP8_PROBE_SUBCHECKS=(webcodecs_unavailable encoder_config_unsupported d
 # suite envelope: ~605s on 2026-10-21 (story 3 task 10), which broke the former 600s; then
 # ~812s at story 4 task 17 (sum of per-binary times, + compile) and ~945s at story 4
 # task 18 on 2026-11-10 (866s through env-test 43, which timed out the former 900s inside 44,
-# + 44/45 measured live at 41s/24s, + compile). 1800s keeps that envelope near half the
-# budget while story 4's remaining resilience legs (MC-B2, MC-C, MC-F, MH-1: kills, freezes
-# and drains, each a minute or more) land; ~1,400s measured 2026-11-28 with them. Re-measure
-# from the per-binary `STEP=env-test:<name> DURATION=` lines before changing it. The browser default covers the Vite dev-server start (60s webServer
+# + 44/45 measured live at 41s/24s, + compile). 1800s kept that envelope near half the
+# budget while story 4's resilience legs landed. Measured 2026-11-28 with all of them: ~1,430s
+# (sum of the per-binary `STEP=env-test:<name> DURATION=` lines), ~80% of the former 1800s, so
+# the default is 2400s (~60%). The per-binary budget below catches a hung binary long before
+# this does; this is only the bound on the SUM. The browser default covers the Vite dev-server start (60s webServer
 # ceiling) + the specs' own 120s/test ceilings; the suite measured ~556s on 2026-10-24
 # (story 3 task 17 added eight video specs + a video partial-connectivity case to the
 # former ~4 min), which left the former 600s no headroom, so 1500s keeps the measured
@@ -222,14 +224,14 @@ readonly VP8_PROBE_SUBCHECKS=(webcodecs_unavailable encoder_config_unsupported d
 # ~30 min and the default rises to 3000s (~60%). Re-measure from layer-7-browser-e2e.log's final
 # "N passed (Xm)" line before changing it. Both defaults are restated in
 # docs/runbooks/devloop-validation.md §6.7, pinned by scripts/layer7.test.sh.
-ENV_TEST_TIMEOUT="${DEVLOOP_ENV_TEST_TIMEOUT:-1800}"
+ENV_TEST_TIMEOUT="${DEVLOOP_ENV_TEST_TIMEOUT:-2400}"
 # ONE budget for EVERY env-test binary (the lib unit tests, each tests/NN_*.rs, the doctests):
 # a binary still running at this many seconds is killed and Layer 7 FAILs
 # (env-test-budget-exceeded). Deliberately a single number, not a per-binary table — the point
 # is a ceiling no binary may grow past (split or speed up the binary; do not raise this to fit
 # one file). Measured 2026-11-28: the slowest binaries are the two 40_resilience_* leg
-# binaries at ~180-220s (the former single 40_resilience ran 454-492s and was split for
-# this), then 46 at ~105s; re-measure from the `LAYER=7 STEP=env-test:<name> DURATION=`
+# binaries at ~175-200s (the former single 40_resilience ran 454-492s and was split for
+# this), then 40_resilience and 46 at ~100s and 28 (run-owned MH) at ~85s; re-measure from the `LAYER=7 STEP=env-test:<name> DURATION=`
 # lines this script prints for every binary. The suite-wide ENV_TEST_TIMEOUT above stays as
 # the backstop on the SUM.
 ENV_TEST_BINARY_BUDGET="${DEVLOOP_ENV_TEST_BINARY_BUDGET:-300}"
@@ -273,86 +275,96 @@ __suite_selected() {
 
 # Run the Rust env-tests ONE BINARY AT A TIME, each under ENV_TEST_BINARY_BUDGET.
 #
-# Units: `lib` (unit tests), every TEST TARGET cargo itself reports for the crate
-# (`cargo metadata` — never a private glob, so a `tests/NN_x/main.rs` or a `[[test]]` entry
-# cannot be built but silently not run), in name (= NN_) order, then `doc` — the same set, in
-# the same order, as one `cargo test -p env-tests`. They are built ONCE up front (`--no-run`),
-# so a binary's compile is not billed to its budget. Two exceptions: doctests are compiled by
-# the `doc` unit itself (`--no-run` does not build them), and a source edit made WHILE Layer 7
-# runs is recompiled inside the next unit's limit — do not edit crates/env-tests mid-run.
+# Units: the test executables cargo itself reports having built for the crate
+# (`cargo test --no-run --message-format=json` — never a private glob or a second listing, so
+# a `tests/NN_x/main.rs` or a `[[test]]` entry cannot be built but silently not run): the lib
+# unit tests first, then every test target in name (= NN_) order, then `doc` — the same set,
+# in the same order, as one `cargo test -p env-tests`.
+#
+# Each executable is run DIRECTLY (from the crate directory, with CARGO_MANIFEST_DIR set, as
+# cargo would), not through `cargo test`: the budget then bills only the binary's own run —
+# never a wait on cargo's build-directory lock (another cargo in this clone) or a rebuild
+# after a source edit made mid-run. The one exception is `doc`: doctests have no prebuilt
+# executable, so that unit is `cargo test --doc` and its compile is inside its limit.
 #
 # EVERY unit runs regardless of earlier failures or overruns (the no-fail-fast ruling: one red
 # binary must not hide the others' results). A budget kill is SIGTERM to the whole process
-# group, then SIGKILL after 10s, so a destructive binary (40_resilience_*: frozen/killed MHs) dies
-# without its cleanup — later binaries then fail loudly on `foreign-mh-activity`, which is
-# the intended reading: the overrun is the first failure to fix.
+# group, then SIGKILL after 10s, so a destructive binary (28, 40_resilience_*, 44: overloaded,
+# frozen or killed run-owned MHs) dies without its cleanup — later binaries then fail loudly
+# on `foreign-mh-activity`, which is the intended reading: the overrun is the first failure
+# to fix.
 #
-# The suite-wide ENV_TEST_TIMEOUT is enforced on the SUM: each unit's limit is clamped to the
-# time remaining, and units that never got to run are named.
+# The suite-wide ENV_TEST_TIMEOUT is enforced on the SUM (build included): each unit's limit
+# is clamped to the time remaining, and units that never got to run are named.
 #
 # Emits exactly ONE env-test STATUS line. Sets ENV_TEST_RC (0 = every unit passed).
 ENV_TEST_RC=0
 __run_env_tests() {
-  local -a base units=() sel failed=() over=() notrun=()
+  local -a base units=() exes=() failed=() over=() notrun=()
   if [[ "${DEVLOOP_TEST:-}" == "1" && -n "${DEVLOOP_ENV_TEST_CMD:-}" ]]; then
-    # Split on spaces only (IFS is \n\t here); the seam takes a simple command or a path to
-    # a fake `cargo test` that receives the per-unit selector (--no-run / --lib / --test N /
-    # --doc) as its arguments.
+    # Split on spaces only (IFS is \n\t here); the seam takes a path to a fake `cargo test`:
+    # handed `--no-run --message-format=…` it prints the compiler-artifact lines naming the
+    # fake test executables, and handed `--doc` it is the doctest unit.
     IFS=' ' read -r -a base <<<"$DEVLOOP_ENV_TEST_CMD"
   else
     base=(cargo test -p env-tests --features all)
   fi
-
-  local u names meta_err="${DEVLOOP_TMP}/layer-7-env-test-targets.stderr.log"
+  local build_json="${DEVLOOP_TMP}/layer-7-env-test-build.json"
+  local build_err="${DEVLOOP_TMP}/layer-7-env-test-build.stderr.log"
+  local suite_start rc t0 remaining limit suite_hit=0 i u listing
   ENV_TEST_RC=1
-  # pipefail is on: a cargo or jq failure fails the substitution.
-  if ! names="$(cargo metadata --no-deps --format-version 1 --manifest-path "$ENV_TESTS_MANIFEST" 2>"$meta_err" \
-      | jq -r --arg m "$ENV_TESTS_MANIFEST" \
-          '.packages[] | select(.manifest_path == $m) | .targets[] | select(.kind | index("test")) | .name' 2>>"$meta_err" \
-      | LC_ALL=C sort)"; then
-    printf 'Layer7: could not list the env-test targets of %s (cargo metadata | jq): %s\n' "$ENV_TESTS_MANIFEST" "$(tail -n 3 "$meta_err" | tr '\n' ' ')" >&2
-    emit_status FAIL env-tests-failed | tee_collect_statuses
-    return 0
-  fi
-  if [[ -z "$names" ]]; then
-    printf 'Layer7: cargo reports no env-test test targets for %s — refusing to report a suite that ran nothing.\n' "$ENV_TESTS_MANIFEST" >&2
-    emit_status FAIL env-tests-failed | tee_collect_statuses
-    return 0
-  fi
-  units=(lib)
-  while IFS= read -r u; do units+=("$u"); done <<<"$names"
-  units+=(doc)
-
-  local suite_start rc t0 remaining limit suite_hit=0
   suite_start=$(layer_now)
   : >"$ENV_TEST_LOG"
+
+  # Build once. Diagnostics are rendered to stderr; stdout is the artifact stream.
   set +e
-  timeout -k 10 "$ENV_TEST_TIMEOUT" "${base[@]}" --no-run 2>&1 | tee -a "$ENV_TEST_LOG"
-  rc=${PIPESTATUS[0]}
+  timeout -k 10 "$ENV_TEST_TIMEOUT" "${base[@]}" --no-run --message-format=json-render-diagnostics \
+    >"$build_json" 2>"$build_err"
+  rc=$?
   set -e
+  tee -a "$ENV_TEST_LOG" <"$build_err" >&2
   emit_step_duration env-test-build "$suite_start"
   if (( rc != 0 )); then
     printf 'Layer7: env-test build (%s --no-run) exited %s — no env-test binary ran (full output: %s).\n' "${base[*]}" "$rc" "$ENV_TEST_LOG" >&2
     emit_status FAIL env-tests-failed | tee_collect_statuses
     return 0
   fi
+  # "<sort key>\t<unit name>\t<executable>": lib unit tests first, then test targets by name.
+  # pipefail is on: a jq failure (an artifact stream that is not JSON) fails the substitution.
+  if ! listing="$(jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null)
+        | (if (.target.kind | index("test")) then "1\t\(.target.name)" else "0\tlib" end) + "\t\(.executable)"' \
+        "$build_json" 2>>"$build_err" | LC_ALL=C sort -u)"; then
+    printf 'Layer7: could not read the env-test executables from the build output %s: %s\n' "$build_json" "$(tail -n 3 "$build_err" | tr '\n' ' ')" >&2
+    emit_status FAIL env-tests-failed | tee_collect_statuses
+    return 0
+  fi
+  while IFS=$'\t' read -r _ u i; do
+    [[ -n "$u" ]] || continue
+    units+=("$u"); exes+=("$i")
+  done <<<"$listing"
+  if (( ${#units[@]} == 0 )); then
+    printf 'Layer7: the env-test build produced no test executables (%s) — refusing to report a suite that ran nothing.\n' "$build_json" >&2
+    emit_status FAIL env-tests-failed | tee_collect_statuses
+    return 0
+  fi
+  units+=(doc); exes+=("")
 
-  for u in "${units[@]}"; do
+  for i in "${!units[@]}"; do
+    u="${units[$i]}"
     remaining=$(( ENV_TEST_TIMEOUT - ($(layer_now) - suite_start) ))
     if (( remaining <= 0 )); then
       suite_hit=1; notrun+=("$u"); continue
     fi
     limit="$ENV_TEST_BINARY_BUDGET"
     if (( remaining < limit )); then limit="$remaining"; fi
-    case "$u" in
-      lib) sel=(--lib) ;;
-      doc) sel=(--doc) ;;
-      *)   sel=(--test "$u") ;;
-    esac
     printf 'Layer7: env-test binary %s (limit %ss)\n' "$u" "$limit" | tee -a "$ENV_TEST_LOG" >&2
     t0=$(layer_now)
     set +e
-    timeout -k 10 "$limit" "${base[@]}" "${sel[@]}" 2>&1 | tee -a "$ENV_TEST_LOG"
+    if [[ "$u" == doc ]]; then
+      timeout -k 10 "$limit" "${base[@]}" --doc 2>&1 | tee -a "$ENV_TEST_LOG"
+    else
+      ( cd "$ENV_TESTS_CRATE_DIR" && CARGO_MANIFEST_DIR="$ENV_TESTS_CRATE_DIR" exec timeout -k 10 "$limit" "${exes[$i]}" ) 2>&1 | tee -a "$ENV_TEST_LOG"
+    fi
     rc=${PIPESTATUS[0]}
     set -e
     emit_step_duration "env-test:${u}" "$t0"
@@ -393,10 +405,8 @@ __run_env_tests() {
   return 0
 }
 
-# Validate DEVLOOP_LAYER7_SUITE and its trust boundary (header §SUITE SELECTOR), before any
-# cluster work. Unset/empty: no-op, both suites. Otherwise exactly one LAYER7_SUITES name,
-# under GITHUB_ACTIONS and outside an attesting (DEVLOOP_FMT_CHECK_ONLY) run — else the
-# operator lane, loudly. Sets __LAYER7_SUITE.
+# Refuse a suite/per-binary budget that is not a positive whole number of seconds, before any
+# cluster work.
 __layer7_validate_budgets() {
   # Both feed bash arithmetic (the suite budget is enforced on the SUM, per unit), so a
   # timeout(1)-style suffix ("30m") or 0 (= timeout's "no limit") must be refused up front,
@@ -410,6 +420,11 @@ __layer7_validate_budgets() {
     fi
   done
 }
+
+# Validate DEVLOOP_LAYER7_SUITE and its trust boundary (header §SUITE SELECTOR), before any
+# cluster work. Unset/empty: no-op, both suites. Otherwise exactly one LAYER7_SUITES name,
+# under GITHUB_ACTIONS and outside an attesting (DEVLOOP_FMT_CHECK_ONLY) run — else the
+# operator lane, loudly. Sets __LAYER7_SUITE.
 __layer7_resolve_suite() {
   local sel="${DEVLOOP_LAYER7_SUITE:-}"
   [[ -n "$sel" ]] || return 0
