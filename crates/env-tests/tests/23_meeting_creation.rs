@@ -26,9 +26,7 @@
 #![cfg(feature = "flows")]
 
 use env_tests::cluster::ClusterConnection;
-use env_tests::fixtures::auth_client::{
-    TokenRequest, UserRegistrationRequest, DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET,
-};
+use env_tests::fixtures::auth_client::{TokenRequest, DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET};
 use env_tests::fixtures::gc_client::{CreateMeetingRequest, GcClient};
 use env_tests::fixtures::AuthClient;
 use std::collections::HashSet;
@@ -47,20 +45,6 @@ async fn cluster() -> ClusterConnection {
         .await
         .expect("AC service must be running for user registration");
     cluster
-}
-
-/// Register a test user via AC and return the user JWT access token.
-///
-/// Creates a unique user with a UUID-based email to prevent collisions.
-async fn register_test_user(auth_client: &AuthClient, display_name: &str) -> String {
-    let request = UserRegistrationRequest::unique(display_name);
-
-    let response = auth_client
-        .register_user(&request)
-        .await
-        .expect("AC should register test user");
-
-    response.access_token
 }
 
 // ============================================================================
@@ -85,7 +69,10 @@ async fn test_authenticated_user_can_create_meeting() {
     let gc_client = GcClient::new(&cluster.gc_base_url);
 
     // Step 1: Register user and get JWT
-    let user_token = register_test_user(&auth_client, "Create Meeting Test User").await;
+    let user_token = auth_client
+        .register_owned_user("Create Meeting Test User")
+        .await
+        .token;
 
     // Step 2: Create meeting with minimal request (secure defaults)
     let create_request = CreateMeetingRequest::new("Env Test Meeting");
@@ -170,7 +157,10 @@ async fn test_create_meeting_round_trip_findable() {
     let gc_client = GcClient::new(&cluster.gc_base_url);
 
     // Step 1: Register user and create meeting
-    let user_token = register_test_user(&auth_client, "Round-Trip Test User").await;
+    let user_token = auth_client
+        .register_owned_user("Round-Trip Test User")
+        .await
+        .token;
 
     let create_request = CreateMeetingRequest::new("Round-Trip Test Meeting");
     let created = gc_client
@@ -294,7 +284,10 @@ async fn test_create_meeting_invalid_body_rejected() {
     let gc_client = GcClient::new(&cluster.gc_base_url);
 
     // Register user for authentication
-    let user_token = register_test_user(&auth_client, "Invalid Body Test User").await;
+    let user_token = auth_client
+        .register_owned_user("Invalid Body Test User")
+        .await
+        .token;
 
     // Test 1: Malformed JSON
     let result = gc_client
@@ -349,7 +342,10 @@ async fn test_create_meeting_unique_codes() {
     let gc_client = GcClient::new(&cluster.gc_base_url);
 
     // Register a single user (to conserve rate limit quota)
-    let user_token = register_test_user(&auth_client, "Unique Codes Test User").await;
+    let user_token = auth_client
+        .register_owned_user("Unique Codes Test User")
+        .await
+        .token;
 
     let mut codes = HashSet::new();
     let meeting_count = 3;

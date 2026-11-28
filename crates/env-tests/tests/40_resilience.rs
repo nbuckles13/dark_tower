@@ -12,8 +12,10 @@
 //! # Isolation convention (EVERY test in these binaries is `#[serial]`)
 //!
 //! Story 4 has no per-test isolation of the MH pool; it relies on
-//! serialization. Every destructive or pool-mutating env-test (kill, freeze,
-//! drain, up) lives in THESE binaries, and every test in them carries `#[serial]`,
+//! serialization. Every destructive env-test (kill, freeze, drain) lives in
+//! THESE binaries; two more binaries are pool legs because they bring UP a
+//! run-owned MH (28, which overloads its own; 44, which registers one). Every
+//! test in all of them carries `#[serial]`,
 //! because `serial_test` only serializes MARKED tests: one unmarked test could
 //! run beside a frozen or killed MH. `cargo test` runs binaries one at a time
 //! and Playwright runs `workers: 1`, so within one Layer-7 run a killed,
@@ -32,7 +34,10 @@
 //! their OWN meeting ended before returning (`fixtures::meeting_end`), and the
 //! binaries that run right before the pool-leg binaries (39 before the 40s; 41-43,
 //! which open no MC meeting, before 44) either do so or open none — keep that
-//! in mind when renumbering. BACKSTOP: a suite that PANICS before its end path
+//! in mind when renumbering. 27 before 28 is safe for a different reason: 27
+//! releases nothing behind MC's back, so its meetings (ended by MC's
+//! disconnect grace) keep their baseline handlers and are never offered 28's
+//! run-owned MH. BACKSTOP: a suite that PANICS before its end path
 //! still orphans its meeting for MC's disconnect grace; a later leg then fails
 //! LOUDLY as `foreign-mh-activity` (`assert_baseline`, and the zombie leg's
 //! re-assert just before the freeze), never with corrupted evidence.

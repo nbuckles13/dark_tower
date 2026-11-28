@@ -140,6 +140,35 @@ For the full architecture and design decisions, see:
 - **ADR-0014**: [docs/decisions/adr-0014-environment-integration-tests.md](../../docs/decisions/adr-0014-environment-integration-tests.md)
 - **Design Debate**: [docs/debates/2025-12-16-environment-integration-tests.md](../../docs/debates/2025-12-16-environment-integration-tests.md)
 
+### Ownership rule: a test uses resources it owns and can uniquely identify
+
+Every resource a test acts on or asserts about is one that test created (or the
+run created for it) and can name. What may be SHARED is short and read-only:
+
+| Shared, by design | Why it is safe |
+|---|---|
+| The per-run organization (`ENV_TEST_ORG_SUBDOMAIN`) | Created by Layer 7 for this run only; tests add their own users and meetings to it. |
+| Deployed configuration (ConfigMaps, config-published gauges, alert rules) | Read-only. |
+| The baseline service pods | Reached through public APIs as any client would; never driven to a limit, never mutated. |
+
+Everything else is owned:
+
+- **Users**: `AuthClient::register_owned_user` — one per test, never a
+  process-wide `static`. A shared user couples tests through every per-user
+  budget (GC's per-`sub` rate limit) and every per-user record.
+- **Meetings**: created by the test (`GcClient::create_meeting`, `Invited`,
+  `place_on_owned`); a test ends its own meeting when a later test could
+  observe it (meeting-end rule below).
+- **MH capacity and MH faults**: a test that saturates, kills, freezes or drains
+  an MH does it to a RUN-OWNED MH (`MhPool`, owner = the run token), inside a
+  `#[serial]` leg, and tears it down.
+- **Evidence**: per-entity (evidence rule below).
+
+Known exception, tracked in `docs/TODO.md` ("Env-Test Self-Sufficiency"): the
+seeded `test-client` service credential (below) is shared by every test that
+needs a service token, because nothing in the cluster can call AC's
+client-creation API yet.
+
 ### Evidence rule: public APIs, per-entity evidence
 
 Suites run in parallel against shared pods, so:

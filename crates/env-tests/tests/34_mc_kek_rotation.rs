@@ -46,7 +46,6 @@
 #![cfg(feature = "flows")]
 
 use env_tests::cluster::ClusterConnection;
-use env_tests::fixtures::auth_client::UserRegistrationRequest;
 use env_tests::fixtures::gc_client::{CreateMeetingRequest, GcClient, JoinMeetingResponse};
 use env_tests::fixtures::mc_session::{self, McSession};
 use env_tests::fixtures::metrics::{
@@ -172,13 +171,11 @@ async fn a_departure_rotates_the_meeting_kek_for_the_remaining_member() {
 
     let mut users = Vec::new();
     for label in ["kek-a", "kek-b"] {
-        let request = UserRegistrationRequest::unique(format!("KEK rotation {label}"));
-        let display = request.display_name.clone();
-        let registered = auth
-            .register_user(&request)
-            .await
-            .expect("AC should register a test user");
-        users.push((registered.access_token, display));
+        users.push(
+            auth.register_owned_user(format!("KEK rotation {label}"))
+                .await
+                .token_and_name(),
+        );
     }
     let created = gc
         .create_meeting(

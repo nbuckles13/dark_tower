@@ -31,9 +31,7 @@
 #![cfg(feature = "flows")]
 
 use env_tests::cluster::ClusterConnection;
-use env_tests::fixtures::auth_client::{
-    TokenRequest, UserRegistrationRequest, DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET,
-};
+use env_tests::fixtures::auth_client::{TokenRequest, DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET};
 use env_tests::fixtures::deployment_config::fetch_configmap;
 use env_tests::fixtures::gc_client::GcClient;
 use env_tests::fixtures::gc_fleet::{deployed, live_gc_pods};
@@ -106,14 +104,6 @@ fn oversize_bytes(max_bytes: usize) -> usize {
 /// Shared cluster connection (initialized once, reused across all tests).
 static CLUSTER: OnceCell<ClusterConnection> = OnceCell::const_new();
 
-/// Shared user JWT for cases that just need *a* valid user token. Registered
-/// once via AC to keep `auth_events` noise (and registration count) down.
-static SHARED_USER: OnceCell<String> = OnceCell::const_new();
-
-/// Dedicated user JWT for the rate-limit test (f), so exhausting its per-`sub`
-/// GCRA window can't 429 the shared user's tests (matrix-d isolation).
-static RATELIMIT_USER: OnceCell<String> = OnceCell::const_new();
-
 /// Helper to get a cluster connection, verifying AC + GC are available.
 async fn cluster() -> &'static ClusterConnection {
     CLUSTER
@@ -134,35 +124,14 @@ async fn cluster() -> &'static ClusterConnection {
         .await
 }
 
-/// Register a fresh user via AC and return its JWT access token.
-async fn register_user(auth: &AuthClient, display_name: &str) -> String {
-    let request = UserRegistrationRequest::unique(display_name);
-    auth.register_user(&request)
+/// A user JWT registered for, and owned by, the calling test. No test here
+/// shares a user: GC's telemetry rate limit is per `sub`, so a shared user
+/// would let one test's traffic 429 another's.
+async fn own_user_token(cluster: &ClusterConnection, display_name: &str) -> String {
+    AuthClient::new(&cluster.ac_base_url)
+        .register_owned_user(display_name)
         .await
-        .expect("AC should register test user")
-        .access_token
-}
-
-/// A shared, valid user JWT (registered once).
-async fn shared_user_token(cluster: &ClusterConnection) -> &'static str {
-    SHARED_USER
-        .get_or_init(|| async {
-            let auth = AuthClient::new(&cluster.ac_base_url);
-            register_user(&auth, "Telemetry Shared User").await
-        })
-        .await
-        .as_str()
-}
-
-/// A dedicated user JWT for the rate-limit test (registered once).
-async fn ratelimit_user_token(cluster: &ClusterConnection) -> &'static str {
-    RATELIMIT_USER
-        .get_or_init(|| async {
-            let auth = AuthClient::new(&cluster.ac_base_url);
-            register_user(&auth, "Telemetry Rate-Limit User").await
-        })
-        .await
-        .as_str()
+        .token
 }
 
 /// A service (client-credentials) token — NOT a user token. The seeded
@@ -414,7 +383,7 @@ async fn assert_drop_counter_increased(
 #[tokio::test]
 async fn test_metrics_authed_post_returns_202() {
     let cluster = cluster().await;
-    let token = shared_user_token(cluster).await;
+    let token = &own_user_token(cluster, "Telemetry User 1").await;
     let gc = GcClient::new(&cluster.gc_base_url);
 
     let resp = gc
@@ -490,7 +459,7 @@ async fn test_metrics_service_token_returns_401() {
 #[tokio::test]
 async fn test_metrics_oversize_returns_413() {
     let cluster = cluster().await;
-    let token = shared_user_token(cluster).await;
+    let token = &own_user_token(cluster, "Telemetry User 2").await;
     let gc = GcClient::new(&cluster.gc_base_url);
 
     // Above the handler cap, below the 2x layer ceiling, so it exercises the
@@ -516,7 +485,7 @@ async fn test_metrics_oversize_returns_413() {
 #[tokio::test]
 async fn test_metrics_wrong_content_type_returns_415() {
     let cluster = cluster().await;
-    let token = shared_user_token(cluster).await;
+    let token = &own_user_token(cluster, "Telemetry User 3").await;
     let gc = GcClient::new(&cluster.gc_base_url);
 
     let resp = gc
@@ -544,7 +513,7 @@ async fn test_metrics_wrong_content_type_returns_415() {
 #[tokio::test]
 async fn test_traces_authed_post_returns_202() {
     let cluster = cluster().await;
-    let token = shared_user_token(cluster).await;
+    let token = &own_user_token(cluster, "Telemetry User 4").await;
     let gc = GcClient::new(&cluster.gc_base_url);
 
     let resp = gc
@@ -597,7 +566,9 @@ async fn test_traces_unauthenticated_returns_401() {
 #[tokio::test]
 async fn test_metrics_rate_limit_returns_429() {
     let cluster = cluster().await;
-    let token = ratelimit_user_token(cluster).await;
+    let token: std::sync::Arc<str> = own_user_token(cluster, "Telemetry Rate-Limit User")
+        .await
+        .into();
     let gc = std::sync::Arc::new(GcClient::new(&cluster.gc_base_url));
 
     // m > serving replicas × telemetry burst ⇒ ≥1 pod exceeds its burst ⇒ ≥1 429
@@ -608,10 +579,11 @@ async fn test_metrics_rate_limit_returns_429() {
     let mut set = tokio::task::JoinSet::new();
     for _ in 0..m {
         let gc = gc.clone();
+        let token = token.clone();
         set.spawn(async move {
             gc.raw_ingest_telemetry(
                 "metrics",
-                Some(token),
+                Some(&token),
                 Some(PROTOBUF_CT),
                 minimal_metrics_payload(),
             )
@@ -659,7 +631,7 @@ async fn test_metrics_rate_limit_returns_429() {
 #[tokio::test]
 async fn test_metrics_pii_nonallowlisted_key_filtered() {
     let cluster = cluster().await;
-    let token = shared_user_token(cluster).await;
+    let token = &own_user_token(cluster, "Telemetry User 5").await;
     let gc = GcClient::new(&cluster.gc_base_url);
 
     #[cfg(feature = "observability")]
@@ -690,7 +662,7 @@ async fn test_metrics_pii_nonallowlisted_key_filtered() {
 #[tokio::test]
 async fn test_metrics_pii_nonscalar_value_dropped() {
     let cluster = cluster().await;
-    let token = shared_user_token(cluster).await;
+    let token = &own_user_token(cluster, "Telemetry User 6").await;
     let gc = GcClient::new(&cluster.gc_base_url);
 
     #[cfg(feature = "observability")]
@@ -721,7 +693,7 @@ async fn test_metrics_pii_nonscalar_value_dropped() {
 #[tokio::test]
 async fn test_traces_pii_nonallowlisted_span_attr_filtered() {
     let cluster = cluster().await;
-    let token = shared_user_token(cluster).await;
+    let token = &own_user_token(cluster, "Telemetry User 7").await;
     let gc = GcClient::new(&cluster.gc_base_url);
 
     #[cfg(feature = "observability")]
@@ -849,7 +821,7 @@ async fn kind_value_rule_fires_and_applies(
     rule: &str,
 ) {
     let cluster = cluster().await;
-    let token = shared_user_token(cluster).await;
+    let token = &own_user_token(cluster, "Telemetry User 8").await;
     let gc = GcClient::new(&cluster.gc_base_url);
 
     let run = &uuid::Uuid::new_v4().simple().to_string()[..8];
@@ -1121,7 +1093,7 @@ async fn test_story3_client_video_alerts_fire_and_apply() {
     };
 
     let cluster = cluster().await;
-    let token = shared_user_token(cluster).await;
+    let token = &own_user_token(cluster, "Telemetry User 9").await;
     let gc = GcClient::new(&cluster.gc_base_url);
     let prom = PrometheusClient::new(&cluster.prometheus_base_url);
 

@@ -34,7 +34,6 @@
 //! `Departure` rides in [`OwnedMeeting::missed`] so the leg proves that end
 //! too. The meeting is on baseline MHs only.
 
-use crate::fixtures::auth_client::UserRegistrationRequest;
 use crate::fixtures::gc_client::{CreateMeetingRequest, JoinMeetingResponse};
 use crate::fixtures::mc_session::JoinDeclaration;
 use crate::fixtures::mh_pool::MhPool;
@@ -182,13 +181,11 @@ pub async fn place_on_owned<'a>(
     );
     let mut registered = Vec::new();
     for i in 0..users {
-        let request = UserRegistrationRequest::unique(format!("{title} {i}"));
-        let display = request.display_name.clone();
-        let r = auth
-            .register_user(&request)
-            .await
-            .expect("AC should register a test user");
-        registered.push((r.access_token, display));
+        registered.push(
+            auth.register_owned_user(format!("{title} {i}"))
+                .await
+                .token_and_name(),
+        );
     }
     let mut observed: Vec<Vec<String>> = Vec::new();
     let mut missed = Vec::new();

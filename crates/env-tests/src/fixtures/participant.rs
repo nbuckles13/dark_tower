@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use crate::cluster::ClusterConnection;
-use crate::fixtures::auth_client::UserRegistrationRequest;
 use crate::fixtures::gc_client::{CreateMeetingRequest, JoinMeetingResponse};
 use crate::fixtures::mc_session::{self, JoinDeclaration, McSession};
 use crate::fixtures::metrics::{gauge_by_instance_present, PrometheusClient};
@@ -387,7 +386,7 @@ impl Participant {
                  directive targets {:?}. Before reading this as an MC routing defect, rule out \
                  SHARED CAPACITY on the handler carrying these edges — MH refuses a registration \
                  WHOLE when the projected installed streams exceed its derived ceiling, and \
-                 suites 26/28 share these pods: check \
+                 the media suites share the baseline pods: check \
                  mh_media_policy_applies_total{{outcome=\"rejected_stream_ceiling\"}} and \
                  mh_media_egress_edges against mh_media_egress_stream_ceiling on both MH pods \
                  ({TRIAGE_HANDLER_SET}).",
@@ -644,13 +643,11 @@ impl Invited<'_> {
     ) -> Invited<'a> {
         let mut users = Vec::new();
         for i in 0..count {
-            let request = UserRegistrationRequest::unique(format!("{title} {i}"));
-            let display = request.display_name.clone();
-            let registered = auth
-                .register_user(&request)
-                .await
-                .expect("AC should register a test user");
-            users.push((registered.access_token, display));
+            users.push(
+                auth.register_owned_user(format!("{title} {i}"))
+                    .await
+                    .token_and_name(),
+            );
         }
         let created = gc
             .create_meeting(&users[0].0, &CreateMeetingRequest::new(title))
