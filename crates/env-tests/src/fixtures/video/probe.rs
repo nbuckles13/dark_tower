@@ -10,15 +10,16 @@
 //! Group starts come from the fixture-only `GroupStartSource::Periodic` (never
 //! a production keyframe interval; see [`super`]), so a receiver whose edge
 //! appears mid-group gets the next group start without depending on MH's
-//! keyframe-request path, which `39_mh_video_keyframes.rs` owns.
+//! keyframe-request path (proven in-process,
+//! `crates/mh-service/tests/media_keyframe_integration.rs`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::{
-    GroupStartSource, Next, NoRequests, ReceivedFrame, SubscriberEvent, VideoPublisher,
-    VideoPublisherConfig, VideoSubscriber,
+    GroupStartSource, Next, ReceivedFrame, SubscriberEvent, VideoPublisher, VideoPublisherConfig,
+    VideoSubscriber,
 };
 
 /// The fixture's group cadence for probes (fixture-only; short so a late edge
@@ -54,7 +55,7 @@ impl BackgroundPublisher {
         let task = tokio::spawn(async move {
             let mut publisher = VideoPublisher::new(conn, config);
             while !flag.load(Ordering::SeqCst) && !publisher.is_stopped() {
-                publisher.run(&mut NoRequests, SLICE_TICKS).await;
+                publisher.run(SLICE_TICKS).await;
             }
             publisher.finish().await;
         });

@@ -718,11 +718,10 @@ pub async fn try_mh_open_connect_frame(
 /// exactly as long as this value; drop it to disconnect.
 pub struct MhSession {
     conn: wtransport::Connection,
-    // Held for the session's lifetime: their first job is to keep the carrier
-    // stream open. Lent out (never moved) by [`MhSession::control`] for the
-    // story-3 control messages.
-    send: wtransport::SendStream,
-    recv: wtransport::RecvStream,
+    // Held, never read: owning them keeps the carrier stream open for the
+    // session's lifetime.
+    _send: wtransport::SendStream,
+    _recv: wtransport::RecvStream,
 }
 
 impl MhSession {
@@ -730,17 +729,6 @@ impl MhSession {
     #[must_use]
     pub fn connection(&self) -> &wtransport::Connection {
         &self.conn
-    }
-
-    /// The carrier stream's halves, BORROWED: the send half carries
-    /// `MhClientMessage.recovery_request`, the receive half
-    /// `MhServerMessage.keyframe_request` (story 3; both length-framed exactly as
-    /// the connect request). Borrow-only on purpose — the session must keep
-    /// owning both halves, because finishing or dropping the send half is MH's
-    /// "client disconnected" and tears the media session down. Never call
-    /// `finish()` or `reset()` on the lent send half.
-    pub fn control(&mut self) -> (&mut wtransport::SendStream, &mut wtransport::RecvStream) {
-        (&mut self.send, &mut self.recv)
     }
 }
 
@@ -792,7 +780,11 @@ pub async fn try_mh_connect_frame(
     let (send, recv) = try_mh_open_connect_frame(&conn, frame)
         .await
         .map_err(|e| format!("{e} (MH at {url})"))?;
-    Ok(MhSession { conn, send, recv })
+    Ok(MhSession {
+        conn,
+        _send: send,
+        _recv: recv,
+    })
 }
 
 #[cfg(test)]

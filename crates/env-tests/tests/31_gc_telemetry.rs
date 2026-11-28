@@ -26,7 +26,13 @@
 //! one request (its emission per kind is asserted in-process,
 //! `crates/gc-service/tests/telemetry_proxy_tests.rs::telemetry_drops_pii_but_forwards_filtered_bytes`).
 //! The TRACE path has no query backend (the collector's traces pipeline
-//! exports to `debug` only), so the span test still reads that counter.
+//! exports to `debug` only), so a span's attributes cannot be read back here
+//! at all: the span-level strip is proven on the forwarded bytes, in-process
+//! (same gc-service file,
+//! `media_kind_survives_on_a_metric_datapoint_and_is_stripped_from_spans_and_exemplars`,
+//! and `gc-service/src/services/telemetry_filter.rs`'s
+//! `filter_traces_drops_at_resource_scope_span_event_link`). Its env-test,
+//! which could only wait on the counter, was deleted 2026-11-28.
 //!
 //! # Prerequisites
 //! - Kind cluster with AC + GC deployed; AC `devtest` org seeded.
@@ -57,15 +63,10 @@ use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 
 // PII-filter verification reads Prometheus (the metrics tests their own
-// marker series, the span test GC's drop counter) — only under the
-// `observability` feature (flows-only ⇒ the (g)/(h)/(t-c) tests degrade to
-// 202-only).
+// marker series) — only under the `observability` feature (flows-only ⇒ the
+// (g)/(h) tests degrade to 202-only).
 #[cfg(feature = "observability")]
 use env_tests::eventual::ConsistencyCategory;
-#[cfg(feature = "observability")]
-use env_tests::fixtures::metrics::{
-    poll_until_any_instance_above, settled_baseline, InstanceCounters,
-};
 #[cfg(feature = "observability")]
 use env_tests::fixtures::PrometheusClient;
 
@@ -320,33 +321,6 @@ fn metrics_payload_pii_nonscalar_datapoint(planted: &str, control: &str) -> Vec<
     )
 }
 
-/// (t-c) builder: a non-allowlisted attribute key at SPAN level (synthetic value
-/// per R6), beside an allowlisted scalar that survives. Drops exactly one at
-/// `kind="span"`.
-fn traces_payload_pii_span() -> Vec<u8> {
-    ExportTraceServiceRequest {
-        resource_spans: vec![ResourceSpans {
-            resource: None,
-            scope_spans: vec![ScopeSpans {
-                scope: None,
-                spans: vec![Span {
-                    trace_id: vec![1u8; 16],
-                    span_id: vec![1u8; 8],
-                    name: "env-test-span".to_string(),
-                    attributes: vec![
-                        string_attr("org_id", "env-test"), // allowlisted scalar → kept
-                        string_attr("dt_not_allowlisted", PLANTED_VALUE), // → dropped
-                    ],
-                    ..Default::default()
-                }],
-                schema_url: String::new(),
-            }],
-            schema_url: String::new(),
-        }],
-    }
-    .encode_to_vec()
-}
-
 // ============================================================================
 // PII read-back (metrics path): the test's OWN marker series, from Prometheus.
 //
@@ -435,68 +409,6 @@ async fn marker_series(
     );
     let by_marker = found.lock().expect("not poisoned").clone();
     by_marker
-}
-
-// ============================================================================
-// PII-filter verification on the TRACE path: GC's drop counter PER INSTANCE
-// (`sum by (instance)`, one per GC pod). Process-wide — kept only because the
-// trace pipeline has no query backend to read the test's own span from. Only
-// compiled under the `observability` feature.
-// ============================================================================
-
-/// Bound on the drop-counter baseline settling. The three PII tests run
-/// concurrently, and GC pods persist across runs (ADR-0038), so an increment
-/// still being scraped would otherwise satisfy a later "rose" check with
-/// nothing from this test (a false pass). A failure-only ceiling.
-#[cfg(feature = "observability")]
-use env_tests::fixtures::metrics::BASELINE_SETTLE_BOUND;
-
-#[cfg(feature = "observability")]
-fn pii_dropped_promql(kind: &str) -> String {
-    format!("sum by (instance) (gc_telemetry_pii_attributes_dropped_total{{kind=\"{kind}\"}})")
-}
-
-/// The SETTLED per-instance baseline of `gc_telemetry_pii_attributes_dropped_total{kind}`:
-/// two reads a GC scrape apart agree. The returned map IS the baseline; never re-read.
-#[cfg(feature = "observability")]
-async fn pii_dropped_baseline(cluster: &ClusterConnection, kind: &str) -> InstanceCounters {
-    let prom = PrometheusClient::new(&cluster.prometheus_base_url);
-    settled_baseline(
-        &prom,
-        &pii_dropped_promql(kind),
-        BASELINE_SETTLE_BOUND,
-        "the PII-filter assertion under test",
-    )
-    .await
-}
-
-/// Assert the `{kind}` drop counter rose past its OWN baseline on some GC pod
-/// (the one that served the POST), polling within the `MetricsScrape` budget
-/// (scrape lag). Counters are whole numbers, so "rose" is `>= +1`, the one
-/// attribute each test plants.
-#[cfg(feature = "observability")]
-async fn assert_drop_counter_increased(
-    cluster: &'static ClusterConnection,
-    kind: &'static str,
-    before: InstanceCounters,
-) {
-    let prom = PrometheusClient::new(&cluster.prometheus_base_url);
-    let budget = ConsistencyCategory::MetricsScrape.timeout();
-    poll_until_any_instance_above(
-        &prom,
-        &pii_dropped_promql(kind),
-        &before,
-        budget,
-        std::time::Duration::from_secs(2),
-        |current| {
-            format!(
-                "gc_telemetry_pii_attributes_dropped_total{{kind=\"{kind}\"}} did not rise past \
-                 its baseline on any GC pod within {budget:?} (baseline {before:?}, now \
-                 {current:?}); the deployed PII filter may not have dropped the planted attribute"
-            )
-        },
-    )
-    .await;
 }
 
 // ============================================================================
@@ -747,11 +659,10 @@ async fn test_metrics_rate_limit_returns_429() {
 }
 
 // ============================================================================
-// PII filter (C2′ — ratified). Each test plants at a DISTINCT nesting level so
-// its `{kind}` sum-series has exactly one writer in the suite (R7). Under
-// `flows`-only these degrade to 202-only (filter strips, not rejects); under
-// `observability` they ALSO assert the deployed filter dropped the attribute via
-// the summed drop counter.
+// PII filter (C2′ — ratified). Each test plants at a DISTINCT nesting level.
+// Under `flows`-only these degrade to 202-only (filter strips, not rejects);
+// under `observability` they ALSO read back their own marker series and assert
+// the planted attribute left no label on it.
 // ============================================================================
 
 /// (g) Non-allowlisted attribute key (RESOURCE level) → 202 (filtered, not
@@ -881,37 +792,6 @@ async fn test_metrics_pii_nonscalar_value_dropped() {
             series[0]
         );
     }
-}
-
-/// (t-c) Non-allowlisted SPAN attribute → 202 + the `{kind="span"}` drop counter
-/// rises.
-#[tokio::test]
-async fn test_traces_pii_nonallowlisted_span_attr_filtered() {
-    let cluster = cluster().await;
-    let token = &own_user_token(cluster, "Telemetry User 7").await;
-    let gc = GcClient::new(&cluster.gc_base_url);
-
-    #[cfg(feature = "observability")]
-    let before = pii_dropped_baseline(cluster, "span").await;
-
-    let resp = gc
-        .raw_ingest_telemetry(
-            "traces",
-            Some(token),
-            Some(PROTOBUF_CT),
-            traces_payload_pii_span(),
-        )
-        .await
-        .expect("network request should succeed");
-    assert_eq!(
-        resp.status().as_u16(),
-        202,
-        "a non-allowlisted span attribute must be FILTERED (202), not rejected; \
-         a 502 here means the GC→collector forward failed (collector down)"
-    );
-
-    #[cfg(feature = "observability")]
-    assert_drop_counter_increased(cluster, "span", before).await;
 }
 
 // ============================================================================

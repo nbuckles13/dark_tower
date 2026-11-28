@@ -44,9 +44,10 @@
 //! Neither proves a rule FIRES. Client series DO reach Prometheus (the
 //! collector's `prometheus` exporter and the `otel-collector` scrape job), and
 //! `MCMediaMissingKeyMaterial` has been shown to match live data; the FIRE
-//! halves of the story-3 client rules are in `31_gc_telemetry.rs`, of
-//! `MHVideoEdgeStuckPending` in `39_mh_video_keyframes.rs`, and of
-//! `MHTransportInconsistent` in `37_mh_stream_attribution.rs`. *"The alerts
+//! halves of the story-3 client rules are in `31_gc_telemetry.rs`. The FIRE
+//! halves of `MHVideoEdgeStuckPending` and `MHTransportInconsistent` have NO
+//! live proof since env-tests 39 and 37 were deleted (2026-11-28; they rode
+//! on counter waits). *"The alerts
 //! loaded" must not be read as "the alerts fire"* (`docs/TODO.md`'s recorded
 //! defect against the alerting chain): a test named `alert_rules_loaded` is
 //! one careless reading away from being cited as evidence that alerting works.

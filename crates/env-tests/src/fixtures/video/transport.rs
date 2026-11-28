@@ -38,8 +38,6 @@ pub trait UplinkStream {
     /// Finish the stream (FIN) explicitly. Awaits the peer's acknowledgement, so
     /// it too surfaces a STOP_SENDING.
     async fn finish(&mut self) -> Result<(), UplinkError>;
-    /// Reset the stream with `code`.
-    fn reset(&mut self, code: u32) -> Result<(), UplinkError>;
 }
 
 /// The publisher's connection to its media handler.
@@ -93,10 +91,6 @@ impl UplinkStream for wtransport::SendStream {
             .await
             .map_err(write_error)
     }
-    fn reset(&mut self, code: u32) -> Result<(), UplinkError> {
-        wtransport::SendStream::reset(self, wtransport::VarInt::from_u32(code))
-            .map_err(|e| UplinkError::Other(e.to_string()))
-    }
 }
 
 impl UplinkTransport for wtransport::Connection {
@@ -142,8 +136,7 @@ pub(crate) mod memory {
         Opened(usize),
         Wrote(usize, Vec<u8>),
         Finished(usize),
-        Reset(usize, u32),
-        /// Dropped without finish or reset (a real `SendStream` drop is a FIN).
+        /// Dropped without a finish (a real `SendStream` drop is a FIN).
         Dropped(usize),
         Datagram(Vec<u8>),
     }
@@ -217,11 +210,6 @@ pub(crate) mod memory {
             }
             self.closed = true;
             self.log.lock().unwrap().push(Wire::Finished(self.id));
-            Ok(())
-        }
-        fn reset(&mut self, code: u32) -> Result<(), UplinkError> {
-            self.closed = true;
-            self.log.lock().unwrap().push(Wire::Reset(self.id, code));
             Ok(())
         }
     }

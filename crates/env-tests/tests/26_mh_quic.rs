@@ -12,9 +12,11 @@
 //! 3. `test_mh_rejects_forged_media_dial_token` /
 //!    `test_mh_rejects_oversized_media_dial_token` — DECLINED session close,
 //!    each with a valid-dial positive control on the same handler.
-//! 4. `test_mh_connect_increments_mc_notification_metric_connected` —
-//!    Prometheus `mc_mh_notifications_received_total{event_type="connected"}`
-//!    delta ≥ 1 after a successful MH connect.
+//! 4. (Deleted 2026-11-28: it waited on a process-wide counter.) That MC
+//!    receives the `connected` notification is proven per meeting by
+//!    `27_mc_slot_placement.rs` (frames forward only once MC has answered it
+//!    with a `sender_id`); that it is COUNTED, in-process by
+//!    `crates/mc-service/tests/media_coordination_integration.rs::notify_participant_connected_records_event_connected`.
 //! 5. `test_mh_disconnect_is_notified_to_mc_for_this_meeting` — after a clean
 //!    close, MC's own `Participant disconnected from MH` line for THIS
 //!    meeting id and participant (Loki, `fixtures::loki::MC_MH_DISCONNECTED`;
@@ -31,10 +33,12 @@
 //!    only in its relay region — moved to
 //!    `27_mc_slot_placement.rs::test_multi_party_slot_placement_across_two_handlers`,
 //!    where two DIFFERENT senders make the binding assertion discriminating.
-//! 9. `test_mc_programs_live_handler_with_confirmed_forwarding_policy` —
-//!    `mc_media_policy_pushes_total{outcome="match"}` delta >= 1 after a real
-//!    join, with the four non-`match` outcome series flat. The positive
-//!    composition counterpart to MH's negative unit gates (ADR-0036 §8).
+//! 8. (Deleted 2026-11-28, counter-only.) `MediaConnectionUpdate` counted by
+//!    state: `crates/mc-service/tests/media_connection_update_integration.rs::test_media_connection_update_all_connected_records_metric`.
+//! 9. (Deleted 2026-11-28, counter-only.) MC programs a live handler and the
+//!    handler confirms the generation: live, 27's forwarding runs on MC's real
+//!    policy; the `match` classification is
+//!    `crates/mc-service/tests/media_policy_push_integration.rs::confirmed_push_reports_match`.
 //! 10. `test_server_muted_sender_is_dropped_at_mh_ingress_and_survives_reassert`
 //!     — S4 (story 2 R-9): a server-muted sender is never forwarded (per
 //!     receiver; no drop counter is read), source-only, surviving a
@@ -92,15 +96,12 @@ use env_tests::cluster::ClusterConnection;
 use env_tests::fixtures::gc_client::{CreateMeetingRequest, GcClient, JoinMeetingResponse};
 use env_tests::fixtures::injection::{
     self, assert_mc_programmed_a_carrying_pod, injectable_handlers, Injection,
+    BASELINE_SETTLE_BOUND,
 };
 use env_tests::fixtures::loki;
 use env_tests::fixtures::mc_session::{self, connect_wt, McSession};
 use env_tests::fixtures::media::{
     assert_relayed_on_slot, bind_until_received, bind_until_received_each, drain, read_frame,
-};
-use env_tests::fixtures::metrics::{
-    any_instance_exceeds_baseline, format_instance_map, poll_until_any_instance_above,
-    settled_baseline, InstanceCounters,
 };
 use env_tests::fixtures::mh_close::expect_session_close;
 use env_tests::fixtures::mh_grpc::{self, ReleaseOnDrop};
@@ -242,116 +243,6 @@ async fn assert_mh_rejects(handler_url: &str, jwt: &str, valid_jwt: &str) {
     );
 }
 
-// ----------------------------------------------------------------------------
-// Prometheus delta helpers for tests 4 & 5.
-// ----------------------------------------------------------------------------
-
-/// The per-instance PromQL for `mc_mh_notifications_received_total` — the ONE
-/// string source shared by the stabilize loop and the delta assert, so the two
-/// cannot disagree on the query.
-///
-/// See [`InstanceCounters`] for why the grouping label is `instance` (pod
-/// IP:port, fresh on every rollover) and the two traps that keep it
-/// load-bearing (the `pod` label lives only in the logs/Loki pipeline; a future
-/// `labelmap` in the metrics scrape config would silently break this). Reads
-/// through this query FAIL LOUDLY on a Prometheus error (naming the PromQL +
-/// error); an empty result (counter not yet observed) is a legitimate empty map
-/// — a per-pod zero distinct from a failed query (docs/TODO.md §Env-Test
-/// Resilience, defect #2).
-fn notification_promql(event_type: &str) -> String {
-    format!(
-        r#"sum by (instance) (mc_mh_notifications_received_total{{event_type="{event_type}"}})"#
-    )
-}
-
-use env_tests::fixtures::metrics::BASELINE_SETTLE_BOUND;
-
-/// Wait for the PER-INSTANCE `mc_mh_notifications_received_total{event_type=...}`
-/// snapshot to stabilize: two consecutive reads (a Prometheus scrape interval
-/// apart) returning the SAME per-instance map. Closes the cross-test race where
-/// leftover signals from a predecessor test (under the same `#[serial]` group)
-/// might still be in flight to Prometheus when the next test snapshots its
-/// baseline. After this returns, baseline-reads are safe.
-///
-/// The loop is the shared `settled_baseline` (over `poll_until_stable`, both in
-/// `env_tests::fixtures::metrics`); the two numbers below — its settle and
-/// [`BASELINE_SETTLE_BOUND`] — are argued here. **Read that helper's doc before changing
-/// either** — the settle interval in particular is a correctness precondition,
-/// not a budget, and shortening it makes the stabilize vacuous rather than fast.
-///
-/// # Settle — `service_job_scrape_settle`, STATED HERE FOR BOTH event-visibility waits
-///
-/// One scrape interval of the job that produces these series plus margin, so
-/// any outstanding scrape lands between the two reads. Both waits in this
-/// binary read MC counters (`mc-service` job), so both use
-/// `SERVICE_JOB_SCRAPE_SETTLE`, obtained through
-/// `service_job_scrape_settle`, which fails loudly if the LIVE per-job
-/// `scrape_interval` (`infra/kubernetes/observability/prometheus.yml`) no
-/// longer sits below it. This is **not a local decision**: it is the same
-/// decision `wait_for_policy_push_counter_stable` makes, which references this
-/// paragraph rather than restating it.
-///
-/// The *derivations* stay separate, because why each site waits genuinely
-/// differs: both waits here wait for an in-flight increment to become visible
-/// before a baseline read. One VALUE, several reasons — and no default: the
-/// value is named at each call site, never adopted by omission.
-///
-/// Budget 90s — a FAILURE-ONLY ceiling, deliberately not scaled down with the
-/// scrape interval: the chain that has to settle is MH's fire-and-forget
-/// `tokio::spawn(notify)` -> gRPC RPC -> MC counter increment -> Prometheus
-/// scrape, and under cluster load it converges in several non-equal rounds of
-/// the settle plus a load allowance. A faster scrape buys more convergence
-/// rounds inside the same 90s; shrinking the budget would only convert load
-/// variance into failures, and costs nothing on a green run.
-/// Returns the STABILISED snapshot, which callers use as their baseline. Reading
-/// the counter again afterwards would baseline on a *different*, newer read than
-/// the one just proved stable — a small window, but the whole point of the wait
-/// is that the baseline is the settled value.
-async fn wait_for_notification_counter_stable(
-    prom: &PrometheusClient,
-    event_type: &str,
-) -> InstanceCounters {
-    settled_baseline(
-        prom,
-        &notification_promql(event_type),
-        BASELINE_SETTLE_BOUND,
-        "the assertion under test",
-    )
-    .await
-}
-
-/// Poll until SOME currently-present instance's
-/// `mc_mh_notifications_received_total{event_type=...}` value exceeds its OWN
-/// `baseline` value. Robust to a pod rollover (a fresh post-rollover pod passes
-/// once its value exceeds zero; an expired old-pod series can't inflate anything
-/// because the comparison never sums across pods). The loop itself is the shared
-/// [`poll_until_any_instance_above`] so this and the participant-status assert
-/// cannot drift in budget/ordering/message-shape. Budget: 60s, a failure-only
-/// ceiling for the MH spawn-task + gRPC + MC handler + scrape chain (the scrape
-/// is one `mc-service` job interval; the rest is cluster-load allowance).
-async fn assert_notification_counter_increases_past(
-    prom: &PrometheusClient,
-    event_type: &str,
-    baseline: &InstanceCounters,
-) {
-    poll_until_any_instance_above(
-        prom,
-        &notification_promql(event_type),
-        baseline,
-        Duration::from_secs(60),
-        Duration::from_secs(2),
-        |current| {
-            format!(
-                "mc_mh_notifications_received_total{{event_type=\"{event_type}\"}} did not increase \
-                 past baseline on any instance within 60s (baseline: {}, last observed: {})",
-                format_instance_map(baseline),
-                format_instance_map(current),
-            )
-        },
-    )
-    .await;
-}
-
 // ============================================================================
 // Scenario 1: the handler set is populated in JoinResponse
 // ============================================================================
@@ -467,8 +358,7 @@ async fn mc_join(
 /// the same question.
 ///
 /// A caller that needs the handler MC DIRECTED a client to send on must read the
-/// send directive instead (see `27_mc_slot_placement.rs`). Both callers in this
-/// binary share this ONE home so that distinction cannot drift between them.
+/// send directive instead (see `27_mc_slot_placement.rs`).
 fn any_registered_entry(
     join_response: &proto_gen::dark_tower::signaling::v1::JoinResponse,
 ) -> &proto_gen::dark_tower::signaling::v1::MediaServerInfo {
@@ -478,14 +368,6 @@ fn any_registered_entry(
         .and_then(|s| s.handlers.first())
         .filter(|m| !m.media_handler_url.is_empty())
         .expect("MC JoinResponse must include at least one non-empty MH URL")
-}
-
-/// [`any_registered_entry`]'s `handler_ref` — how a client names that handler
-/// in a `MediaConnectionUpdate` (ADR-0039 §4).
-fn any_registered_mh_ref(
-    join_response: &proto_gen::dark_tower::signaling::v1::JoinResponse,
-) -> u32 {
-    any_registered_entry(join_response).handler_ref
 }
 
 /// [`any_registered_entry`]'s url plus THIS member's `media_dial` token for
@@ -582,10 +464,9 @@ async fn join_with_registered_mh(
 /// `no_meeting_key` = MC's RegisterMeeting did not land before the token was
 /// issued; `signature_invalid` = the registered key and MC's signing key
 /// disagree.
-// This `#[serial]` key is LOAD-BEARING, not tidiness. This test opens a
-// WebTransport connection to MH, and the notification-counter tests in this
-// binary attribute a per-instance counter delta to their OWN connection. A
-// concurrent MH connection would put an unearned increment in their window.
+// `#[serial]`: one MH-dialling fn of this binary at a time, which is what the
+// header's Edge-sum figure counts. No counter attribution rests on it (the
+// counter tests were deleted 2026-11-28).
 #[serial_test::serial(mh_notifications)]
 #[tokio::test]
 async fn test_mh_accepts_valid_media_dial_token() {
@@ -633,22 +514,7 @@ async fn test_mh_accepts_valid_media_dial_token() {
 /// On-call: if this passes when MH accepts the token (i.e., this test FAILS
 /// because we never observed a peer-close), suspect that MH's JWT validator
 /// is not enforcing signature verification — security-critical.
-// This `#[serial]` key is LOAD-BEARING, not tidiness — but NOT for the reason
-// the valid-JWT test above gives. Investigated at story 2 task 10: a rejected
-// JWT produces NO MH -> MC notification. Evidence from the code path, not an
-// observed zero: the oversized envelope is refused in `read_framed_message`
-// (Step 3) and a forged token at the `media_dial` verification (Step 4) of
-// `crates/mh-service/src/webtransport/connection.rs::handle_connection`, both
-// returning before Step 5; every `notify_participant_*` call site sits at Step 5
-// or later. What keeps this test serialized is its GC -> MC JOIN
-// (`join_with_registered_mh`): MC then pushes `RegisterMeeting`, incrementing
-// `mc_media_policy_pushes_total{outcome="match"}` — the counter
-// `test_mc_programs_live_handler_with_confirmed_forwarding_policy` attributes
-// to its OWN join. Run concurrently, this test would hand that one an unearned
-// rise (a false pass). SECOND reason (story 4 MH-CLOSE): `assert_mh_rejects`
-// now also makes a VALID positive-control dial, and that dial DOES produce
-// MH -> MC Connected/Disconnected notifications, which the notification-counter
-// tests in this binary attribute to their own connections.
+// `#[serial]`: see `test_mh_accepts_valid_media_dial_token`.
 #[serial_test::serial(mh_notifications)]
 #[tokio::test]
 async fn test_mh_rejects_forged_media_dial_token() {
@@ -686,22 +552,7 @@ async fn test_mh_rejects_forged_media_dial_token() {
 ///
 /// On-call: if this fails (i.e., MH does NOT close the connection), MH may
 /// be allocating per-byte memory before enforcing the size cap — DoS risk.
-// This `#[serial]` key is LOAD-BEARING, not tidiness — but NOT for the reason
-// the valid-JWT test above gives. Investigated at story 2 task 10: a rejected
-// JWT produces NO MH -> MC notification. Evidence from the code path, not an
-// observed zero: the oversized envelope is refused in `read_framed_message`
-// (Step 3) and a forged token at the `media_dial` verification (Step 4) of
-// `crates/mh-service/src/webtransport/connection.rs::handle_connection`, both
-// returning before Step 5; every `notify_participant_*` call site sits at Step 5
-// or later. What keeps this test serialized is its GC -> MC JOIN
-// (`join_with_registered_mh`): MC then pushes `RegisterMeeting`, incrementing
-// `mc_media_policy_pushes_total{outcome="match"}` — the counter
-// `test_mc_programs_live_handler_with_confirmed_forwarding_policy` attributes
-// to its OWN join. Run concurrently, this test would hand that one an unearned
-// rise (a false pass). SECOND reason (story 4 MH-CLOSE): `assert_mh_rejects`
-// now also makes a VALID positive-control dial, and that dial DOES produce
-// MH -> MC Connected/Disconnected notifications, which the notification-counter
-// tests in this binary attribute to their own connections.
+// `#[serial]`: see `test_mh_accepts_valid_media_dial_token`.
 #[serial_test::serial(mh_notifications)]
 #[tokio::test]
 async fn test_mh_rejects_oversized_media_dial_token() {
@@ -729,59 +580,8 @@ async fn test_mh_rejects_oversized_media_dial_token() {
 }
 
 // ============================================================================
-// Scenarios 4 & 5: Prometheus delta on mc_mh_notifications_received_total
+// Scenario 5: MC is notified of THIS meeting's MH disconnect (Loki)
 // ============================================================================
-
-/// Test: After a client opens a WebTransport session to MH with a valid JWT,
-/// MC observes `mc_mh_notifications_received_total{event_type="connected"}`
-/// increment via Prometheus.
-///
-/// Validates the MH→MC `NotifyParticipantConnected` plane (R-15, R-16).
-/// Asserts a strict-greater-than delta on the cluster-wide counter (the
-/// metric is intentionally low-cardinality — only `event_type` label — so we
-/// cannot scope per-meeting).
-///
-/// On-call: if this fails, suspect MH→MC gRPC connectivity (network policy
-/// egress :50052), MH OAuth token acquisition from AC, or MC's
-/// `MediaCoordinationService.NotifyParticipantConnected` handler.
-#[tokio::test]
-#[serial_test::serial(mh_notifications)]
-async fn test_mh_connect_increments_mc_notification_metric_connected() {
-    let cluster = cluster().await;
-    let prom = PrometheusClient::new(&cluster.prometheus_base_url);
-
-    let auth_client = AuthClient::new(&cluster.ac_base_url);
-    let (user_token, display_name) = auth_client
-        .register_owned_user("MH MC-Metric Connect User")
-        .await
-        .token_and_name();
-
-    // Cross-test stabilization (mirrors test 5's pattern): wait for any in-flight
-    // connect signal from a sibling test under the same `#[serial(mh_notifications)]`
-    // group to finish scraping before we snapshot baseline. Baseline is a
-    // per-instance map (`sum by (instance)`), robust to a mid-assertion pod
-    // rollover — see the helper docs.
-    let baseline = wait_for_notification_counter_stable(&prom, "connected").await;
-
-    let meeting = join_with_registered_mh(
-        cluster,
-        &user_token,
-        &display_name,
-        "MH Connect Metric Test Meeting",
-    )
-    .await;
-    // Held for the whole test: `meeting` owns the MC session keeping it alive.
-    let (jwt, handler_url) = (meeting.dial_token.clone(), meeting.handler_url.clone());
-
-    let conn = connect_wt(&handler_url).await;
-    let (_send, _recv) = send_jwt_on_bi_stream(&conn, &jwt).await;
-
-    // The connect notification fires from MH best-effort fire-and-forget after
-    // JWT validation. The chain is MH spawn-task → gRPC to MC → MC counter →
-    // Prometheus scrape (the `mc-service` job's `scrape_interval`). 60s budget
-    // absorbs cluster-load variance.
-    assert_notification_counter_increases_past(&prom, "connected", &baseline).await;
-}
 
 /// Test: After a client cleanly disconnects a WebTransport session from MH,
 /// MC received MH's `NotifyParticipantDisconnected` for THAT participant of
@@ -862,143 +662,6 @@ async fn test_mh_disconnect_is_notified_to_mc_for_this_meeting() {
 }
 
 // ============================================================================
-// Scenario 7 (R-60 MC half): MediaConnectionUpdate → mc_participant_mh_status_total
-// ============================================================================
-
-/// The per-instance PromQL for `mc_participant_mh_status_total` — the ONE string
-/// source shared by the reader and the delta assert.
-fn participant_mh_status_promql(state: &str) -> String {
-    format!(r#"sum by (instance) (mc_participant_mh_status_total{{state="{state}"}})"#)
-}
-
-/// Poll until SOME currently-present instance's
-/// `mc_participant_mh_status_total{state=...}` value exceeds its OWN `baseline`
-/// value — robust to a pod rollover, via the shared
-/// [`poll_until_any_instance_above`] (same loop as
-/// [`assert_notification_counter_increases_past`], so the two cannot drift).
-/// Budget: 60s — the chain is WT frame → MC bridge-loop decode → participant
-/// actor record → counter → Prometheus scrape (the `mc-service` job's
-/// `scrape_interval`).
-async fn assert_participant_mh_status_increases_past(
-    prom: &PrometheusClient,
-    state: &str,
-    baseline: &InstanceCounters,
-) {
-    poll_until_any_instance_above(
-        prom,
-        &participant_mh_status_promql(state),
-        baseline,
-        Duration::from_secs(60),
-        Duration::from_secs(2),
-        |current| {
-            format!(
-                "mc_participant_mh_status_total{{state=\"{state}\"}} did not increase past baseline \
-                 on any instance within 60s (baseline: {}, last observed: {})",
-                format_instance_map(baseline),
-                format_instance_map(current),
-            )
-        },
-    )
-    .await;
-}
-
-/// Test: after a client joins MC and sends a
-/// `ClientMessage{MediaConnectionUpdate}` reporting a `CONNECTED` MH (by
-/// `handler_ref`), MC counts it at the boundary and
-/// `mc_participant_mh_status_total{state="connected"}` increments (R-60 MC
-/// half — the post-join client→MC reporting plane; the
-/// `MCMediaConnectionAllFailed` alert input).
-///
-/// This is the cluster-tier companion to the component-tier seam coverage in
-/// `crates/mc-service/tests/media_connection_update_integration.rs` (which
-/// asserts the same metric through the real `handle_client_message` decode
-/// path) and the deterministic per-state coverage in
-/// `crates/mc-service/src/webtransport/connection.rs` tests
-/// (`every_reported_status_is_counted_by_state_at_the_boundary`).
-///
-/// On-call: if this fails, suspect MC's post-join `handle_client_message`
-/// dispatch and its one emit site,
-/// `webtransport/connection.rs::handle_media_connection_update`, or
-/// Prometheus scrape of MC.
-#[tokio::test]
-#[serial_test::serial(mc_participant_mh_status)]
-async fn test_mc_media_connection_update_increments_participant_mh_status_metric() {
-    use proto_gen::dark_tower::signaling::v1::{
-        client_message, ClientMessage, ConnectionState, MediaConnectionUpdate, MhConnectionStatus,
-    };
-
-    let cluster = cluster().await;
-    let prom = PrometheusClient::new(&cluster.prometheus_base_url);
-    let auth_client = AuthClient::new(&cluster.ac_base_url);
-    let (user_token, display_name) = auth_client
-        .register_owned_user("MC MediaUpdate User")
-        .await
-        .token_and_name();
-
-    let baseline = settled_baseline(
-        &prom,
-        &participant_mh_status_promql("connected"),
-        BASELINE_SETTLE_BOUND,
-        "the assertion under test",
-    )
-    .await;
-
-    // Real GC→MC join, but keep the session OPEN so we can send a follow-up
-    // MediaConnectionUpdate on it (the `mc_join` wrapper drops its session).
-    let gc_join = gc_create_and_join(
-        cluster,
-        &user_token,
-        "MC MediaConnectionUpdate Metric Meeting",
-    )
-    .await;
-    let mc_url = gc_join
-        .mc_assignment
-        .webtransport_endpoint
-        .clone()
-        .expect("MC assignment must include webtransport_endpoint");
-
-    let mut session = McSession::connect(&mc_url).await;
-    let join_response = mc_session::mc_join(
-        &mut session,
-        &gc_join.meeting_id.to_string(),
-        &gc_join.token,
-        &display_name,
-        &display_name,
-    )
-    .await;
-
-    let handler_ref = any_registered_mh_ref(&join_response);
-
-    // Report that MH as CONNECTED via the post-join plane.
-    session
-        .write(&ClientMessage {
-            message: Some(client_message::Message::MediaConnectionUpdate(
-                MediaConnectionUpdate {
-                    statuses: vec![MhConnectionStatus {
-                        state: ConnectionState::Connected as i32,
-                        failure_reason: None,
-                        failure_code: None,
-                        observed_at: None,
-                        handler_ref,
-                        handler_set_version: join_response
-                            .media_handler_set
-                            .as_ref()
-                            .map_or(0, |s| s.handler_set_version),
-                    }],
-                },
-            )),
-            trace_parent: String::new(),
-            trace_state: String::new(),
-        })
-        .await;
-
-    // Keep the session alive long enough for MC's bridge loop to read the frame
-    // before we let it drop at end of scope.
-    assert_participant_mh_status_increases_past(&prom, "connected", &baseline).await;
-    drop(session);
-}
-
-// ============================================================================
 // Scenario 8 (R-55/R-56/R-57): end-to-end trace continuity — STUB
 // ============================================================================
 
@@ -1026,200 +689,13 @@ async fn test_mc_trace_continuity_end_to_end() {
 }
 
 // ============================================================================
-// Scenario 9: MC programs a LIVE handler and the handler confirms the applied
-// generation (ADR-0036 §8)
-// ============================================================================
-
-/// The per-instance `PromQL` for `mc_media_policy_pushes_total` — the ONE
-/// string source shared by the baseline read, the stabilize loop and the delta
-/// assert, mirroring [`notification_promql`], so those three cannot disagree on
-/// the query.
-///
-/// `outcome_selector` is spliced in as a full label matcher (e.g.
-/// `outcome="match"` or `outcome!="match"`) rather than a
-/// bare value, because the positive and negative halves of this test need
-/// different matcher OPERATORS over one metric.
-fn policy_push_promql(outcome_selector: &str) -> String {
-    format!(r#"sum by (instance) (mc_media_policy_pushes_total{{{outcome_selector}}})"#)
-}
-
-/// Read a PER-INSTANCE snapshot of `mc_media_policy_pushes_total` for an
-/// outcome selector. Same `instance`-grouping rationale and same fail-loud-on-
-/// query-error behaviour as [`notification_promql`]-based reads.
-async fn policy_push_counter(prom: &PrometheusClient, outcome_selector: &str) -> InstanceCounters {
-    prom.instance_counter_map(&policy_push_promql(outcome_selector))
-        .await
-}
-
-/// Wait for the per-instance `mc_media_policy_pushes_total{outcome="match"}`
-/// snapshot to stabilize, in the same two-reads-a-scrape-apart shape as
-/// [`wait_for_notification_counter_stable`].
-///
-/// Needed for the same reason: a sibling test in this binary drives a real join,
-/// every real join programs a handler, and a `match` still in flight to
-/// Prometheus when this test snapshots its baseline would make the delta assert
-/// pass on the predecessor's increment. The `#[serial]` group makes the
-/// predecessor *finished*, not *scraped*.
-///
-/// # The deferred extraction happened, because its own trigger fired
-///
-/// This was a documented structural clone of `wait_for_notification_counter_stable`,
-/// deliberately not extracted on the ground that a helper shaped around one call
-/// site would create a shared home its sibling did not use — which reads as done
-/// and stops the next reader looking. The recorded trigger was "the next touch of
-/// either helper, **a third stability-wait**, or a change to the Prometheus
-/// scrape SLA". Story task 25 added the third stability-wait (the media-forward
-/// path's baseline-freshness precondition), so the loop is now
-/// `poll_until_stable` in `env_tests::fixtures::metrics` and **every**
-/// caller uses it — which is exactly the condition the deferral was waiting on.
-///
-/// # The settle and 90s budget here are the SAME decision as the notification
-/// path's, not a coincidence
-///
-/// This wait and [`wait_for_notification_counter_stable`] are one decision at
-/// two sites — both wait for an in-flight MC-counter increment to become
-/// visible before a baseline read — so the rationale is stated ONCE, there, and
-/// this site references it. Do not restate the derivation here in different
-/// words; two separate wordings would manufacture the appearance of two
-/// independent decisions and license exactly the divergence the pre-extraction
-/// clone comment existed to prevent.
-///
-/// The settle is the shared, explicitly-named `SERVICE_JOB_SCRAPE_SETTLE`
-/// (via `service_job_scrape_settle`) — a value both sites NAME, never a
-/// default `poll_until_stable` supplies.
-/// Returns the STABILISED `outcome="match"` snapshot for the caller to baseline
-/// on, for the same reason as [`wait_for_notification_counter_stable`].
-async fn wait_for_policy_push_counter_stable(prom: &PrometheusClient) -> InstanceCounters {
-    settled_baseline(
-        prom,
-        &policy_push_promql(r#"outcome="match""#),
-        BASELINE_SETTLE_BOUND,
-        "the assertion under test",
-    )
-    .await
-}
-
-/// Test: a real join against the Kind cluster makes MC compute the meeting's
-/// forwarding assignment and program the assigned **live** MH, and the handler
-/// echoes back the exact `policy_generation` MC sent.
-///
-/// **This is the positive-composition counterpart to MH's negative unit gates**
-/// (`crates/mh-service` proves it *rejects* a bad policy; this proves the two
-/// services *agree* on a good one). Nothing below stubs either end: MC computes
-/// the assignment, the real `RegisterMeeting` RPC carries it, and a real
-/// `mh-service` process applies it and answers.
-///
-/// # Why the verdict is the counter and not the gauge
-///
-/// `outcome="match"` is reachable **only** when the handler echoed an
-/// `applied_generation` equal to what MC sent, with the transport mode agreeing
-/// — so a delta >= 1 on that series cannot be produced by an unprogrammed
-/// handler, which makes it non-vacuous. (The pod-level divergence gauge was
-/// retired in story 4 MC-B1; per-(meeting, handler) lag is
-/// `mc_media_handler_applied_sequence_lag`, observed per heartbeat.)
-///
-/// # Why the negative guard uses the negated increase-predicate
-///
-/// `!any_instance_exceeds_baseline(..)` rather than `instance_maps_equal(..)`.
-/// A stale old-pod non-`match` series **expiring** between the baseline and
-/// current reads makes the maps unequal and would produce a rollover-induced
-/// false FAIL; the negated increase-predicate tolerates disappearing series by
-/// construction, and an absent series correctly reads as an empty map, i.e. 0.
-///
-/// The negative guard reads every non-`match` outcome, exactly as the alert
-/// rule does (`outcome!="match"`). A reply from another handler incarnation is
-/// never classified into this vocabulary (it is
-/// `mc_register_meeting_total{status="handler_replaced"}`, story 4 MC-B1), so
-/// nothing benign is excluded from either.
-///
-/// On-call: if this fails with `no_applied_generation`, MH received the policy
-/// and installed nothing — check MH's `mh_media_policy_applies_total{outcome}`
-/// and the `mh.session.policy` WARN log. If it fails with
-/// `transport_mode_mismatch`, MC and MH are version-skewed on
-/// `dark_tower.signaling.v1.TransportMode`.
-#[tokio::test]
-#[serial_test::serial(mh_notifications)]
-async fn test_mc_programs_live_handler_with_confirmed_forwarding_policy() {
-    let cluster = cluster().await;
-    let prom = PrometheusClient::new(&cluster.prometheus_base_url);
-
-    let auth_client = AuthClient::new(&cluster.ac_base_url);
-    let (user_token, display_name) = auth_client
-        .register_owned_user("MC Policy Push User")
-        .await
-        .token_and_name();
-
-    let match_baseline = wait_for_policy_push_counter_stable(&prom).await;
-    let non_match_selector = r#"outcome!="match""#;
-    let non_match_baseline = settled_baseline(
-        &prom,
-        &policy_push_promql(non_match_selector),
-        BASELINE_SETTLE_BOUND,
-        "the assertion under test",
-    )
-    .await;
-
-    // A real join: GC creates and assigns, MC admits the participant and — as
-    // the first participant — computes the assignment and programs every
-    // assigned MH. The MH WebTransport connect is not needed for the push, but
-    // driving it keeps this test on the same shape as its siblings and proves
-    // the meeting is genuinely usable.
-    let meeting = join_with_registered_mh(
-        cluster,
-        &user_token,
-        &display_name,
-        "MC Policy Push Test Meeting",
-    )
-    .await;
-    // Held for the whole test: `meeting` owns the MC session keeping it alive.
-    let (jwt, handler_url) = (meeting.dial_token.clone(), meeting.handler_url.clone());
-    let conn = connect_wt(&handler_url).await;
-    let (_send, _recv) = send_jwt_on_bi_stream(&conn, &jwt).await;
-
-    // Positive: the handler confirmed the generation MC sent.
-    // 60s budget — the chain is MC's spawned RegisterMeeting task → gRPC to MH
-    // → MH apply → MC's confirm → counter → Prometheus scrape (the
-    // `mc-service` job's `scrape_interval`).
-    poll_until_any_instance_above(
-        &prom,
-        &policy_push_promql(r#"outcome="match""#),
-        &match_baseline,
-        Duration::from_secs(60),
-        Duration::from_secs(2),
-        |current| {
-            format!(
-                "mc_media_policy_pushes_total{{outcome=\"match\"}} did not increase past \
-                 baseline on any instance within 60s — MC never confirmed that the live handler \
-                 applied the generation it sent (baseline: {}, last observed: {}). Check the \
-                 non-match series and MC's mc.grpc.mh_client error log for the outcome.",
-                format_instance_map(&match_baseline),
-                format_instance_map(current),
-            )
-        },
-    )
-    .await;
-
-    // Negative guard: no non-`match` outcome moved. Read AFTER the positive so
-    // the same push is covered by both halves.
-    let non_match_current = policy_push_counter(&prom, non_match_selector).await;
-    assert!(
-        !any_instance_exceeds_baseline(&non_match_baseline, &non_match_current),
-        "a non-match policy-push outcome incremented during a controlled single join \
-         (baseline: {}, observed: {}) — the push was classified as something other than \
-         `match`; read MC's mc.grpc.mh_client error line for which outcome and both generations",
-        format_instance_map(&non_match_baseline),
-        format_instance_map(&non_match_current),
-    );
-}
-
-// ============================================================================
 // Story 2 task 10: server mute at MH ingress (S4), two-sender attribution (S5)
 // and runtime edge churn — the multi-party forwarding proof on the live cluster
 // (R-4, R-5, R-9, R-33; ADR-0036 §7, §9).
 //
-// All three open MH sessions for a real GC -> MC meeting, so they share the
-// `mh_notifications` serial key: each produces MH -> MC notifications that the
-// notification tests above attribute to their own connections.
+// All three open MH sessions for a real GC -> MC meeting and declare receive
+// slots; they share the `mh_notifications` serial key so the file's
+// concurrent edge sum is its largest member (header "Edge sum").
 // ============================================================================
 
 /// One marker per participant role, in the datagram payload (MH is keyless:

@@ -5,7 +5,7 @@
 //! budget. The ISOLATION CONVENTION in that file's header applies here
 //! unchanged: every test is `#[serial]`, every leg runs through `MhPool`
 //! scaffolds and ends its own meeting inside the leg. The `40_` prefix keeps
-//! all three resilience binaries adjacent and after 39.
+//! all three resilience binaries adjacent and after 38.
 //!
 //! Edge-sum (concurrent Σ P×(N+M)): 2
 

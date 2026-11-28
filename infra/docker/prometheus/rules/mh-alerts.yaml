@@ -1124,11 +1124,11 @@ groups:
       # handler is never pending; ClientVideoSlotUnfulfilled covers it.
       # Tick-sampled gauge, 0 from boot; `for: 5m`.
       # CLIENT-DRIVABLE (security, Gate 3): max() means ONE edge holds it, and
-      # a patched publisher directed to send that never starts a group (the 39
-      # fixture's shape) holds it indefinitely; one stuck edge is not a fleet
+      # a patched publisher directed to send that never starts a group holds
+      # it indefinitely; one stuck edge is not a fleet
       # fault.
       # DEMONSTRATION (ADR-0036 §11, both halves):
-      #   | FIRE  | env-test 39 phase (f): assigned publisher sends continuations, never a group start | this expr (from this file) returns a series past the gauge bound |
+      #   | FIRE  | NONE live since 2026-11-28 (env-test 39 phase (f) deleted with its file) | the gauge's exits are in-process: mh-service/tests/media_keyframe_integration.rs |
       #   | APPLY | env-test 33: each selector of this expr | >= 1 series on a real pod |
       - alert: MHVideoEdgeStuckPending
         expr: |
@@ -1156,7 +1156,7 @@ groups:
       # forwarded{ingress}. Never add paused to a received total; no second
       # ingress counter. Guard on the denominator; `for:` = window.
       # DEMONSTRATION (ADR-0036 §11, both halves):
-      #   | FIRE  | counter only: env-test 37 phase (e) sends on a PAUSED stream | paused counter rises; the ratio is not evaluated |
+      #   | FIRE  | NONE live; counter only, in-process: mh-service/tests/media_attribution_integration.rs (a_paused_stream_forwards_and_is_counted_as_a_paused_arrival) | paused counter rises; the ratio is not evaluated |
       #   | APPLY | env-test 33: each selector of this expr | >= 1 series on a real pod |
       - alert: MHPausedSourceIngress
         expr: |
@@ -1214,7 +1214,7 @@ groups:
       # is not client-reachable. Only-transport_mismatch on one pod may be one
       # misbehaving client, not skew: the annotation says check before rollback.
       # DEMONSTRATION (ADR-0036 §11, both halves):
-      #   | FIRE  | env-test 37: phase (c) wrong-transport stream; phase (f) refused registrations | each arm (selected by content) returns a series |
+      #   | FIRE  | NONE live since 2026-11-28 (env-test 37 deleted) | each arm's counter is in-process: mh-service/tests/media_attribution_integration.rs, src/routing/tests.rs |
       #   | APPLY | env-test 33: each selector of this expr | >= 1 series on a real pod |
       - alert: MHTransportInconsistent
         expr: |
