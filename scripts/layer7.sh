@@ -318,11 +318,12 @@ __run_env_tests() {
 
   # Build once. Diagnostics are rendered to stderr; stdout is the artifact stream.
   set +e
-  timeout -k 10 "$ENV_TEST_TIMEOUT" "${base[@]}" --no-run --message-format=json-render-diagnostics \
-    >"$build_json" 2>"$build_err"
-  rc=$?
+  # Compiler output is STREAMED (stderr and the log) while the build runs — a cold-cache build
+  # is minutes long and must not be silent — and kept in $build_err for the messages below.
+  # Its stdout, the artifact stream, goes to $build_json only.
+  { timeout -k 10 "$ENV_TEST_TIMEOUT" "${base[@]}" --no-run --message-format=json-render-diagnostics \
+      2>&1 >"$build_json" | tee "$build_err" | tee -a "$ENV_TEST_LOG" >&2; rc=${PIPESTATUS[0]}; }
   set -e
-  tee -a "$ENV_TEST_LOG" <"$build_err" >&2
   emit_step_duration env-test-build "$suite_start"
   if (( rc != 0 )); then
     printf 'Layer7: env-test build (%s --no-run) exited %s — no env-test binary ran (full output: %s).\n' "${base[*]}" "$rc" "$ENV_TEST_LOG" >&2
