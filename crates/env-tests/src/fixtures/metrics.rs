@@ -1191,7 +1191,7 @@ pub async fn mc_heartbeat_interval(prom: &PrometheusClient) -> Duration {
 /// summed across replicas: each event lands on exactly one). A pod with no
 /// series is a PRESENCE failure, never a zero, so a missing replica cannot
 /// shrink a delta. Hoisted from `tests/44_gc_mh_registration.rs` when the
-/// MC-B2 crash leg (`tests/40_resilience.rs`) became its second consumer.
+/// MC-B2 crash leg (`tests/40_resilience_handler_loss.rs`) became its second consumer.
 ///
 /// # Panics
 /// A pod in `pods` has no series in `map`; `context` leads the message.

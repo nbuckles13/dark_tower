@@ -8,8 +8,9 @@
 //! serialization. `cargo test` runs test binaries one at a time, and
 //! `serial_test` serializes only MARKED tests within a binary. So an unmarked
 //! test in a binary that kills, freezes or drains an MH could run concurrently
-//! with the mutation and observe it. The rule: in `tests/40_resilience.rs` (the
-//! home of every destructive leg) and in every other `tests/*.rs` that calls a
+//! with the mutation and observe it. The rule: in the `tests/40_resilience*.rs`
+//! binaries (the home of every destructive leg; three files, so each fits the
+//! Layer-7 per-binary budget) and in every other `tests/*.rs` that calls a
 //! pool-mutating fixture API, every `#[test]` / `#[tokio::test]` also carries
 //! a BARE `#[serial]` (one group: a keyed `#[serial(k)]` is a separate group
 //! in serial_test and runs concurrently with the others, so it is refused).
@@ -40,8 +41,13 @@ use syn::visit::Visit;
 /// The doc marker that puts a pub fn in the pool-mutating API set.
 const MUTATING_MARKER: &str = "Pool-mutating.";
 
-/// The home of every destructive leg; always scanned.
-const RESILIENCE_BINARY: &str = "40_resilience.rs";
+/// The homes of every destructive leg; always scanned. One convention, three
+/// binaries (split so each fits the Layer-7 per-binary budget).
+const RESILIENCE_BINARIES: &[&str] = &[
+    "40_resilience.rs",
+    "40_resilience_handler_loss.rs",
+    "40_resilience_planned_transfer.rs",
+];
 
 /// Files allowed to delete a pod: canary.rs deletes its OWN canary pods
 /// (never an MH), gracefully, and asserts them gone.
@@ -184,7 +190,7 @@ fn api_on_tree() -> BTreeSet<String> {
 }
 
 /// Every pool-mutating binary in `tests/` (always including
-/// [`RESILIENCE_BINARY`]), by file name.
+/// [`RESILIENCE_BINARIES`]), by file name.
 fn pool_mutating_binaries(api: &BTreeSet<String>) -> Vec<(String, syn::File)> {
     let mut out = Vec::new();
     let dir = crate_dir().join("tests");
@@ -197,7 +203,7 @@ fn pool_mutating_binaries(api: &BTreeSet<String>) -> Vec<(String, syn::File)> {
     for path in entries {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let file = parse(&path);
-        if name == RESILIENCE_BINARY || calls_mutating(&file, api) {
+        if RESILIENCE_BINARIES.contains(&name.as_str()) || calls_mutating(&file, api) {
             out.push((name, file));
         }
     }
@@ -416,19 +422,25 @@ mod tests {
         let api = api_on_tree();
         let bins = pool_mutating_binaries(&api);
         let names: Vec<&str> = bins.iter().map(|(n, _)| n.as_str()).collect();
-        // Vacuity: discovery finds the resilience binary AND 44 (which `up`s),
-        // so a renamed API cannot silently empty the set.
-        for must in [RESILIENCE_BINARY, "44_gc_mh_registration.rs"] {
+        // Vacuity: discovery finds every resilience binary AND 44 (which
+        // `up`s), so a renamed API or file cannot silently empty the set.
+        for must in RESILIENCE_BINARIES
+            .iter()
+            .copied()
+            .chain(["44_gc_mh_registration.rs"])
+        {
             assert!(
                 names.contains(&must),
                 "pool-mutating discovery missed {must}: {names:?}"
             );
         }
-        let resilience = &bins.iter().find(|(n, _)| n == RESILIENCE_BINARY).unwrap().1;
-        assert!(
-            test_fns(resilience).len() >= 3,
-            "vacuity: {RESILIENCE_BINARY} should hold its legs"
-        );
+        for resilience in RESILIENCE_BINARIES {
+            let file = &bins.iter().find(|(n, _)| n == resilience).unwrap().1;
+            assert!(
+                test_fns(file).len() >= 2,
+                "vacuity: {resilience} should hold its legs"
+            );
+        }
         let offenders: Vec<String> = bins
             .iter()
             .flat_map(|(n, f)| {

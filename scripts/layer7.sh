@@ -3,7 +3,11 @@
 #
 # TWO Phase-2 suites since task #19 (R-48), run SEQUENTIALLY against the same cluster
 # under the same single-attempt budget:
-#   1. Rust env-tests (`cargo test --no-fail-fast -p env-tests --features all`) — ALWAYS attempted.
+#   1. Rust env-tests — ALWAYS attempted. Built once (`cargo test -p env-tests --features all
+#      --no-run`), then ONE BINARY AT A TIME (`… --lib`, `… --test <name>` for every test target
+#      cargo reports, `… --doc`), each under the single per-binary budget
+#      DEVLOOP_ENV_TEST_BINARY_BUDGET; every binary runs whatever the earlier ones did
+#      (__run_env_tests).
 #   2. Browser E2E (`pnpm exec nx run web-app:test:e2e`) — runs WHENEVER Layer 7
 #      runs (2026-08-20: the diff-trigger was retired; subject only to its Phase-1g
 #      preconditions), AFTER the Rust suite and only when it passed (an env-test FAIL skips
@@ -153,6 +157,7 @@ if [[ "${DEVLOOP_TEST:-}" == "1" ]]; then
   # Phase-1g media-codec-profile resolution: the EXECUTED kubectl. Same trust boundary as
   # DEVLOOP_DEV_CLUSTER_BIN — a stub kubectl would fake which profile the browser suite probes.
   KUBECTL_BIN="${DEVLOOP_KUBECTL:-kubectl}"
+  ENV_TESTS_MANIFEST="${DEVLOOP_ENV_TESTS_MANIFEST:-${__repo_root}/crates/env-tests/Cargo.toml}"
 else
   DEV_CLUSTER="${__repo_root}/infra/devloop/dev-cluster"
   DEVLOOP_HELPER_SOCKET="/tmp/devloop/helper.sock"
@@ -163,6 +168,7 @@ else
   SETUP_SH="${__repo_root}/infra/kind/scripts/setup.sh"
   ORG_PROBE="curl -s -o /dev/null -w %{http_code} --max-time ${DEVLOOP_ORG_PROBE_TIMEOUT:-10}"
   KUBECTL_BIN="kubectl"
+  ENV_TESTS_MANIFEST="${__repo_root}/crates/env-tests/Cargo.toml"
 fi
 
 # NOT a DEVLOOP_TEST-gated seam, deliberately: PLAYWRIGHT_BROWSERS_PATH is Playwright's OWN
@@ -200,12 +206,12 @@ readonly VP8_PROBE_SUBCHECKS=(webcodecs_unavailable encoder_config_unsupported d
 # budget, or vice versa); Phase-1 bring-up is unbounded here (the helper enforces its own
 # setup timeout). The env-test default carries real headroom over the measured Rust
 # suite envelope: ~605s on 2026-10-21 (story 3 task 10), which broke the former 600s; then
-# ~812s at story 4 task 17 (sum of per-binary "finished in", + compile) and ~945s at story 4
+# ~812s at story 4 task 17 (sum of per-binary times, + compile) and ~945s at story 4
 # task 18 on 2026-11-10 (866s through env-test 43, which timed out the former 900s inside 44,
 # + 44/45 measured live at 41s/24s, + compile). 1800s keeps that envelope near half the
 # budget while story 4's remaining resilience legs (MC-B2, MC-C, MC-F, MH-1: kills, freezes
-# and drains, each a minute or more) land; re-measure after them. Re-measure from
-# layer-7-env-test.log's per-binary "finished in" lines before changing it. The browser default covers the Vite dev-server start (60s webServer
+# and drains, each a minute or more) land; ~1,400s measured 2026-11-28 with them. Re-measure
+# from the per-binary `STEP=env-test:<name> DURATION=` lines before changing it. The browser default covers the Vite dev-server start (60s webServer
 # ceiling) + the specs' own 120s/test ceilings; the suite measured ~556s on 2026-10-24
 # (story 3 task 17 added eight video specs + a video partial-connectivity case to the
 # former ~4 min), which left the former 600s no headroom, so 1500s keeps the measured
@@ -217,6 +223,16 @@ readonly VP8_PROBE_SUBCHECKS=(webcodecs_unavailable encoder_config_unsupported d
 # "N passed (Xm)" line before changing it. Both defaults are restated in
 # docs/runbooks/devloop-validation.md §6.7, pinned by scripts/layer7.test.sh.
 ENV_TEST_TIMEOUT="${DEVLOOP_ENV_TEST_TIMEOUT:-1800}"
+# ONE budget for EVERY env-test binary (the lib unit tests, each tests/NN_*.rs, the doctests):
+# a binary still running at this many seconds is killed and Layer 7 FAILs
+# (env-test-budget-exceeded). Deliberately a single number, not a per-binary table — the point
+# is a ceiling no binary may grow past (split or speed up the binary; do not raise this to fit
+# one file). Measured 2026-11-28: the slowest binaries are the two 40_resilience_* leg
+# binaries at ~180-220s (the former single 40_resilience ran 454-492s and was split for
+# this), then 46 at ~105s; re-measure from the `LAYER=7 STEP=env-test:<name> DURATION=`
+# lines this script prints for every binary. The suite-wide ENV_TEST_TIMEOUT above stays as
+# the backstop on the SUM.
+ENV_TEST_BINARY_BUDGET="${DEVLOOP_ENV_TEST_BINARY_BUDGET:-300}"
 BROWSER_E2E_TIMEOUT="${DEVLOOP_BROWSER_E2E_TIMEOUT:-3000}"
 
 # -----------------------------------------------------------------------------
@@ -255,10 +271,145 @@ __suite_selected() {
   [[ -z "$__LAYER7_SUITE" || "$__LAYER7_SUITE" == "$1" ]]
 }
 
+# Run the Rust env-tests ONE BINARY AT A TIME, each under ENV_TEST_BINARY_BUDGET.
+#
+# Units: `lib` (unit tests), every TEST TARGET cargo itself reports for the crate
+# (`cargo metadata` — never a private glob, so a `tests/NN_x/main.rs` or a `[[test]]` entry
+# cannot be built but silently not run), in name (= NN_) order, then `doc` — the same set, in
+# the same order, as one `cargo test -p env-tests`. They are built ONCE up front (`--no-run`),
+# so a binary's compile is not billed to its budget. Two exceptions: doctests are compiled by
+# the `doc` unit itself (`--no-run` does not build them), and a source edit made WHILE Layer 7
+# runs is recompiled inside the next unit's limit — do not edit crates/env-tests mid-run.
+#
+# EVERY unit runs regardless of earlier failures or overruns (the no-fail-fast ruling: one red
+# binary must not hide the others' results). A budget kill is SIGTERM to the whole process
+# group, then SIGKILL after 10s, so a destructive binary (40_resilience_*: frozen/killed MHs) dies
+# without its cleanup — later binaries then fail loudly on `foreign-mh-activity`, which is
+# the intended reading: the overrun is the first failure to fix.
+#
+# The suite-wide ENV_TEST_TIMEOUT is enforced on the SUM: each unit's limit is clamped to the
+# time remaining, and units that never got to run are named.
+#
+# Emits exactly ONE env-test STATUS line. Sets ENV_TEST_RC (0 = every unit passed).
+ENV_TEST_RC=0
+__run_env_tests() {
+  local -a base units=() sel failed=() over=() notrun=()
+  if [[ "${DEVLOOP_TEST:-}" == "1" && -n "${DEVLOOP_ENV_TEST_CMD:-}" ]]; then
+    # Split on spaces only (IFS is \n\t here); the seam takes a simple command or a path to
+    # a fake `cargo test` that receives the per-unit selector (--no-run / --lib / --test N /
+    # --doc) as its arguments.
+    IFS=' ' read -r -a base <<<"$DEVLOOP_ENV_TEST_CMD"
+  else
+    base=(cargo test -p env-tests --features all)
+  fi
+
+  local u names meta_err="${DEVLOOP_TMP}/layer-7-env-test-targets.stderr.log"
+  ENV_TEST_RC=1
+  # pipefail is on: a cargo or jq failure fails the substitution.
+  if ! names="$(cargo metadata --no-deps --format-version 1 --manifest-path "$ENV_TESTS_MANIFEST" 2>"$meta_err" \
+      | jq -r --arg m "$ENV_TESTS_MANIFEST" \
+          '.packages[] | select(.manifest_path == $m) | .targets[] | select(.kind | index("test")) | .name' 2>>"$meta_err" \
+      | LC_ALL=C sort)"; then
+    printf 'Layer7: could not list the env-test targets of %s (cargo metadata | jq): %s\n' "$ENV_TESTS_MANIFEST" "$(tail -n 3 "$meta_err" | tr '\n' ' ')" >&2
+    emit_status FAIL env-tests-failed | tee_collect_statuses
+    return 0
+  fi
+  if [[ -z "$names" ]]; then
+    printf 'Layer7: cargo reports no env-test test targets for %s — refusing to report a suite that ran nothing.\n' "$ENV_TESTS_MANIFEST" >&2
+    emit_status FAIL env-tests-failed | tee_collect_statuses
+    return 0
+  fi
+  units=(lib)
+  while IFS= read -r u; do units+=("$u"); done <<<"$names"
+  units+=(doc)
+
+  local suite_start rc t0 remaining limit suite_hit=0
+  suite_start=$(layer_now)
+  : >"$ENV_TEST_LOG"
+  set +e
+  timeout -k 10 "$ENV_TEST_TIMEOUT" "${base[@]}" --no-run 2>&1 | tee -a "$ENV_TEST_LOG"
+  rc=${PIPESTATUS[0]}
+  set -e
+  emit_step_duration env-test-build "$suite_start"
+  if (( rc != 0 )); then
+    printf 'Layer7: env-test build (%s --no-run) exited %s — no env-test binary ran (full output: %s).\n' "${base[*]}" "$rc" "$ENV_TEST_LOG" >&2
+    emit_status FAIL env-tests-failed | tee_collect_statuses
+    return 0
+  fi
+
+  for u in "${units[@]}"; do
+    remaining=$(( ENV_TEST_TIMEOUT - ($(layer_now) - suite_start) ))
+    if (( remaining <= 0 )); then
+      suite_hit=1; notrun+=("$u"); continue
+    fi
+    limit="$ENV_TEST_BINARY_BUDGET"
+    if (( remaining < limit )); then limit="$remaining"; fi
+    case "$u" in
+      lib) sel=(--lib) ;;
+      doc) sel=(--doc) ;;
+      *)   sel=(--test "$u") ;;
+    esac
+    printf 'Layer7: env-test binary %s (limit %ss)\n' "$u" "$limit" | tee -a "$ENV_TEST_LOG" >&2
+    t0=$(layer_now)
+    set +e
+    timeout -k 10 "$limit" "${base[@]}" "${sel[@]}" 2>&1 | tee -a "$ENV_TEST_LOG"
+    rc=${PIPESTATUS[0]}
+    set -e
+    emit_step_duration "env-test:${u}" "$t0"
+    if (( rc == 124 || rc == 137 )); then
+      # timeout(1): 124 = killed at the limit, 137 = needed the SIGKILL follow-up.
+      if (( limit < ENV_TEST_BINARY_BUDGET )); then
+        suite_hit=1; notrun+=("${u} (killed mid-run)")
+      else
+        over+=("$u")
+      fi
+    elif (( rc != 0 )); then
+      failed+=("${u} (rc ${rc})")
+    fi
+  done
+
+  if (( ${#failed[@]} == 0 && ${#over[@]} == 0 && suite_hit == 0 )); then
+    ENV_TEST_RC=0
+    emit_status OK env-tests-passed | tee_collect_statuses
+    return 0
+  fi
+
+  # No grep: a non-zero binary on a confirmed-healthy cluster is the diff's problem.
+  local IFS=$'\n'
+  if (( ${#failed[@]} > 0 )); then
+    printf 'Layer7: %s env-test binary(ies) FAILED (full output: %s):\n%s\n' "${#failed[@]}" "$ENV_TEST_LOG" "${failed[*]/#/  - }" >&2
+  fi
+  if (( suite_hit == 1 )); then
+    # Same FAIL lane (no reclassification) — but a budget overrun must not read like any
+    # other test failure, or it is diagnosed by hand (story 3 task 10's Gate 2).
+    printf 'Layer7: env-test suite hit DEVLOOP_ENV_TEST_TIMEOUT=%ss — these binaries did NOT complete:\n%s\nIf no binary hung, the suite outgrew the budget: re-measure from the per-binary "STEP=env-test:<name> DURATION=" lines (devloop-validation.md §6.7).\n' "$ENV_TEST_TIMEOUT" "${notrun[*]/#/  - }" >&2
+  fi
+  if (( ${#over[@]} > 0 )); then
+    printf 'Layer7: %s env-test binary(ies) exceeded the per-binary budget DEVLOOP_ENV_TEST_BINARY_BUDGET=%ss and were KILLED:\n%s\nA test hung, or the binary outgrew the budget: speed it up or split it (devloop-validation.md §6.7). Do not raise the budget to fit one binary. Later failures in this run may be fallout of the kill (leaked test resources).\n' "${#over[@]}" "$ENV_TEST_BINARY_BUDGET" "${over[*]/#/  - }" >&2
+    emit_status FAIL env-test-budget-exceeded | tee_collect_statuses
+  else
+    emit_status FAIL env-tests-failed | tee_collect_statuses
+  fi
+  return 0
+}
+
 # Validate DEVLOOP_LAYER7_SUITE and its trust boundary (header §SUITE SELECTOR), before any
 # cluster work. Unset/empty: no-op, both suites. Otherwise exactly one LAYER7_SUITES name,
 # under GITHUB_ACTIONS and outside an attesting (DEVLOOP_FMT_CHECK_ONLY) run — else the
 # operator lane, loudly. Sets __LAYER7_SUITE.
+__layer7_validate_budgets() {
+  # Both feed bash arithmetic (the suite budget is enforced on the SUM, per unit), so a
+  # timeout(1)-style suffix ("30m") or 0 (= timeout's "no limit") must be refused up front,
+  # not die mid-suite or silently switch a budget off.
+  local var
+  for var in DEVLOOP_ENV_TEST_TIMEOUT:"$ENV_TEST_TIMEOUT" DEVLOOP_ENV_TEST_BINARY_BUDGET:"$ENV_TEST_BINARY_BUDGET"; do
+    if ! [[ "${var#*:}" =~ ^[1-9][0-9]*$ ]]; then
+      precondition_fail env-test-budget-invalid \
+        "${var%%:*}=${var#*:} is not a positive whole number of seconds" \
+        "set ${var%%:*} to seconds as a plain integer (no unit suffix, not 0), or unset it for the default"
+    fi
+  done
+}
 __layer7_resolve_suite() {
   local sel="${DEVLOOP_LAYER7_SUITE:-}"
   [[ -n "$sel" ]] || return 0
@@ -1005,6 +1156,7 @@ __layer7_main() {
   init_devloop_tmp
   # Suite selector FIRST: a refused or invalid selection must not spend a cluster bring-up.
   __layer7_resolve_suite
+  __layer7_validate_budgets
 
   # --- Environment / cluster gate (FAIL-CLOSED) -------------------------------
   # The clean-skip lane (SKIPPED-NO-CLUSTER, exit 0) is reachable ONLY when a cluster is
@@ -1436,35 +1588,8 @@ __layer7_main() {
   # 0 there is what lets its browser suite run (the after-pass rule below needs one).
   local rc=0
   if __suite_selected env-tests; then
-    local -a env_test_cmd
-    if [[ "${DEVLOOP_TEST:-}" == "1" && -n "${DEVLOOP_ENV_TEST_CMD:-}" ]]; then
-      # Split on spaces only (IFS is \n\t here); the seam takes a simple command or a
-      # path to a fake suite script.
-      IFS=' ' read -r -a env_test_cmd <<<"$DEVLOOP_ENV_TEST_CMD"
-    else
-      # --no-fail-fast: one failing env-test binary must not hide the others' results
-      # (every test runner runs to completion; scripts/layer7.test.sh pins it).
-      env_test_cmd=(cargo test --no-fail-fast -p env-tests --features all)
-    fi
-
-    set +e
-    timeout "$ENV_TEST_TIMEOUT" "${env_test_cmd[@]}" 2>&1 | tee "$ENV_TEST_LOG"
-    rc=${PIPESTATUS[0]}
-    set -e
-
-    if [[ "$rc" -eq 0 ]]; then
-      emit_status OK env-tests-passed | tee_collect_statuses
-    else
-      # No grep: a non-zero suite on a confirmed-healthy cluster is the diff's problem.
-      # (timeout's 124 included — a hang on a healthy cluster is a test problem.)
-      printf 'Layer7: env-test suite exited %s (full output: %s).\n' "$rc" "$ENV_TEST_LOG" >&2
-      if [[ "$rc" -eq 124 ]]; then
-        # Same FAIL lane (no reclassification) — but a budget overrun must not read like any
-        # other test failure, or it is diagnosed by hand (story 3 task 10's Gate 2).
-        printf 'Layer7: env-test suite hit DEVLOOP_ENV_TEST_TIMEOUT=%ss (rc 124) — if no test hung, the suite outgrew the budget: re-measure from the per-binary "finished in" lines (devloop-validation.md §6.7).\n' "$ENV_TEST_TIMEOUT" >&2
-      fi
-      emit_status FAIL env-tests-failed | tee_collect_statuses
-    fi
+    __run_env_tests
+    rc="$ENV_TEST_RC"
   fi
 
   # --- Browser E2E (task #19, R-48): sequentially AFTER the Rust suite, same cluster ---

@@ -81,7 +81,9 @@ crates/env-tests/
     ├── 20_auth_flows.rs       # P1 auth flow tests
     ├── 25_auth_security.rs    # P1 security tests
     ├── 30_observability.rs    # P1 observability tests
-    ├── 40_resilience.rs       # Resilience: NetworkPolicy canaries + MH pool/injector legs + MC-B2 crash-to-survivor and zombie legs (EVERY test #[serial])
+    ├── 40_resilience.rs       # Resilience: NetworkPolicy canaries + MH pool/injector smoke legs (EVERY test #[serial])
+    ├── 40_resilience_handler_loss.rs # Resilience: crash-with-replacement, zombie and stranded-pair legs (EVERY test #[serial])
+    ├── 40_resilience_planned_transfer.rs # Resilience: planned transfer with and without a target (EVERY test #[serial])
     ├── 41_gate_zero_hostport_policy.rs # Gate zero: MH policy on the UDP hostPort DNAT path (own binary)
     ├── 42_mh_address_invariant.rs # R-28: every live MH pod advertises its own unique slot address (needs DT_MH_SH)
     ├── 43_mh_slot_publish_udp.rs  # R-27: host-published UDP reaches each serving slot's own MH (own binary)
@@ -102,8 +104,11 @@ yourself. None has a fallback: unset is a loud PRECONDITION naming layer7.sh.
 | `DT_CLUSTER_NAME` | the devloop cluster; mh.sh targets `kind-<name>` (never the current context), and every printed reclaim/resume command carries it | `PRECONDITION (cluster-unset)`: mh.sh's own default could be another cluster |
 | `ENV_TEST_ORG_SUBDOMAIN` (`E2E_ORG_SUBDOMAIN` in the browser) | the per-run org subdomain, which is ALSO the MH owner token (`dark-tower.io/mh-owner`) for every MH a run creates | `PRECONDITION (run-owner)` |
 
-Isolation: new destructive legs go in `tests/40_resilience.rs` (through
-`MhPool::run_leg`). Every test in ANY pool-mutating binary (40, and e.g. 44,
+Isolation: new destructive legs go in a `tests/40_resilience*.rs` binary
+(through `MhPool::run_leg`) — whichever keeps every binary under the Layer-7
+per-binary budget (`DEVLOOP_ENV_TEST_BINARY_BUDGET`, `scripts/layer7.sh`); add a
+fourth and list it in `resilience_hygiene::RESILIENCE_BINARIES` rather than
+grow one past it. Every test in ANY pool-mutating binary (40, and e.g. 44,
 which `up`s an MH) carries a bare `#[serial]`; `resilience_hygiene` checks this
 at Layer 4, deriving the pool-mutating API from mh_pool.rs.
 Concurrent runs on one cluster fail with `foreign-mh-activity`. A leaked run's

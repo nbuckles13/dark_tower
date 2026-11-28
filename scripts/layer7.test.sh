@@ -288,6 +288,21 @@ exit "\${FAKE_SUITE_RC:-0}"
 EOF
 chmod +x "$SUITE_STUB"
 
+# A hermetic stand-in for crates/env-tests: layer7.sh asks CARGO for the crate's test targets
+# (`cargo metadata`, no build), so every case runs against this three-binary crate. 02_c is a
+# DIRECTORY target (tests/02_c/main.rs): a `tests/*.rs` glob would build it and never run it.
+fake_env_tests_crate() {  # $1 = dir, $2... = test target names ("name/" = directory target)
+  local dir="$1" t; shift
+  mkdir -p "${dir}/src" "${dir}/tests"; : > "${dir}/src/lib.rs"
+  printf '[package]\nname = "env-tests"\nversion = "0.0.0"\nedition = "2021"\n[workspace]\n' > "${dir}/Cargo.toml"
+  for t in "$@"; do
+    if [[ "$t" == */ ]]; then mkdir -p "${dir}/tests/${t%/}"; : > "${dir}/tests/${t}main.rs"
+    else : > "${dir}/tests/${t}.rs"; fi
+  done
+}
+fake_env_tests_crate "${WORK}/env-tests-units" 00_a 01_b 02_c/
+UNITS_MANIFEST="${WORK}/env-tests-units/Cargo.toml"
+
 BROWSER_STUB="${WORK}/suite-browser.sh"
 cat > "$BROWSER_STUB" <<EOF
 #!/usr/bin/env bash
@@ -324,6 +339,9 @@ run_layer7() {
       ${CI_FLAG:+GITHUB_ACTIONS="$CI_FLAG"} \
       ${SUITE_SEL:+DEVLOOP_LAYER7_SUITE="$SUITE_SEL"} \
       ${FMT_CHECK_ONLY:+DEVLOOP_FMT_CHECK_ONLY="$FMT_CHECK_ONLY"} \
+      DEVLOOP_ENV_TESTS_MANIFEST="${ENV_TESTS_MANIFEST_OVERRIDE:-$UNITS_MANIFEST}" \
+      ${BINARY_BUDGET:+DEVLOOP_ENV_TEST_BINARY_BUDGET="$BINARY_BUDGET"} \
+      ${SUITE_TIMEOUT:+DEVLOOP_ENV_TEST_TIMEOUT="$SUITE_TIMEOUT"} \
       DEVLOOP_TEST=1 \
       DEVLOOP_TMP="${WORK}/devloop-tmp" \
       DEVLOOP_HELPER_SOCKET="${SOCK}" \
@@ -386,6 +404,7 @@ reset_case() {
         FAKE_DC_PROVISION_RC FAKE_DC_PROVISION_OUT FAKE_DC_DEPLOY_RC FAKE_DC_DEPLOY_OUT \
         FAKE_PROM_READY FAKE_LOKI_READY \
         ENVCMD CI_FLAG SUITE_SEL FMT_CHECK_ONLY BROWSER_CMD FP_JSON PW_DIR \
+        ENV_TESTS_MANIFEST_OVERRIDE BINARY_BUDGET SUITE_TIMEOUT \
         FAKE_PROVISION_RC FAKE_PROVISION_TOKEN FAKE_PROVISION_SLEEP FAKE_PROBE_CODE \
         FAKE_AC_READY FAKE_SUITE_RC PORTS_JSON_OVERRIDE SETUP_SH_OVERRIDE \
         ORG_PROBE_OVERRIDE PROVISION_TIMEOUT \
@@ -738,21 +757,102 @@ assert_exit   "phase2-fail-exit1"  1 "$RC"
 assert_status "phase2-fail-status" "STATUS=FAIL REASON=env-tests-failed" "$(cat "$OUT")"
 reset_case
 
-# === Phase 2 rc 124 (the suite's own `timeout`) → SAME FAIL lane, plus a named budget line ===
-reset_case
-TIMEOUT_SUITE="${WORK}/timeout-suite.sh"
-printf '#!/usr/bin/env bash\nexit 124\n' > "$TIMEOUT_SUITE"
-chmod +x "$TIMEOUT_SUITE"
-SOCK="$PRESENT_SOCK"; export ENVCMD="$TIMEOUT_SUITE"
+# === Phase 2 runs ONE BINARY AT A TIME, each under one per-binary budget =======================
+# The hermetic three-binary crate (fake_env_tests_crate, above) and a fake `cargo test` that
+# records the selector it was handed, sleeps for one named binary and exits 1 for another.
+UNIT_CALLS="${WORK}/unit.calls"
+unit_stub() {  # $1 = slow unit ('' = none)  $2 = red unit ('' = none) -> prints the stub path
+  local stub="${WORK}/unit-stub-${1:-none}-${2:-none}.sh"
+  cat > "$stub" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${UNIT_CALLS}"
+if [[ -n "$1" && "\$*" == "--test $1" ]]; then sleep 20; fi
+if [[ -n "$2" && "\$*" == "--test $2" ]]; then exit 1; fi
+exit 0
+EOF
+  chmod +x "$stub"; printf '%s' "$stub"
+}
+
+# (a) all green: built once FIRST, then lib, every test target cargo reports (incl. the
+#     directory target 02_c) in order, doc — and a per-binary DURATION line for each.
+reset_case; rm -f "$UNIT_CALLS"
+SOCK="$PRESENT_SOCK"; ENVCMD="$(unit_stub "" "")"; export ENVCMD
 run_layer7 "$OUT" "$ERR"
-assert_exit   "phase2-timeout-exit1"   1 "$RC"
-assert_status "phase2-timeout-status"  "STATUS=FAIL REASON=env-tests-failed" "$(cat "$OUT")"
-assert_status "phase2-timeout-budget-line" "hit DEVLOOP_ENV_TEST_TIMEOUT=" "$(cat "$ERR")"
-reset_case
-# ... and an ordinary non-zero does NOT claim a budget overrun.
-SOCK="$PRESENT_SOCK"; export ENVCMD="false"
+assert_exit   "units-ok-exit0"   0 "$RC"
+assert_status "units-ok-status"  "STATUS=OK REASON=env-tests-passed" "$(cat "$OUT")"
+assert_rc "units-ok-order" 0 "$([[ "$(tr '\n' '|' < "$UNIT_CALLS")" == "--no-run|--lib|--test 00_a|--test 01_b|--test 02_c|--doc|" ]] && echo 0 || echo "1 ($(tr '\n' '|' < "$UNIT_CALLS"))")"
+assert_status "units-ok-duration-line" "STEP=env-test:01_b DURATION=" "$(cat "$ERR")"
+
+# (b) one binary over the budget: KILLED at the budget, named, its own FAIL reason — and the
+#     binaries after it still run.
+reset_case; rm -f "$UNIT_CALLS"
+SOCK="$PRESENT_SOCK"; ENVCMD="$(unit_stub 01_b "")"; export ENVCMD BINARY_BUDGET=1
+t0=$SECONDS; run_layer7 "$OUT" "$ERR"; took=$(( SECONDS - t0 ))
+assert_exit   "budget-exit1"   1 "$RC"
+assert_status "budget-status"  "STATUS=FAIL REASON=env-test-budget-exceeded" "$(cat "$OUT")"
+assert_absent "budget-one-status-line" "REASON=env-tests-" "$(cat "$OUT")"
+assert_status "budget-names-the-var"    "DEVLOOP_ENV_TEST_BINARY_BUDGET=1s" "$(cat "$ERR")"
+assert_status "budget-names-the-binary" "  - 01_b" "$(cat "$ERR")"
+assert_status "budget-later-binaries-still-run" "--test 02_c" "$(cat "$UNIT_CALLS")"
+assert_absent "budget-not-a-suite-timeout" "hit DEVLOOP_ENV_TEST_TIMEOUT=" "$(cat "$ERR")"
+assert_rc "budget-killed-not-waited-out" 0 "$(( took < 15 ? 0 : 1 ))"
+
+# (c) one red binary: the ordinary FAIL reason, named, later binaries still run (the
+#     no-fail-fast ruling), and no budget claim.
+reset_case; rm -f "$UNIT_CALLS"
+SOCK="$PRESENT_SOCK"; ENVCMD="$(unit_stub "" 00_a)"; export ENVCMD
 run_layer7 "$OUT" "$ERR"
-assert_absent "phase2-nontimeout-no-budget-line" "hit DEVLOOP_ENV_TEST_TIMEOUT=" "$(cat "$ERR")"
+assert_exit   "red-unit-exit1"  1 "$RC"
+assert_status "red-unit-status" "STATUS=FAIL REASON=env-tests-failed" "$(cat "$OUT")"
+assert_status "red-unit-named"  "  - 00_a (rc 1)" "$(cat "$ERR")"
+assert_status "red-unit-later-binaries-still-run" "--doc" "$(cat "$UNIT_CALLS")"
+assert_absent "red-unit-no-budget-claim" "DEVLOOP_ENV_TEST_BINARY_BUDGET" "$(cat "$ERR")"
+assert_absent "red-unit-no-suite-timeout-claim" "hit DEVLOOP_ENV_TEST_TIMEOUT=" "$(cat "$ERR")"
+
+# (d) the SUITE budget still bounds the sum: a binary killed by the clamped limit and every
+#     binary that never started are named; the ordinary FAIL reason, plus the suite line.
+reset_case; rm -f "$UNIT_CALLS"
+# Deterministic: the units before 01_b are instant stubs (far inside 6s), and 01_b sleeps 20s.
+SOCK="$PRESENT_SOCK"; ENVCMD="$(unit_stub 01_b "")"; export ENVCMD SUITE_TIMEOUT=6
+run_layer7 "$OUT" "$ERR"
+assert_exit   "suite-timeout-exit1"   1 "$RC"
+assert_status "suite-timeout-status"  "STATUS=FAIL REASON=env-tests-failed" "$(cat "$OUT")"
+assert_status "suite-timeout-line"    "hit DEVLOOP_ENV_TEST_TIMEOUT=6s" "$(cat "$ERR")"
+assert_status "suite-timeout-names-killed" "  - 01_b (killed mid-run)" "$(cat "$ERR")"
+assert_status "suite-timeout-names-not-run" "  - 02_c" "$(cat "$ERR")"
+assert_absent "suite-timeout-later-not-run" "--test 02_c" "$(cat "$UNIT_CALLS")"
+
+# (e) a crate with no test targets, or one cargo cannot read, is a FAIL — never a green suite
+#     that ran nothing.
+reset_case; rm -f "$UNIT_CALLS"; fake_env_tests_crate "${WORK}/env-tests-empty"
+SOCK="$PRESENT_SOCK"; ENVCMD="$(unit_stub "" "")"; export ENVCMD ENV_TESTS_MANIFEST_OVERRIDE="${WORK}/env-tests-empty/Cargo.toml"
+run_layer7 "$OUT" "$ERR"
+assert_exit   "no-units-exit1"  1 "$RC"
+assert_status "no-units-status" "STATUS=FAIL REASON=env-tests-failed" "$(cat "$OUT")"
+assert_status "no-units-loud"   "no env-test test targets" "$(cat "$ERR")"
+reset_case; rm -f "$UNIT_CALLS"
+SOCK="$PRESENT_SOCK"; ENVCMD="$(unit_stub "" "")"; export ENVCMD ENV_TESTS_MANIFEST_OVERRIDE="${WORK}/no-such-crate/Cargo.toml"
+run_layer7 "$OUT" "$ERR"
+assert_exit   "unlistable-exit1"  1 "$RC"
+assert_status "unlistable-status" "STATUS=FAIL REASON=env-tests-failed" "$(cat "$OUT")"
+assert_status "unlistable-loud"   "could not list the env-test targets" "$(cat "$ERR")"
+assert_rc "unlistable-ran-nothing" 0 "$([[ -s "$UNIT_CALLS" ]] && echo 1 || echo 0)"
+
+# (f) a budget that is not a positive integer is refused BEFORE any cluster work (operator
+#     lane): a unit suffix would die in arithmetic mid-suite, and 0 means "no limit" to timeout.
+for bad in 30m 0; do
+  reset_case; rm -f "$UNIT_CALLS"
+  SOCK="$PRESENT_SOCK"; ENVCMD="$(unit_stub "" "")"; export ENVCMD BINARY_BUDGET="$bad"
+  run_layer7 "$OUT" "$ERR"
+  assert_exit   "bad-binary-budget-${bad}-exit2"  2 "$RC"
+  assert_status "bad-binary-budget-${bad}-status" "STATUS=PRECONDITION_FAILURE REASON=env-test-budget-invalid" "$(cat "$OUT")"
+  assert_status "bad-binary-budget-${bad}-names-var" "DEVLOOP_ENV_TEST_BINARY_BUDGET=${bad}" "$(cat "$ERR")"
+  reset_case; rm -f "$UNIT_CALLS"
+  SOCK="$PRESENT_SOCK"; ENVCMD="$(unit_stub "" "")"; export ENVCMD SUITE_TIMEOUT="$bad"
+  run_layer7 "$OUT" "$ERR"
+  assert_status "bad-suite-timeout-${bad}-status" "STATUS=PRECONDITION_FAILURE REASON=env-test-budget-invalid" "$(cat "$OUT")"
+  assert_rc "bad-suite-timeout-${bad}-ran-nothing" 0 "$([[ -s "$UNIT_CALLS" ]] && echo 1 || echo 0)"
+done
 reset_case
 
 # === LOAD-BEARING: a test FAIL whose output contains infra words STILL FAILs ===
@@ -1034,6 +1134,12 @@ done
 DIFFREPO="${WORK}/diffrepo"; GITSTUB="${WORK}/gitstub"
 rm -rf "$DIFFREPO" "$GITSTUB"; mkdir -p "$DIFFREPO" "$GITSTUB"
 cp -r "${REPO_ROOT}/scripts" "$DIFFREPO/"
+fake_env_tests_crate "${DIFFREPO}/crates/env-tests" 00_probe
+# layer7.sh asks cargo for the env-test targets from inside this scratch repo, and the rustup
+# cargo proxy picks its toolchain from the tree's pin — carry the pin over.
+for f in rust-toolchain.toml rust-toolchain; do
+  if [[ -f "${REPO_ROOT}/${f}" ]]; then cp "${REPO_ROOT}/${f}" "$DIFFREPO/"; fi
+done
 REAL_GIT="$(command -v git)"
 cat > "${GITSTUB}/git" <<EOF
 #!/usr/bin/env bash
@@ -1731,8 +1837,10 @@ fi
 # ONE place pins it for every layer's test runner: a run that stops at the first red hides every
 # later failure, so a fix-and-rerun loop pays one full run PER failure. (layer-all.sh's
 # cross-LAYER interactive fail-fast is a different, intentional mechanism and is not covered.)
-#   - cargo (Rust L4 doctests + L7 env-tests): cargo test STOPS at the first failing test
-#     binary by default, so both invocations must carry --no-fail-fast.
+#   - cargo (Rust L4 doctests): cargo test STOPS at the first failing test binary by
+#     default, so the invocation must carry --no-fail-fast.
+#   - L7 env-tests: layer7.sh runs one binary per cargo invocation and its loop never stops
+#     early — pinned by BEHAVIOUR above (red-unit-/budget-later-binaries-still-run).
 #   - cargo-nextest (Rust L4): fail-fast by default too; the ONE home of its policy is the
 #     `layer4` profile in .config/nextest.toml, which must say `fail-fast = false`, and the
 #     L4 invocation must select that profile.
@@ -1750,7 +1858,7 @@ assert_status "no-fail-fast-nextest-layer4-profile" 'fail-fast = false' "$(code_
 # the runner policy, and no `--retries` may be added at the call site.
 assert_status "zero-retries-nextest-layer4-profile" 'retries = 0' "$(code_of "$NEXTEST_TOML" | sed -n '/^\[profile\.layer4\]/,/^\[/p')"
 assert_rc "zero-retries-no-cli-override" 0 "$(code_of "$RUST_TEST_SH" | grep -qE -- '--retries|NEXTEST_RETRIES' && echo 1 || echo 0)"
-assert_status "no-fail-fast-env-tests-l7" 'env_test_cmd=(cargo test --no-fail-fast -p env-tests' "$(code_of "$LAYER7")"
+assert_status "env-tests-l7-real-command" 'base=(cargo test -p env-tests --features all)' "$(code_of "$LAYER7")"
 # Non-vacuous: each file actually carries the runner being pinned.
 assert_status "runner-present-ts-l4" 'nx run-many -t test:unit' "$(code_of "$TS_TEST_SH")"
 assert_status "runner-present-pw-l7" 'defineConfig' "$(code_of "$PW_CONFIG")"
@@ -1922,7 +2030,8 @@ assert_status "sel-token-derived"           'emit_status OK "subset-${__LAYER7_S
 assert_absent "sel-no-private-suite-list"   'LAYER7_SUITES=(' "$(code_of "$LAYER7")"
 
 # === Per-suite wall-clock defaults: ONE home, one pinned restatement ==========================
-# scripts/layer7.sh owns DEVLOOP_ENV_TEST_TIMEOUT / DEVLOOP_BROWSER_E2E_TIMEOUT defaults; the
+# scripts/layer7.sh owns DEVLOOP_ENV_TEST_TIMEOUT / DEVLOOP_ENV_TEST_BINARY_BUDGET /
+# DEVLOOP_BROWSER_E2E_TIMEOUT defaults; the
 # devloop-validation runbook (§6.7) restates them for operators. Drift guard: the restatement
 # must name exactly the script's values (a raised budget with a stale runbook misleads triage).
 RUNBOOK_DV="${REPO_ROOT}/docs/runbooks/devloop-validation.md"
@@ -1931,6 +2040,9 @@ browser_default="$(code_of "$LAYER7" | sed -nE 's/^BROWSER_E2E_TIMEOUT="\$\{DEVL
 # Non-vacuous: both defaults were actually extracted.
 assert_rc "env-test-timeout-default-extracted" 1 "$([[ "$env_test_default" =~ ^[0-9]+$ ]] && echo 1 || echo 0)"
 assert_rc "browser-timeout-default-extracted" 1 "$([[ "$browser_default" =~ ^[0-9]+$ ]] && echo 1 || echo 0)"
+binary_budget_default="$(code_of "$LAYER7" | sed -nE 's/^ENV_TEST_BINARY_BUDGET="\$\{DEVLOOP_ENV_TEST_BINARY_BUDGET:-([0-9]+)\}"$/\1/p')"
+assert_rc "env-test-binary-budget-default-extracted" 1 "$([[ "$binary_budget_default" =~ ^[0-9]+$ ]] && echo 1 || echo 0)"
+assert_status "runbook-env-test-binary-budget-default" "\`DEVLOOP_ENV_TEST_BINARY_BUDGET\` default ${binary_budget_default}s" "$(cat "$RUNBOOK_DV")"
 assert_status "runbook-env-test-timeout-default" "\`DEVLOOP_ENV_TEST_TIMEOUT\` default ${env_test_default}s" "$(cat "$RUNBOOK_DV")"
 assert_status "runbook-browser-timeout-default" "\`DEVLOOP_BROWSER_E2E_TIMEOUT\` default ${browser_default}s" "$(cat "$RUNBOOK_DV")"
 

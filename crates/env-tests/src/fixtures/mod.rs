@@ -23,6 +23,7 @@ pub mod mh_grpc;
 pub mod mh_pool;
 pub mod owned_placement;
 pub mod participant;
+pub mod resilience_legs;
 pub mod video;
 
 pub use auth_client::AuthClient;
