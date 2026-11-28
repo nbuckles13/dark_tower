@@ -20,7 +20,11 @@
 //! (b) LATE SUBSCRIBER: C's video edge is installed while A is mid-group — C's
 //!     first frame on every stream is a group start (never mid-group);
 //! (c) SERVER VIDEO MUTE: A's video DROP_AT_INGRESS, the patched publisher
-//!     keeps sending — no video reaches any receiver while A's audio forwards;
+//!     keeps sending and MH stops none of its streams before the group's end;
+//!     A's audio forwards; the mute is then lifted under the SAME publishers —
+//!     no group MH READ while muted ever reaches a receiver, and each
+//!     receiver's first video frame is a group START (never the middle of the
+//!     group that was open when the mute lifted);
 //! (d) TRANSPORT MISMATCH: A labels its uni streams with the AUDIO (DATAGRAM)
 //!     send id — MH stops A's own streams (STOP_SENDING) and nothing lands;
 //! (e) PAUSED: A's video PAUSED (client mute) still forwards;
@@ -53,8 +57,39 @@
 //! connection received, and the reset is what B's own streams report (that MH
 //! counted it as `subscriber_backlog` is proven in-process:
 //! `crates/mh-service/tests/media_stream_abandonment_integration.rs`).
-//! Phase (c) still orders on a pinned pod counter (pending a ruling). The
-//! story-2 audio suites are untouched by this file.
+//! Phase (c) reads no counter either, and BOTH ends of its absence are
+//! ordered by what this test's own connections observe, never by elapsed time.
+//!
+//! * Start — which groups were muted. MH reads each uni stream in its own
+//!   task, so nothing A sends afterwards (audio, a later stream) orders
+//!   against MH's read of a muted group's start, and a FIN's acknowledgement
+//!   is only transport receipt. The muted publishers therefore end each group
+//!   with [`GroupEnd::ReadProof`]: one frame of a different label, at which MH
+//!   — reading the stream in order — stops it. That STOP_SENDING, on A's own
+//!   stream, proves MH read every frame of that group before it, the group
+//!   start included; and the mute is lifted only after it, so each such group
+//!   was read UNDER the mute. Those are the groups that must not arrive. (It
+//!   is also the in-env evidence that MH kept READING a muted stream: a stream
+//!   MH had stopped or abandoned earlier reports a stop before its label
+//!   change, which is asserted absent.)
+//! * The BOUNDARY group — the one still open when the mute lifts — is
+//!   deliberately NOT in that set: nothing A can observe says whether MH read
+//!   its start before or after the unmute applied, and both are correct MH
+//!   behaviour (dropped; or forwarded from its start). What is asserted about
+//!   it is the part that holds either way: a receiver's first frame after the
+//!   unmute is a group START, never that group's middle.
+//! * End — the same publishers keep sending across the unmute, and every
+//!   receiver must end the last group they sent after it. Everything a
+//!   receiver reported from the mute to that stream end is checked.
+//!
+//! So (c) claims: no group MH read in full while muted is delivered, and
+//! delivery resumes at a group start. That each muted frame was COUNTED
+//! `server_muted` is proven in-process:
+//! `crates/mh-service/tests/media_stream_forward_integration.rs::stream_path_attribution_rows`
+//! (the uni-stream path: `server_muted` per frame, the stream kept reading,
+//! the lifted mute resuming at the next group start) and
+//! `media_attribution_integration.rs::a_relabelled_frame_while_video_is_server_muted_reaches_audio_slots_only`.
+//! The story-2 audio suites are untouched by this file.
 //!
 //! No wall-clock pass condition anywhere: every bound below is a FAILURE
 //! bound or a send cadence.
@@ -73,12 +108,13 @@ use env_tests::fixtures::injection::{
     self, assert_mc_programmed_a_carrying_pod, injectable_handlers, install_all, Injection,
 };
 use env_tests::fixtures::media::{audio_datagram, AUDIO_SEND_ID, VIDEO_SEND_ID};
-use env_tests::fixtures::metrics::{gauge_by_pods, reason_promql};
+use env_tests::fixtures::metrics::gauge_by_pods;
 use env_tests::fixtures::mh_grpc::{self, ReleaseOnDrop};
 use env_tests::fixtures::participant::{self, open_sessions, AUDIO};
 use env_tests::fixtures::video::{
-    GroupStartSource, PublisherEvent, PublisherMode, ReceivedStream, StreamEnd, SubscriberEvent,
-    UplinkLabel, VideoPublisher, VideoPublisherConfig, VideoSubscriber, VideoTransport,
+    GroupEnd, GroupStartSource, PublisherEvent, PublisherMode, ReceivedStream, StreamEnd,
+    SubscriberEvent, UplinkLabel, VideoPublisher, VideoPublisherConfig, VideoSubscriber,
+    VideoTransport,
 };
 use env_tests::fixtures::{AuthClient, GcClient, PrometheusClient};
 use proto_gen::dark_tower::internal::v1::SourceDisposition;
@@ -101,9 +137,8 @@ const CONTROL_TICKS: u32 = 40;
 /// Failure bounds only — never pass conditions.
 const PHASE_DEADLINE: Duration = Duration::from_secs(60);
 /// How long a subscriber's event channel must stay empty for a drain to end.
-/// A drain BOUND, never a pass condition: the (c) absence is ordered by a
-/// pinned counter first, and (d) concludes no absence from a drain at all (its
-/// bound is the control run every receiver must end).
+/// A drain BOUND, never a pass condition: (c) and (d) conclude no absence from
+/// a drain (each is bounded by a later run every receiver must end).
 const QUIET: Duration = Duration::from_millis(500);
 /// The most one [`drain`] call reads before returning to its caller's
 /// deadline check (a drain bound, never a pass condition).
@@ -157,6 +192,67 @@ async fn until_streams(
         );
         seen.extend(drain(sub).await);
     }
+}
+
+/// Wait until `sub` has reported the END of the stream carrying group `gop`
+/// (a stream whose first frame carries that GoP counter), accumulating every
+/// event; the deadline is a FAILURE. A traffic bound: everything `sub`
+/// reported before that end is in `seen`.
+async fn until_group_ended(
+    phase: &str,
+    who: &str,
+    sub: &mut VideoSubscriber,
+    seen: &mut Vec<SubscriberEvent>,
+    gop: u32,
+) {
+    let deadline = Instant::now() + PHASE_DEADLINE;
+    while !ended(seen)
+        .iter()
+        .any(|s| s.frames.first().map(|f| f.gop_counter) == Some(gop))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "VIDEO-NOT-OBSERVED: {phase}: {who} did not end the stream of the group the \
+             publisher sent last within {PHASE_DEADLINE:?} ({} stream(s) ended).",
+            ended(seen).len()
+        );
+        seen.extend(drain(sub).await);
+    }
+}
+
+/// The GoP counters of the groups `publisher` has started, in order.
+fn groups_started(publisher: &VideoPublisher<wtransport::Connection>) -> Vec<u32> {
+    publisher
+        .events()
+        .iter()
+        .filter_map(|e| match e {
+            PublisherEvent::GroupStart { gop_counter, .. } => Some(*gop_counter),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Drive every publisher concurrently for `ticks` and hand them back with
+/// their group streams still OPEN (phase (c) keeps ONE publisher per
+/// connection across the unmute, so its GoP counter never restarts).
+async fn run_all(
+    publishers: Vec<VideoPublisher<wtransport::Connection>>,
+    ticks: u32,
+) -> Vec<VideoPublisher<wtransport::Connection>> {
+    let tasks: Vec<_> = publishers
+        .into_iter()
+        .map(|mut publisher| {
+            tokio::spawn(async move {
+                publisher.run(ticks).await;
+                publisher
+            })
+        })
+        .collect();
+    let mut out = Vec::new();
+    for t in tasks {
+        out.push(t.await.expect("a publisher task panicked"));
+    }
+    out
 }
 
 /// Ticks per backlog-row group.
@@ -360,7 +456,6 @@ async fn a_audio_slots(conn: &wtransport::Connection, floor: u32) -> (usize, BTr
 }
 
 #[tokio::test]
-#[serial_test::serial(mh_notifications)]
 #[allow(clippy::too_many_lines)]
 async fn test_stream_per_group_video_forwarding() {
     let cluster = ClusterConnection::new()
@@ -396,12 +491,7 @@ async fn test_stream_per_group_video_forwarding() {
     }
     let slot = |i: usize, from: u32| ps[i].slot_for(from, AUDIO);
 
-    let handlers = injectable_handlers(
-        &prom,
-        env_tests::fixtures::metrics::BASELINE_SETTLE_BOUND,
-        &ps[0],
-    )
-    .await;
+    let handlers = injectable_handlers(&ps[0]).await;
     let token = mh_grpc::mc_service_token(&cluster.ac_base_url).await;
     let cleanup = ReleaseOnDrop::new(token.clone());
     let mut injections = Vec::new();
@@ -556,10 +646,12 @@ async fn test_stream_per_group_video_forwarding() {
         sources(SourceDisposition::Forward),
     )
     .await;
-    late.await.expect("publisher task");
+    let late = late.await.expect("publisher task");
+    // C's video events of the (b) run, per pod (C had no video edge before).
+    let mut c_seen_b: Vec<Vec<SubscriberEvent>> = vec![Vec::new(), Vec::new()];
     for (pod, sub) in c_subs.iter_mut().enumerate() {
-        let mut seen = Vec::new();
-        until_streams("VIDEO (b) LATE", "C", sub, &mut seen, 1).await;
+        let seen = &mut c_seen_b[pod];
+        until_streams("VIDEO (b) LATE", "C", sub, seen, 1).await;
         let first = seen.iter().find_map(|e| match e {
             SubscriberEvent::Frame {
                 first_in_stream,
@@ -582,16 +674,25 @@ async fn test_stream_per_group_video_forwarding() {
             "VIDEO (b): C (pod {pod}) received nothing of the group A was inside when C's edge \
              went in — it starts at a LATER group"
         );
-        assert_clean_streams("VIDEO (b) LATE", "C", &ended(&seen), a, C_VIDEO_SLOT);
+        assert_clean_streams("VIDEO (b) LATE", "C", &ended(seen), a, C_VIDEO_SLOT);
     }
-    for (sub, seen) in b_subs.iter_mut().zip(b_seen.iter_mut()) {
-        seen.extend(drain(sub).await);
+    // Everything of the (b) run is consumed BEFORE (c), by traffic: each
+    // receiver has ended the last group that run sent (its publishers have
+    // finished). A (b) frame left unread would carry a low GoP counter and
+    // FAIL (c)'s muted-range check — never pass it.
+    for (pod, publisher) in late.iter().enumerate() {
+        let last = *groups_started(publisher)
+            .last()
+            .expect("VIDEO (b): the publisher started a group");
+        let (b_rest, c_rest) = (&mut b_seen[pod], &mut c_seen_b[pod]);
+        b_rest.clear(); // (a)'s streams: only the (b) run's are awaited here
+        until_group_ended("VIDEO (b) LATE", "B", &mut b_subs[pod], b_rest, last).await;
+        until_group_ended("VIDEO (b) LATE", "C", &mut c_subs[pod], c_rest, last).await;
     }
 
     eprintln!("[38] phase (c) MUTE: start");
-    // (c) SERVER VIDEO MUTE: the patched publisher keeps sending; nothing
-    // reaches a video slot while A's audio forwards.
-    let muted_base = injection::baselines(&prom, &reason_promql("server_muted")).await;
+    // (c) SERVER VIDEO MUTE, then unmute, under ONE publisher per connection
+    // (the GoP counter runs on across the unmute). Module doc "Evidence".
     install_all(
         &mut injections,
         2,
@@ -599,38 +700,56 @@ async fn test_stream_per_group_video_forwarding() {
         sources(SourceDisposition::DropAtIngress),
     )
     .await;
-    let (_, last) = tokio::join!(
-        publish(
-            a,
-            &a_conns,
-            |c| VideoPublisherConfig {
-                mode: PublisherMode::KeepSendingWhileMuted,
-                ..c
-            },
-            PHASE_TICKS
-        ),
-        send_a_audio(&a_conns, SEQ_A + 10_000, 50)
-    );
-    // Ordering evidence FIRST: every video frame A sent was ingested and
-    // dropped on each pod.
-    injection::assert_rise(
-        &prom,
-        &handlers,
-        &reason_promql("server_muted"),
-        &muted_base,
-        PHASE_TICKS,
-        "VIDEO (c) SERVER_MUTED",
-    )
-    .await;
-    for sub in b_subs.iter_mut().chain(c_subs.iter_mut()) {
-        let events = drain(sub).await;
+    let muted_publishers: Vec<VideoPublisher<wtransport::Connection>> = a_conns
+        .iter()
+        .map(|conn| {
+            VideoPublisher::new(
+                conn.clone(),
+                VideoPublisherConfig {
+                    mode: PublisherMode::KeepSendingWhileMuted,
+                    group_start: GroupStartSource::Periodic(GROUP_INTERVAL),
+                    frame_interval: FRAME_INTERVAL,
+                    // Each muted group ends on a label change MH must stop it
+                    // at, having read all of it (module doc "Evidence").
+                    group_end: GroupEnd::ReadProof,
+                    ..VideoPublisherConfig::new(a)
+                },
+            )
+        })
+        .collect();
+    let mut publishers = run_all(muted_publishers, PHASE_TICKS).await;
+    // The muted range, per pod: the groups MH provably READ under the mute
+    // (its stop at each one's label change, on A's own stream). The group
+    // still open here — the boundary group — is not among them.
+    let muted: Vec<Vec<u32>> = publishers
+        .iter()
+        .map(|p| p.groups_read_by_peer().to_vec())
+        .collect();
+    for (pod, publisher) in publishers.iter().enumerate() {
+        let started = groups_started(publisher);
+        let (_, stops) = groups_and_stops(publisher);
+        assert_eq!(
+            stops, 0,
+            "VIDEO (c): MH stopped a server-muted publisher's stream (pod {pod}) BEFORE its \
+             group's closing label change; a muted stream is kept open and read, so a lifted \
+             mute resumes"
+        );
+        let (_boundary, ended) = started.split_last().expect("the publisher ran");
         assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e, SubscriberEvent::Frame { .. })),
-            "VIDEO (c): a video frame reached a receiver while A's video is DROP_AT_INGRESS"
+            !ended.is_empty(),
+            "VIDEO (c): positive control — A (pod {pod}) ended no group while muted; an absence \
+             with nothing sent would prove nothing"
+        );
+        assert_eq!(
+            muted[pod], ended,
+            "VIDEO (c): MH read (and stopped at the closing label change of) every group A \
+             ended while muted (pod {pod})"
         );
     }
+    // A's audio, sent still under the mute: it forwards while the video does
+    // not. (It orders nothing: the muted range above is already fixed by MH's
+    // own stops.)
+    send_a_audio(&a_conns, SEQ_A + 10_000, 50).await;
     for conn in b_conns.iter().chain(c_conns.iter()) {
         let (n, _) = a_audio_slots(conn, SEQ_A + 10_000).await;
         assert!(
@@ -638,13 +757,75 @@ async fn test_stream_per_group_video_forwarding() {
             "VIDEO (c): A's audio still forwards while its video is muted"
         );
     }
-    let _ = last;
+    // UNMUTE (the synchronous echo proves each pod applied it), then the SAME
+    // publishers send on: the boundary group's stream is still open, and the
+    // cadence starts new groups, which forward. Groups end on a FIN from here.
+    install_all(
+        &mut injections,
+        3,
+        edges(true),
+        sources(SourceDisposition::Forward),
+    )
+    .await;
+    for publisher in &mut publishers {
+        publisher.set_group_end(GroupEnd::Fin);
+    }
+    let mut publishers = run_all(publishers, CONTROL_TICKS).await;
+    for publisher in &mut publishers {
+        publisher.finish().await;
+    }
+    for (pod, publisher) in publishers.iter().enumerate() {
+        let newest_muted = *muted[pod].last().expect("checked above");
+        let boundary = newest_muted + 1;
+        let last = *groups_started(publisher).last().expect("checked above");
+        assert!(
+            last > boundary,
+            "VIDEO (c): A (pod {pod}) started no group after the unmute, so nothing bounds the \
+             absence"
+        );
+        for (who, sub, slot_id) in [
+            ("B", &mut b_subs[pod], B_VIDEO_SLOT),
+            ("C", &mut c_subs[pod], C_VIDEO_SLOT),
+        ] {
+            // THE BOUND: the last group A sent after the unmute, ended at this
+            // receiver. `seen` is everything it reported since the mute.
+            let mut seen = Vec::new();
+            until_group_ended("VIDEO (c) UNMUTE", who, sub, &mut seen, last).await;
+            let frames: Vec<(bool, &env_tests::fixtures::video::ReceivedFrame)> = seen
+                .iter()
+                .filter_map(|e| match e {
+                    SubscriberEvent::Frame {
+                        first_in_stream,
+                        frame,
+                        ..
+                    } => Some((*first_in_stream, frame)),
+                    _ => None,
+                })
+                .collect();
+            for (_, frame) in &frames {
+                assert!(
+                    frame.gop_counter > newest_muted,
+                    "VIDEO (c): {who} (pod {pod}) received a frame of a group MH had read to its \
+                     end while A's video was DROP_AT_INGRESS — a muted group was delivered"
+                );
+            }
+            let (first_in_stream, first) = frames
+                .first()
+                .expect("the awaited group's stream ended with a frame");
+            assert!(
+                *first_in_stream && first.independently_decodable,
+                "VIDEO (c): {who} (pod {pod})'s first video frame after the unmute is a group \
+                 start — never the middle of the group A was inside when the mute lifted"
+            );
+            assert_clean_streams("VIDEO (c) UNMUTE", who, &ended(&seen), a, slot_id);
+        }
+    }
 
     eprintln!("[38] phase (d) MISMATCH: start");
     // (d) TRANSPORT MISMATCH: uni streams labelled with the DATAGRAM audio id.
     install_all(
         &mut injections,
-        3,
+        4,
         edges(true),
         sources(SourceDisposition::Forward),
     )
@@ -677,7 +858,7 @@ async fn test_stream_per_group_video_forwarding() {
     // (e) PAUSED: client-muted video still forwards.
     install_all(
         &mut injections,
-        4,
+        5,
         edges(true),
         sources(SourceDisposition::Paused),
     )
@@ -698,7 +879,7 @@ async fn test_stream_per_group_video_forwarding() {
     // (f) BACKLOG: B HELD; C normal.
     install_all(
         &mut injections,
-        5,
+        6,
         edges(true),
         sources(SourceDisposition::Forward),
     )

@@ -39,7 +39,6 @@ import {
   latestBusEventsOf,
   setMuteViaUi,
 } from './fixtures.js';
-import { mhAdmissionRejectionsByInstance } from './mcMetrics.js';
 import {
   acceptedProbe,
   expectHearsAtAllLayers,
@@ -83,7 +82,6 @@ test.describe('story 2 S3: server mute, and client structural mute', () => {
     try {
       for (let i = 0; i < 4; i += 1) opened.push(await openMember(browser, i));
       const meetingCode = await bootstrapMeeting(opened[0]!.token, 'E2E S3 server mute');
-      const admissionBaseline = await mhAdmissionRejectionsByInstance();
       const members: JoinedMember[] = [];
       for (const m of opened) members.push(await joinMember(m, meetingCode));
       const [host, b, c, d] = members as [JoinedMember, JoinedMember, JoinedMember, JoinedMember];
@@ -91,7 +89,7 @@ test.describe('story 2 S3: server mute, and client structural mute', () => {
       const receivers = [host, c, d];
 
       // Baseline: every receiver hears B.
-      for (const r of receivers) await expectHearsAtAllLayers(r, b, cohort, admissionBaseline);
+      for (const r of receivers) await expectHearsAtAllLayers(r, b, cohort);
 
       // The host mutes B through the REAL affordance in a real host context (the
       // end-to-end check that the token role hint and MC's authority agree).
@@ -148,7 +146,7 @@ test.describe('story 2 S3: server mute, and client structural mute', () => {
       await clickServerMute(host, b);
       for (const r of receivers) {
         await waitForRosterToken(r, b, 'data-server-muted', 'false');
-        await expectHearsAtAllLayers(r, b, cohort, admissionBaseline);
+        await expectHearsAtAllLayers(r, b, cohort);
       }
       await observeWindow(
         receivers.map((r) => acceptedProbe(r, b, 'advance')),
@@ -174,13 +172,12 @@ test.describe('story 2 S3: server mute, and client structural mute', () => {
     try {
       for (let i = 0; i < 3; i += 1) opened.push(await openMember(browser, i));
       const meetingCode = await bootstrapMeeting(opened[0]!.token, 'E2E client structural mute');
-      const admissionBaseline = await mhAdmissionRejectionsByInstance();
       const members: JoinedMember[] = [];
       for (const m of opened) members.push(await joinMember(m, meetingCode));
       const [host, b, c] = members as [JoinedMember, JoinedMember, JoinedMember];
       const cohort = tonesOf(members);
-      await expectHearsAtAllLayers(host, c, cohort, admissionBaseline);
-      await expectHearsAtAllLayers(b, c, cohort, admissionBaseline);
+      await expectHearsAtAllLayers(host, c, cohort);
+      await expectHearsAtAllLayers(b, c, cohort);
 
       // C mutes ITSELF.
       await expectEgressAdvances(c.page, 'C before mute');
@@ -208,7 +205,7 @@ test.describe('story 2 S3: server mute, and client structural mute', () => {
       await setMuteViaUi(c.page, 'audio', false);
       await expectEgressAdvances(c.page, 'C after unmute');
       await expectIngressAdvances(host.page, 'the host still receiving after C unmuted');
-      for (const r of [host, b]) await expectHearsAtAllLayers(r, c, cohort, admissionBaseline);
+      for (const r of [host, b]) await expectHearsAtAllLayers(r, c, cohort);
 
       // COMPOSE: B client-mutes, the host server-mutes B, B client-UNmutes.
       // B's client mute is lifted, but B STILL does not send: the server mute
@@ -253,13 +250,12 @@ test.describe('story 2 S3: server mute, and client structural mute', () => {
       opened.push(await openMember(browser, 1));
       opened.push(await openMember(browser, 2, { forceHostControls: true }));
       const meetingCode = await bootstrapMeeting(opened[0]!.token, 'E2E non-host refusal');
-      const admissionBaseline = await mhAdmissionRejectionsByInstance();
       const members: JoinedMember[] = [];
       for (const m of opened) members.push(await joinMember(m, meetingCode));
       const [host, b, nonHost] = members as [JoinedMember, JoinedMember, JoinedMember];
       const cohort = tonesOf(members);
-      await expectHearsAtAllLayers(host, b, cohort, admissionBaseline);
-      await expectHearsAtAllLayers(nonHost, b, cohort, admissionBaseline);
+      await expectHearsAtAllLayers(host, b, cohort);
+      await expectHearsAtAllLayers(nonHost, b, cohort);
 
       await clickServerMute(nonHost, b);
       await expect

@@ -359,6 +359,69 @@ describe('every PER-KIND emission carries exactly the five-key set plus its disc
   });
 });
 
+// THE SDK HALF OF THE EXPORT-PIPE CONTRACT (moved down from the browser e2e's
+// Prometheus read-backs, 2026-11-28). Two tiers prove "a client's frame
+// counters reach Prometheus under their names with their kind labels":
+//   (i)  HERE: the SDK emits the sent and received frame counters under these
+//        exact names, with exactly the published kind's two labels, and no
+//        emitter anywhere produces a received series missing a kind label;
+//   (ii) `crates/env-tests/tests/31_gc_telemetry.rs`
+//        (`test_client_frame_counters_keep_their_names_and_kind_labels`): the
+//        pipe GC -> collector -> Prometheus stores those names with those
+//        labels and invents no kind-less one.
+// The names and label values have ONE home, `mediaMetrics.ts`: this test reads
+// them through the real handles and `publishedKindMetricLabels`, and tier (ii)
+// pins its Rust restatement to that file's source
+// (`crates/env-tests/src/fixtures/client_frame_series.rs`).
+describe('the frame counters the export pipe carries (env-tests 31 tier ii)', () => {
+  const SENT = 'dt_client_media_frames_sent_total';
+  const RECEIVED = 'dt_client_media_frames_received_total';
+
+  it.each(['audio', 'video'] as const)(
+    'a published %s stream emits sent and received under their exact names with its two kind labels',
+    (kind) => {
+      const sink = new InMemoryMetricsSink();
+      const metrics = new MediaMetrics(IDENTITY, sink);
+      const handle = metrics[kind];
+      handle.frameSent();
+      handle.frameReceived();
+      const want = publishedKindMetricLabels(kind);
+      expect(
+        sink.getRecordedMetrics().map((r) => ({
+          kind: r.kind,
+          name: r.name,
+          media_kind: r.labels.media_kind,
+          content_kind: r.labels.content_kind,
+        })),
+      ).toEqual([
+        { kind: 'counter', name: SENT, ...want },
+        { kind: 'counter', name: RECEIVED, ...want },
+      ]);
+    },
+  );
+
+  it('no emitter produces a sent or received series missing a kind label', () => {
+    // Every emitter of every handle the SDK can construct: each per-kind
+    // emitter on each labelled wire kind, and each session emitter.
+    const sink = new InMemoryMetricsSink();
+    for (const kind of KINDS) {
+      const handle = new MediaKindMetrics(IDENTITY, kind, sink);
+      for (const [, emit] of PER_KIND_EMITTERS) emit(handle);
+    }
+    const session = new MediaSessionMetrics(IDENTITY, sink);
+    for (const [, emit] of SESSION_EMITTERS) emit(session);
+
+    const frames = sink.getRecordedMetrics().filter((r) => r.name === SENT || r.name === RECEIVED);
+    // Positive control: both names were emitted, once per labelled kind.
+    expect(frames.filter((r) => r.name === SENT)).toHaveLength(KINDS.length);
+    expect(frames.filter((r) => r.name === RECEIVED)).toHaveLength(KINDS.length);
+    for (const record of frames) {
+      expect(MEDIA_KIND_LABEL_VALUES, record.name).toContain(record.labels.media_kind);
+      expect(CONTENT_KIND_LABEL_VALUES, record.name).toContain(record.labels.content_kind);
+    }
+  });
+});
+
 describe('every SESSION-LEVEL emission is kind-free', () => {
   it.each(SESSION_EMITTERS)('%s', (name, emit, discriminator) => {
     const sink = new InMemoryMetricsSink();

@@ -36,10 +36,7 @@
 #     `gc_mh_available` gauge plus the recompute tick). That is a fleet-wide read by nature;
 #     the other suite adding or removing an MH meanwhile moves it.
 #   * THE PER-RUN ORGANIZATION. One Layer-7 run provisions ONE org and hands it to both suites
-#     (Phase 1h). The browser client-series read-backs (e2e/mcMetrics.ts) select on that org's
-#     `org_id`, and the Rust suite posts `dt_client_*` series through the same GC proxy and
-#     collector under the same org (31_gc_telemetry.rs); everything else keyed by org (the
-#     live-meeting cap) is one budget for both.
+#     (Phase 1h), so everything keyed by org (the live-meeting cap) is one budget for both.
 #   * AC's REGISTRATION RATE WINDOW, keyed by source IP, above the org: the browser cohort is
 #     sized against the whole window (e2e/cohort.ts), and the Rust suite registers users from
 #     the same address.
@@ -1675,8 +1672,8 @@ __layer7_main() {
     if [[ -n "${ENV_TEST_PROMETHEUS_URL:-}" ]]; then
       export E2E_PROMETHEUS_URL="$ENV_TEST_PROMETHEUS_URL"
     fi
-    # The MH-replacement legs and join-happy-path prove server-side effects from
-    # per-meeting MC log lines (e2e/mcLoki.ts); unset, they fail loudly.
+    # The MH-replacement legs prove each meeting ended from per-meeting MC log
+    # lines (e2e/mcLoki.ts); unset, they fail loudly.
     if [[ -n "${ENV_TEST_LOKI_URL:-}" ]]; then
       export E2E_LOKI_URL="$ENV_TEST_LOKI_URL"
     fi

@@ -32,14 +32,6 @@
 //! arriving, a connection closing); the bounds are rig bounds for unreliable
 //! datagrams, never performance assertions.
 //!
-//! # The two server-mute fns are serialised
-//!
-//! S3 (audio) and the story-3 VIDEO server mute hold the file-level
-//! [`SERVER_MUTED_PRODUCERS`] lock for their whole bodies. The lock was
-//! introduced to make a per-pod `server_muted` drop-counter delta attributable
-//! to one fn; no counter is read any more, so it proves nothing today. It is
-//! kept only so this file's concurrency (and its edge sum below) is unchanged.
-//!
 //! # What these env-tests do NOT prove
 //!
 //! What MH COUNTED is not observable per entity, so it is proven in-process,
@@ -78,11 +70,11 @@
 //! declares 2 audio + 2 video = 4 (H, P, C declare none); CLIENT VIDEO MUTE: S1
 //! 1 + 1 and S2 1 + 1 = 4 (P declares none).
 //!
-//! S3 and VIDEO SERVER MUTE hold [`SERVER_MUTED_PRODUCERS`], so they never run
-//! together: that serialised group counts as its larger member, max(6, 4) = 6.
-//! Concurrent sum: 6 + 0 + 4 + 4 = 14, within the file budget of 46.
+//! Nothing serialises these fns (each runs in its own meeting and reads only
+//! what its own clients receive), so the concurrent sum is all of them:
+//! 6 + 0 + 4 + 4 + 4 = 18, within the file budget of 46.
 //!
-//! Edge-sum (concurrent Σ P×(N+M)): 14
+//! Edge-sum (concurrent Σ P×(N+M)): 18
 
 #![cfg(feature = "flows")]
 
@@ -164,11 +156,6 @@ const SEQ_MUTED: u32 = 1_000_000;
 const _: () = assert!(SEQ_MUTED >= env_tests::fixtures::media::AUDIO_SEQUENCE_CEILING);
 const SEQ_UNMUTED: u32 = 2_000_000;
 
-/// Held by the two server-mute fns for their whole bodies. Kept only to leave
-/// this file's concurrency unchanged (see the module doc); it no longer
-/// attributes anything.
-static SERVER_MUTED_PRODUCERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// A `ServerMuteRequest` about `target`, per kind: `None` = that kind absent
 /// on the wire, i.e. UNCHANGED (story 3 MC-B). Send only the kind under test.
 fn server_mute(
@@ -207,7 +194,6 @@ fn server_mute(
 /// - Positive control BEFORE the mute: B hears A on B's own slot for A.
 #[tokio::test]
 async fn test_host_server_mute_is_enforced_at_mh_ingress_and_unmute_restores_it() {
-    let _serialised = SERVER_MUTED_PRODUCERS.lock().await;
     let cluster = cluster().await;
     let window = participant::settle_window(&cluster).await;
     let auth = AuthClient::new(&cluster.ac_base_url);
@@ -901,7 +887,6 @@ async fn until_fresh_video_on_slot(
 #[tokio::test]
 async fn test_video_server_mute_withdraws_drops_a_patched_publisher_and_unmute_restores_it() {
     const PHASE: &str = "VIDEO SERVER MUTE";
-    let _serialised = SERVER_MUTED_PRODUCERS.lock().await;
     let cluster = cluster().await;
     let bound = participant::settle_window(&cluster).await + VIEW_MARGIN;
     let auth = AuthClient::new(&cluster.ac_base_url);

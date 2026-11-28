@@ -38,15 +38,12 @@ import {
   waitForJoined,
   waitForParticipantJoined,
   waitForParticipantLeft,
-  watchGcJoins,
   flushTelemetry,
 } from './fixtures.js';
-import { proveMcObservedMediaConnected, resolveMeetingId, scopeStartNs } from './mcLoki.js';
-import { LOG_AGGREGATION_CEILING_MS } from './mhLegRules.js';
 import { waitForLeaveAcknowledged } from './cohortContexts.js';
 
 test.describe('join happy path (R-40/R-44/R-46)', () => {
-  test('token-based join with active/active media (assertions a/b/d/e)', async ({ page }) => {
+  test('token-based join with active/active media (assertions a/b/e)', async ({ page }) => {
     // Shared valid user V (0-registration sign-in; V is registered once per run).
     await page.goto('/');
     await authAsSharedUser(page);
@@ -60,10 +57,6 @@ test.describe('join happy path (R-40/R-44/R-46)', () => {
     // Assertion (e) window opens at THIS context's join action (per-context
     // window — the sign-in/create exchanges above are legitimately outside it).
     const recorder = recordRequests(page.context());
-    // Assertion (d) scope: this page's own GC join (the meeting id) and the
-    // log window, both opened before the join action.
-    const gcJoins = watchGcJoins(page);
-    const sinceNs = scopeStartNs();
 
     // --- Token-based join (NO login step) ---
     await joinAsUser(page, meetingCode);
@@ -81,28 +74,14 @@ test.describe('join happy path (R-40/R-44/R-46)', () => {
     ).toBeGreaterThan(0);
     await waitForAllMediaConnected(page);
 
-    // (d) MC ITSELF recorded this participant as media-connected to every
-    // handler of its set: MC's own per-participant line for THIS meeting and
-    // THIS participant id (Loki), never a fleet counter. That is the
-    // server-observed connectivity MC routes on (MH's connect notifications).
-    // It is NOT the SDK's post-join MediaConnectionUpdate (R-21/R-60): MC
-    // logs nothing per participant for that report, so its arrival is no
-    // longer asserted here — MC's handling of it is
-    // crates/mc-service/tests/media_connection_update_integration.rs, the
-    // SDK's send packages/sdk-core/src/session/__tests__/meeting-session.test.ts.
-    await Promise.all(gcJoins.pending);
-    const meetingId = resolveMeetingId({
-      label: 'happy-path',
-      meetingIds: gcJoins.meetingIds,
-      participantIds: [joined.participantId],
-    });
-    await proveMcObservedMediaConnected(
-      meetingId,
-      joined.participantId,
-      joined.handlerSet.handlers.length,
-      sinceNs,
-      LOG_AGGREGATION_CEILING_MS,
-    );
+    // (No assertion (d).) That MC itself observed this participant's media
+    // connections is not read here (operator ruling, 2026-11-28): MC routes
+    // only between participants it has observed connected, so the multi-party
+    // specs (`multi-party-hear`, `multi-party-see`) already fail if it did not.
+    // The SDK's post-join MediaConnectionUpdate (R-21/R-60) is covered by
+    // crates/mc-service/tests/media_connection_update_integration.rs (MC's
+    // handling) and packages/sdk-core/src/session/__tests__/meeting-session.test.ts
+    // (the SDK's send).
 
     // (e) Token-only invariant (task #58 c-iii), including the telemetry surface:
     // a forced export INSIDE the window, so the scan provably ran over it.

@@ -84,11 +84,13 @@
 //!
 //! # Edge sum (README per-file edge-sum header rule)
 //!
-//! Only the `#[serial(mh_notifications)]` fns declare slots, and that group
-//! runs one at a time, so the concurrent sum is its largest member: S5
-//! 2 + 1 + 1 = 4 (S4 1 + 1 = 2; CHURN 1 + 2 + 1 = 4). Audio only.
+//! Three fns declare slots and nothing serialises them (each runs in its own
+//! meeting and reads only what its own clients receive; the keyed `#[serial]`
+//! they once shared existed to attribute process-wide counters, which nothing
+//! here reads any more), so the concurrent sum is all three: S4 1 + 1 = 2, S5
+//! 2 + 1 + 1 = 4, CHURN 1 + 2 + 1 = 4. Audio only.
 //!
-//! Edge-sum (concurrent Σ P×(N+M)): 4
+//! Edge-sum (concurrent Σ P×(N+M)): 10
 
 #![cfg(feature = "flows")]
 
@@ -96,7 +98,6 @@ use env_tests::cluster::ClusterConnection;
 use env_tests::fixtures::gc_client::{CreateMeetingRequest, GcClient, JoinMeetingResponse};
 use env_tests::fixtures::injection::{
     self, assert_mc_programmed_a_carrying_pod, injectable_handlers, Injection,
-    BASELINE_SETTLE_BOUND,
 };
 use env_tests::fixtures::loki;
 use env_tests::fixtures::mc_session::{self, connect_wt, McSession};
@@ -464,10 +465,6 @@ async fn join_with_registered_mh(
 /// `no_meeting_key` = MC's RegisterMeeting did not land before the token was
 /// issued; `signature_invalid` = the registered key and MC's signing key
 /// disagree.
-// `#[serial]`: one MH-dialling fn of this binary at a time, which is what the
-// header's Edge-sum figure counts. No counter attribution rests on it (the
-// counter tests were deleted 2026-11-28).
-#[serial_test::serial(mh_notifications)]
 #[tokio::test]
 async fn test_mh_accepts_valid_media_dial_token() {
     let cluster = cluster().await;
@@ -514,8 +511,6 @@ async fn test_mh_accepts_valid_media_dial_token() {
 /// On-call: if this passes when MH accepts the token (i.e., this test FAILS
 /// because we never observed a peer-close), suspect that MH's JWT validator
 /// is not enforcing signature verification — security-critical.
-// `#[serial]`: see `test_mh_accepts_valid_media_dial_token`.
-#[serial_test::serial(mh_notifications)]
 #[tokio::test]
 async fn test_mh_rejects_forged_media_dial_token() {
     let cluster = cluster().await;
@@ -552,8 +547,6 @@ async fn test_mh_rejects_forged_media_dial_token() {
 ///
 /// On-call: if this fails (i.e., MH does NOT close the connection), MH may
 /// be allocating per-byte memory before enforcing the size cap — DoS risk.
-// `#[serial]`: see `test_mh_accepts_valid_media_dial_token`.
-#[serial_test::serial(mh_notifications)]
 #[tokio::test]
 async fn test_mh_rejects_oversized_media_dial_token() {
     let cluster = cluster().await;
@@ -600,7 +593,6 @@ async fn test_mh_rejects_oversized_media_dial_token() {
 /// check MH logs for "Connection closed and cleaned up" — or MH -> MC gRPC is
 /// failing (network policy egress :50052, MH's AC token).
 #[tokio::test]
-#[serial_test::serial(mh_notifications)]
 async fn test_mh_disconnect_is_notified_to_mc_for_this_meeting() {
     let cluster = cluster().await;
     // The evidence is MC's log line: fail now without Loki.
@@ -694,8 +686,7 @@ async fn test_mc_trace_continuity_end_to_end() {
 // (R-4, R-5, R-9, R-33; ADR-0036 §7, §9).
 //
 // All three open MH sessions for a real GC -> MC meeting and declare receive
-// slots; they share the `mh_notifications` serial key so the file's
-// concurrent edge sum is its largest member (header "Edge sum").
+// slots, each in its OWN meeting; they run concurrently (header "Edge sum").
 // ============================================================================
 
 /// One marker per participant role, in the datagram payload (MH is keyless:
@@ -765,7 +756,6 @@ fn mc_shaped_edge(subscriber: u32, ordinal: u32, slot: u32, source: u32) -> Egre
 /// one. The host-driven mute through MC's public API is env-test 35's S3,
 /// which does not cover same-generation survival.
 #[tokio::test]
-#[serial_test::serial(mh_notifications)]
 async fn test_server_muted_sender_is_dropped_at_mh_ingress_and_survives_reassert() {
     server_mute_s4().await;
 }
@@ -841,7 +831,7 @@ async fn server_mute_s4() {
     assert_relayed_on_slot("S4 PRE", &pre[&MARK_A], b_slot, MARK_A, "A");
 
     // INJECT on every handler-set MH pod: the same A <-> B edges MC would program, plus A muted.
-    let handlers = injectable_handlers(&prom, BASELINE_SETTLE_BOUND, &ps[0]).await;
+    let handlers = injectable_handlers(&ps[0]).await;
     let token = mh_grpc::mc_service_token(&cluster.ac_base_url).await;
     let cleanup = ReleaseOnDrop::new(token.clone());
     let edges = || {
@@ -989,7 +979,6 @@ async fn server_mute_s4() {
 /// registration without them is rejected (`rejected_transport_inconsistent`),
 /// so any frame relayed here was routed by a declared registration.
 #[tokio::test]
-#[serial_test::serial(mh_notifications)]
 async fn test_two_concurrent_senders_into_one_receiver_are_never_misattributed() {
     let cluster = cluster().await;
     let window = participant::settle_window(cluster).await;
@@ -1060,7 +1049,6 @@ async fn test_two_concurrent_senders_into_one_receiver_are_never_misattributed()
 /// so MC's own view — unchanged. Everyone connects to ONE handler, so all of
 /// MC's edges are there and the injection targets every handler-set MH pod identically.
 #[tokio::test]
-#[serial_test::serial(mh_notifications)]
 async fn test_edge_churn_at_a_new_generation_does_not_stall_unrelated_egress() {
     edge_churn().await;
 }
@@ -1088,7 +1076,7 @@ async fn edge_churn() {
         .await;
 
     let prom = PrometheusClient::new(&cluster.prometheus_base_url);
-    let handlers = injectable_handlers(&prom, BASELINE_SETTLE_BOUND, &ps[0]).await;
+    let handlers = injectable_handlers(&ps[0]).await;
     let token = mh_grpc::mc_service_token(&cluster.ac_base_url).await;
     let cleanup = ReleaseOnDrop::new(token.clone());
     let mut injections = Vec::new();

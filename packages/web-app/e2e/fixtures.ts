@@ -48,9 +48,6 @@ import {
   MC_MAX_VIDEO_RECEIVE_SLOTS_KEY,
   ROTATION_POLL_MARGIN_MS,
 } from './configEnv.js';
-import { formatInstanceMap, recordScrapes, type InstanceCounters } from './instanceCounters.js';
-import { collectorScrapeTimestampByInstance, diagnoseMissingSender } from './mcMetrics.js';
-import { METRICS_SCRAPE_CEILING_MS } from './mhLegRules.js';
 import {
   evaluateSenderLane,
   type BusLaneAnalysis,
@@ -1659,7 +1656,7 @@ export async function expectBuildKnobs(page: Page, label: string): Promise<void>
  * Force a metric export NOW through the E2E bus (the SDK's `flushMetrics`) and
  * wait for it. Rejects `telemetry_not_configured` when telemetry is off — never a
  * silent no-op. Used inside every join-recording window (the credential-scan
- * positive control) and before every client read-back.
+ * positive control).
  */
 export async function flushTelemetry(page: Page): Promise<void> {
   await page.evaluate(async () => {
@@ -1667,45 +1664,6 @@ export async function flushTelemetry(page: Page): Promise<void> {
     if (bus === undefined) throw new Error('E2E bus absent: cannot flush telemetry');
     await bus.flushMetrics();
   });
-}
-
-/** Samples of the collector after a flush before its series are read. */
-const COLLECTOR_SCRAPES_AFTER_FLUSH = 2;
-
-/**
- * {@link flushTelemetry} on every page, then wait until Prometheus has SAMPLED
- * every up collector instance {@link COLLECTOR_SCRAPES_AFTER_FLUSH} times after
- * the last flush resolved (a flush awaits GC's answer, i.e. the collector has
- * accepted the export). The second sample is a whole scrape interval after the
- * first, which covers the collector's batch processor. After this, a client
- * series the export should have produced is stored — so a presence read needs
- * no polling and an ABSENCE read is bounded by something that arrived.
- *
- * The wait reads scrape health only (`timestamp(up)`), never a client series;
- * its bound is a failure bound (two scrape-visibility ceilings).
- */
-export async function flushTelemetryAndAwaitScrape(pages: readonly Page[]): Promise<void> {
-  await Promise.all(pages.map((page) => flushTelemetry(page)));
-  const flushedAtMs = Date.now();
-  const seen = new Map<string, Set<number>>();
-  const boundMs = COLLECTOR_SCRAPES_AFTER_FLUSH * METRICS_SCRAPE_CEILING_MS;
-  const { converged, last } = await pollConverge(
-    async () => {
-      const sampledAt = await collectorScrapeTimestampByInstance();
-      return { sampledAt, scrapes: recordScrapes(seen, sampledAt, flushedAtMs) };
-    },
-    ({ scrapes }) => scrapes >= COLLECTOR_SCRAPES_AFTER_FLUSH,
-    boundMs,
-    () => new Promise((resolveSleep) => setTimeout(resolveSleep, 1_000)),
-  );
-  if (!converged) {
-    throw new Error(
-      `collector-scrape-timeout: Prometheus did not sample the collector ` +
-        `${COLLECTOR_SCRAPES_AFTER_FLUSH} times after the telemetry flush within ${boundMs} ms ` +
-        `(last sample times, s: ${formatInstanceMap(last.sampledAt)}). Triage the collector pod ` +
-        'and its scrape job, not the SDK.',
-    );
-  }
 }
 
 /**
@@ -1781,13 +1739,6 @@ export async function latestReceiveView(page: Page): Promise<{
  */
 export const HEAR_SENDER_TIMEOUT_MS = 30_000;
 
-/** Verdicts meaning "the sender is not reaching this receiver at all". */
-const MISSING_SENDER_VERDICTS: ReadonlySet<ToneVerdict['kind']> = new Set([
-  'not_assigned',
-  'lane_missing',
-  'silent',
-]);
-
 /**
  * Two-sided layer-3 assertion: `receiver` (whose `page` this is) hears `sender`'s
  * tone as the dominant tone of the sender's lane, the sender holds an ACTIVE slot
@@ -1795,24 +1746,18 @@ const MISSING_SENDER_VERDICTS: ReadonlySet<ToneVerdict['kind']> = new Set([
  * own included) is present in that lane. Polls until the verdict is `ok` — the
  * lane needs a full FFT window of decoded audio first — and on timeout fails
  * with the LAST verdict, which names the failure class (not_assigned /
- * lane_missing / not_ready / silent / expected_absent / foreign_present).
- *
- * S1 DIAGNOSTIC: pass `admissionBaseline` — `mhAdmissionRejectionsByInstance()`
- * taken BEFORE the scenario's joins (it cannot be taken after a failure). On a
- * missing-sender verdict the failure then carries `diagnoseMissingSender`'s
- * report (budget rejection / misrouting / unobservable); without one it says
- * the diagnostic was unavailable. The timeout is a liveness bound, never a
- * latency gate.
+ * lane_missing / not_ready / silent / expected_absent / foreign_present) and
+ * carries what the receiver's own page saw (its assignment and lanes). No
+ * server-side counter is read to explain a missing sender: a counter is
+ * process-wide, so it says nothing about this pair. The timeout is a liveness
+ * bound, never a latency gate.
  */
 export async function expectHearsSender(
   page: Page,
   receiver: CohortTone,
   sender: CohortTone,
   cohort: readonly CohortTone[],
-  {
-    timeoutMs = HEAR_SENDER_TIMEOUT_MS,
-    admissionBaseline,
-  }: { timeoutMs?: number; admissionBaseline?: InstanceCounters } = {},
+  { timeoutMs = HEAR_SENDER_TIMEOUT_MS }: { timeoutMs?: number } = {},
 ): Promise<void> {
   // Through the one bus-cadence kernel: a ToneHarnessError / ToneCollisionError
   // from the detector fails AT ONCE, never retried until the bound.
@@ -1826,15 +1771,7 @@ export async function expectHearsSender(
     timeoutMs,
   );
   if (converged) return;
-  let diagnosis = '';
-  if (MISSING_SENDER_VERDICTS.has(last.kind)) {
-    diagnosis =
-      admissionBaseline === undefined
-        ? ' — missing sender; no MH admission baseline was taken, so the S1 diagnostic is ' +
-          'unavailable (pass admissionBaseline from mhAdmissionRejectionsByInstance() before the joins).'
-        : ` — ${(await diagnoseMissingSender(admissionBaseline, `${receiver.label} missing ${sender.label}`)).report}`;
-  }
-  throw new Error(`layer 3 verdict ${last.kind} after ${timeoutMs}ms: ${last.detail}${diagnosis}`);
+  throw new Error(`layer 3 verdict ${last.kind} after ${timeoutMs}ms: ${last.detail}`);
 }
 
 // ============================================================================

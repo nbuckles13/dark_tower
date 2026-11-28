@@ -13,8 +13,7 @@
 // self-announced pattern id.
 //
 // FAILURE DIAGNOSTICS: every assertion helper runs inside
-// `failureDiagnostics.withVideoDiagnostics`, with the MH admission baseline the
-// scenario took BEFORE its first join.
+// `failureDiagnostics.withVideoDiagnostics` (each open page's own bus).
 
 import type { Browser, BrowserContext } from 'playwright/test';
 import { readFileSync } from 'node:fs';
@@ -30,8 +29,6 @@ import {
 import type { CohortMemberPlan } from './cohort.js';
 import { readMcReceiveCaps, serviceConfigEnvPath, type McReceiveCaps } from './configEnv.js';
 import { bootstrapMeeting, handlerUrls, waitForVideoSlotState } from './fixtures.js';
-import type { InstanceCounters } from './instanceCounters.js';
-import { mhAdmissionRejectionsByInstance } from './mcMetrics.js';
 import {
   expectVideoSlots,
   joinBoundSenderId,
@@ -48,7 +45,7 @@ export function mcCaps(): McReceiveCaps {
   return readMcReceiveCaps(readFileSync(path, 'utf8'), path);
 }
 
-/** One video scenario: a meeting, its members, the oracle and the diagnostics baseline. */
+/** One video scenario: a meeting, its members and the oracle. */
 export class VideoScenario {
   readonly oracle: SlotOracle;
   readonly opened: Member[] = [];
@@ -59,7 +56,6 @@ export class VideoScenario {
   private constructor(
     private readonly browser: Browser,
     readonly meetingCode: string,
-    readonly admissionBaseline: InstanceCounters,
     host: Member,
   ) {
     this.caps = mcCaps();
@@ -68,8 +64,8 @@ export class VideoScenario {
   }
 
   /**
-   * Open the HOST (cohort member 0) with its plan, create the meeting with the
-   * host's own token, and take the admission baseline BEFORE any join.
+   * Open the HOST (cohort member 0) with its plan and create the meeting with
+   * the host's own token.
    */
   static async create(
     browser: Browser,
@@ -79,8 +75,7 @@ export class VideoScenario {
   ): Promise<{ scenario: VideoScenario; host: Member }> {
     const host = await openPlanMember(browser, 0, hostPlan, hostLevers);
     const meetingCode = await bootstrapMeeting(host.token, title);
-    const baseline = await mhAdmissionRejectionsByInstance();
-    return { scenario: new VideoScenario(browser, meetingCode, baseline, host), host };
+    return { scenario: new VideoScenario(browser, meetingCode, host), host };
   }
 
   /** Open cohort member `index` with its plan's N / M levers (no join yet). */
@@ -116,7 +111,6 @@ export class VideoScenario {
   ): Promise<PlanMember> {
     const joined = await withVideoDiagnostics(
       `${member.label} joins`,
-      this.admissionBaseline,
       () => this.pages(),
       () => joinPlanMember(member, this.meetingCode, plan, { expectAllHandlers, videoCap }),
     );
@@ -148,17 +142,17 @@ export class VideoScenario {
     return m;
   }
 
-  /** Every open page, for the client-fault section of the diagnostics. */
+  /** Every open page, for the failure diagnostics. */
   pages(): Array<{ label: string; page: Member['page'] }> {
     return this.opened.map((m) => ({ label: m.label, page: m.page }));
   }
 
   /**
-   * Run `fn` with the scenario's failure diagnostics (MH budget / pending /
-   * client fault dumped on failure, original error rethrown).
+   * Run `fn` with the scenario's failure diagnostics (each open page's own
+   * drops and video slots dumped on failure, original error rethrown).
    */
   diagnosed<T>(what: string, fn: () => Promise<T>): Promise<T> {
-    return withVideoDiagnostics(what, this.admissionBaseline, () => this.pages(), fn);
+    return withVideoDiagnostics(what, () => this.pages(), fn);
   }
 
   /**

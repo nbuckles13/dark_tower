@@ -1,27 +1,20 @@
-// Mirror-parity unit test for the per-instance counter-delta decision — the TS
+// Mirror-parity unit test for the per-instance Prometheus result parse — the TS
 // twin of the Rust `crates/env-tests/src/fixtures/metrics.rs` `#[cfg(test)]`
 // cases. Runs in the node tier (`pnpm test:unit` -> `vitest.node.config.ts`,
 // `include: tests/**/*.test.ts`) because `./instanceCounters` is pure and has NO
 // `./env` import, so no E2E environment is needed.
 //
-// The two language families MUST keep identical semantics (single source of
-// truth — the whole point of the counter-delta hardening task); these cases pin
-// that the TS decision behaves like the Rust one:
-//   (a) an old instance present at baseline and GONE at poll, with a NEW
-//       instance above zero -> MUST pass;
-//   (b) all instances present, none increased -> MUST NOT pass;
+// The two language families MUST keep identical semantics; these cases pin
+// that the TS parse behaves like the Rust one:
 //   (c) a non-numeric sample (the analogue of the Rust query error / anomaly)
 //       -> MUST throw loudly, not read as zero;
 //   plus: an empty result -> empty map (legitimately zero, distinct from error).
+// (Cases (a) and (b) pinned the counter-delta decision, deleted with its last
+// reader, the S1 diagnostic.)
 
 import { expect, test } from 'vitest';
 
-import {
-  anyInstanceExceedsBaseline,
-  recordScrapes,
-  resultsToInstanceMap,
-  type PromResultRow,
-} from '../e2e/instanceCounters.js';
+import { resultsToInstanceMap, type PromResultRow } from '../e2e/instanceCounters.js';
 
 const TEST_PROMQL = 'sum by (instance) (mc_participant_mh_status_total{state="connected"})';
 
@@ -29,34 +22,6 @@ const TEST_PROMQL = 'sum by (instance) (mc_participant_mh_status_total{state="co
 function rows(pairs: ReadonlyArray<readonly [string, string]>): PromResultRow[] {
   return pairs.map(([instance, value]) => ({ metric: { instance }, value: [0, value] }));
 }
-
-test('(a) passes when the old instance is gone and a fresh instance is above zero', () => {
-  // Baseline captured before a rollover: only the old pod, at 5.
-  const baseline = resultsToInstanceMap(TEST_PROMQL, rows([['10.0.0.1:8081', '5']]));
-  // After the rollover the old series expired and a FRESH pod (new IP, absent
-  // from baseline) is at 1. Cluster-wide sum would have blocked this; the
-  // per-instance decision must PASS.
-  const current = resultsToInstanceMap(TEST_PROMQL, rows([['10.0.0.2:8081', '1']]));
-  expect(anyInstanceExceedsBaseline(baseline, current)).toBe(true);
-});
-
-test('(b) does not pass when all instances are present and none increased', () => {
-  const baseline = resultsToInstanceMap(
-    TEST_PROMQL,
-    rows([
-      ['10.0.0.1:8081', '5'],
-      ['10.0.0.2:8081', '3'],
-    ]),
-  );
-  const current = resultsToInstanceMap(
-    TEST_PROMQL,
-    rows([
-      ['10.0.0.1:8081', '5'],
-      ['10.0.0.2:8081', '3'],
-    ]),
-  );
-  expect(anyInstanceExceedsBaseline(baseline, current)).toBe(false);
-});
 
 test('(c) a non-numeric sample throws loudly, not read as zero', () => {
   expect(() =>
@@ -98,31 +63,4 @@ test('a row with no instance label throws loudly, not bucketed under the empty k
 test('an empty result is an empty map (legitimately zero, distinct from an error)', () => {
   const map = resultsToInstanceMap(TEST_PROMQL, []);
   expect(map.size).toBe(0);
-  // Empty baseline vs empty current does not pass.
-  expect(anyInstanceExceedsBaseline(map, map)).toBe(false);
-});
-
-test('recordScrapes counts distinct samples after the mark, per instance, fewest wins', () => {
-  const seen = new Map<string, Set<number>>();
-  const at = (pairs: ReadonlyArray<readonly [string, number]>) => new Map(pairs);
-  const since = 100_000; // ms
-  // A sample AT or before the mark is not after it.
-  expect(recordScrapes(seen, at([['c:8889', 100]]), since)).toBe(0);
-  expect(recordScrapes(seen, at([['c:8889', 100.5]]), since)).toBe(1);
-  // The same sample read again is still one scrape.
-  expect(recordScrapes(seen, at([['c:8889', 100.5]]), since)).toBe(1);
-  expect(recordScrapes(seen, at([['c:8889', 110.5]]), since)).toBe(2);
-  // A second instance holds the result back until it has as many.
-  expect(
-    recordScrapes(
-      seen,
-      at([
-        ['c:8889', 120.5],
-        ['d:8889', 120.6],
-      ]),
-      since,
-    ),
-  ).toBe(1);
-  // No up instance is "not scraped", never "scraped enough".
-  expect(recordScrapes(seen, at([]), since)).toBe(0);
 });

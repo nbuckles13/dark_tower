@@ -68,7 +68,6 @@ import {
   gcSelectableByInstance,
   gcStalenessSecondsByReplica,
   mcReplacementRetryBudgetMs,
-  mhScrapeTimestampByInstance,
   mhScrapeUpByInstance,
   servingGcInstances,
 } from './mcMetrics.js';
@@ -252,15 +251,8 @@ export interface LegContext {
   open(index: number, levers?: ContextLevers): Promise<Member>;
   /** Leave and close one member now (a placement miss), asserted. */
   release(member: Member): Promise<void>;
-  /** `pool.up()`, then wait for Prometheus to scrape it (before ANY metric baseline). */
+  /** `pool.up()`, then wait until Prometheus scrapes the new MH with `up == 1`. */
   upScraped(): Promise<SlotEntry>;
-  /**
-   * Wait until Prometheus scraped `entry`'s pod with `up == 1` in a sample TAKEN
-   * at or after `notBeforeMs` (epoch ms). After an in-place restart the pod IP
-   * (so the instance) is unchanged and the pre-restart `up == 1` would satisfy a
-   * plain `up` read: pass the time the restart was observed before re-baselining.
-   */
-  waitScraped(entry: SlotEntry, notBeforeMs?: number): Promise<void>;
   /**
    * Create meetings (probe member `probeIndex`, unblocked) until one is placed
    * on `owned` with exactly GC's per-meeting handler count; derived attempts.
@@ -437,35 +429,23 @@ function legContext(
     },
     async upScraped() {
       const entry = await pool.up();
-      await ctx.waitScraped(entry);
-      return entry;
-    },
-    async waitScraped(entry, notBeforeMs) {
       const ip = entry.pod_ip;
       if (ip === null) {
         throw new Error(`PRECONDITION: slot ${entry.slot} has no pod_ip to pin its scrape`);
       }
       const { converged, last } = await pollProm(
-        async () => {
-          const [up, at] = await Promise.all([
-            mhScrapeUpByInstance(),
-            mhScrapeTimestampByInstance(),
-          ]);
-          return { up: instanceForPodIp(up, ip), at: instanceForPodIp(at, ip) };
-        },
-        ({ up, at }) =>
-          up === 1 && (notBeforeMs === undefined || (at !== undefined && at * 1000 >= notBeforeMs)),
+        async () => instanceForPodIp(await mhScrapeUpByInstance(), ip),
+        (up) => up === 1,
         METRICS_SCRAPE_CEILING_MS,
         POLL_MS / 2,
       );
       if (!converged) {
         throw new Error(
-          `${MH_SCRAPE_UP_TIMEOUT}: Prometheus never scraped slot ${entry.slot} (${ip}) with up == 1` +
-            (notBeforeMs === undefined ? '' : ` in a sample taken after ${notBeforeMs}`) +
-            ` within ${METRICS_SCRAPE_CEILING_MS} ms (last: up=${last.up ?? 'ABSENT'}, ` +
-            `sampled at ${last.at ?? 'ABSENT'}); no metric baseline may be taken`,
+          `${MH_SCRAPE_UP_TIMEOUT}: Prometheus never scraped slot ${entry.slot} (${ip}) with ` +
+            `up == 1 within ${METRICS_SCRAPE_CEILING_MS} ms (last: up=${last ?? 'ABSENT'})`,
         );
       }
+      return entry;
     },
     async placeOnOwned(probeIndex, owned, title) {
       if (initialHandlers < 2) {

@@ -21,7 +21,7 @@
 //!   by name when it is a client series, whose APPLY is carried by
 //!   `dt-guard client-metrics-export` (names, label keys),
 //!   `packages/web-app/tests/clientMetricNames.test.ts` (names, label values)
-//!   and the browser read-backs (the live pipe).
+//!   and env-tests 31's frame-counter case (the live pipe).
 //!
 //! Story 4 adds two more checks:
 //!
@@ -182,9 +182,9 @@ const STORY_4_ALERTS: &[&str] = &[
 /// name is exported by the collector and every matched label key survives its
 /// `keep_keys`), `packages/web-app/tests/clientMetricNames.test.ts` (every
 /// selected name is SDK-emitted and every matched `reason` / `media_kind` VALUE
-/// is in the SDK's vocabulary), and the R-27/R-29 browser read-backs (a real
-/// browser's series stored through the live pipe). `31_gc_telemetry.rs` is the
-/// FIRE of the pipeline, not their APPLY. Here they are REPORTED by name.
+/// is in the SDK's vocabulary), and `31_gc_telemetry.rs`'s frame-counter case
+/// (a simulated client's series stored through the live pipe). 31's alert
+/// probes are the FIRE of the pipeline, not their APPLY. Here they are REPORTED by name.
 const CLIENT_SERIES_PREFIX: &str = "dt_client_";
 
 /// Every `alert:` name across the loadable rules files on disk.
@@ -466,7 +466,7 @@ async fn assert_rule_selectors_apply(prometheus: &PrometheusClient, story: &str,
                     "ACKNOWLEDGED-VACUOUS: `{alert}` selector `{}` is a client series; its \
                      APPLY is carried by dt-guard client-metrics-export (names, label keys), \
                      packages/web-app/tests/clientMetricNames.test.ts (names, label values) \
-                     and the browser read-backs (live pipe), not this check",
+                     and env-tests 31's frame-counter case (live pipe), not this check",
                     s.text(expr)
                 );
                 continue;

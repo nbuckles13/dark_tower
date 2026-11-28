@@ -306,18 +306,6 @@ pub const MC_MH_DISCONNECTED: LogLine = LogLine {
     message: "Participant disconnected from MH",
 };
 
-/// `crates/mc-service/src/actors/meeting_media.rs` (`sync_routing`): the
-/// connectivity MC has OBSERVED for `participant_id` (the per-join id of MC's
-/// `JoinResponse`) changed; `connected_mh_ids` is the comma-joined set of
-/// handler ids it is now connected to. Server-observed (MH's notifications),
-/// never the client's `MediaConnectionUpdate`. Read by the browser suite
-/// (`packages/web-app/e2e/mcLoki.ts`, pinned to this const by name).
-pub const MC_CONNECTIVITY_CHANGED: LogLine = LogLine {
-    app: "mc-service",
-    target: "mc.actor.meeting",
-    message: "Participant media connectivity changed",
-};
-
 /// `crates/gc-service/src/services/mh_replacement.rs` (`emit_report`): GC
 /// answered one AcquireMediaHandler naming `handler_id` as the REPLACED
 /// handler, with `trigger` and `outcome` (`granted` | `no_capacity` | ...).
@@ -646,11 +634,6 @@ pub const EMITTERS: &[Emitter] = &[
         some: &[&["target"], &["target", "new_handler_id"]],
         implicit_target: false,
     },
-    emitter(
-        MC_CONNECTIVITY_CHANGED,
-        "crates/mc-service/src/actors/meeting_media.rs",
-        &["meeting_id", "participant_id", "connected_mh_ids"],
-    ),
     emitter(
         MC_MH_DISCONNECTED,
         "crates/mc-service/src/grpc/media_coordination.rs",

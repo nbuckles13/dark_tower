@@ -6,7 +6,7 @@
 // `dt-guard client-metrics-export` also checks the alert side (rule 2: every
 // `dt_client_*` name in a loaded rule is exported and every selected or grouped
 // label is kept; G7: the reason alternation partitions the vectors' dropping
-// tokens), but it knows nothing of this constant. The live read-back in the
+// tokens), but it knows nothing of this constant. The live check in the
 // multi-party spec then proves the LOADED rule agrees.
 //
 // The rule is read STRUCTURALLY (the `- alert:` list item, then its `expr:` key
@@ -27,7 +27,6 @@ import {
   MEDIA_KIND_LABEL_VALUES,
 } from '@darktower/sdk-core';
 import {
-  ALL_ASSERTED_CLIENT_NAMES,
   MISSING_KEY_MATERIAL_ALERT,
   MISSING_KEY_MATERIAL_SELECTED_NAMES,
   MISSING_KEY_MATERIAL_GROUPING,
@@ -35,12 +34,6 @@ import {
   clientNamesIn,
   sumGroupingsIn,
   reasonAlternationIn,
-  CONTENT_KIND_AUDIO,
-  CONTENT_KIND_VIDEO,
-  MEDIA_KIND_AUDIO,
-  MEDIA_KIND_VIDEO,
-  CLIENT_RUN_LABEL,
-  runOrgIdOf,
 } from '../e2e/clientMetricNames.js';
 
 const REPO = resolve(__dirname, '../../..');
@@ -174,202 +167,7 @@ describe(`${MISSING_KEY_MATERIAL_ALERT} <-> clientMetricNames <-> emitter`, () =
 
   it('every asserted name is a quoted literal the emitter actually registers', () => {
     const emitter = readFileSync(EMITTER, 'utf8');
-    const missing = ALL_ASSERTED_CLIENT_NAMES.filter((n) => !emitter.includes(`'${n}'`));
+    const missing = MISSING_KEY_MATERIAL_SELECTED_NAMES.filter((n) => !emitter.includes(`'${n}'`));
     expect(missing, `emitter-drift: not registered in ${EMITTER}`).toEqual([]);
-  });
-});
-
-describe('the R-29 kind-label read-back values', () => {
-  it('are values of the SDK projection: audio/main and video/main', () => {
-    // Imported, not retyped; pinned so a change on the SDK side cannot silently
-    // retarget a read-back to a kind that does not flow yet (screen share).
-    expect(MEDIA_KIND_LABEL_VALUES).toContain(MEDIA_KIND_AUDIO);
-    expect(MEDIA_KIND_LABEL_VALUES).toContain(MEDIA_KIND_VIDEO);
-    expect(CONTENT_KIND_LABEL_VALUES).toContain(CONTENT_KIND_AUDIO);
-    expect(CONTENT_KIND_LABEL_VALUES).toContain(CONTENT_KIND_VIDEO);
-    expect([MEDIA_KIND_AUDIO, CONTENT_KIND_AUDIO]).toEqual(['audio', 'main']);
-    expect([MEDIA_KIND_VIDEO, CONTENT_KIND_VIDEO]).toEqual(['video', 'main']);
-  });
-});
-
-/**
- * Every `alert:` name in a rules file, in file order (the list-item shape
- * `alertExpr` reads).
- */
-function alertNames(yamlText: string): string[] {
-  return [...yamlText.matchAll(/^\s*- alert:\s*(\S+)\s*$/gm)].map((m) => m[1]!);
-}
-
-/** Every value a `<label>="x"` or `<label>=~"a|b"` matcher selects in `expr`. */
-function labelValuesIn(expr: string, label: string): string[] {
-  const out: string[] = [];
-  const re = new RegExp(`\\b${label}\\s*(=~|=)\\s*"([^"]*)"`, 'g');
-  for (let m = re.exec(expr); m !== null; m = re.exec(expr)) {
-    const body = m[2] ?? '';
-    out.push(...(m[1] === '=~' ? body.split('|') : [body]).filter((t) => t !== ''));
-  }
-  return out;
-}
-
-/** A histogram series name back to the instrument the SDK registers. */
-function instrumentName(series: string): string {
-  return series.replace(/_(bucket|count|sum)$/, '');
-}
-
-// Story 3 OBS-B: the client rules' APPLY for NAMES and LABEL VALUES (the live
-// pipe is the browser read-backs; label KEYS are `dt-guard client-metrics-export`
-// rule 2). A selector naming a series, or a label value, the SDK never emits
-// yields an empty result rather than an error, so it is checked here.
-describe('client-alerts.yaml selectors <-> SDK vocabulary (story 3 OBS-B)', () => {
-  const text = readFileSync(CLIENT_RULES, 'utf8');
-  const rules = alertNames(text).map((name) => ({ name, expr: alertExpr(text, name) ?? '' }));
-  const reasons = rules.flatMap((r) => labelValuesIn(r.expr, 'reason'));
-  const kinds = rules.flatMap((r) => labelValuesIn(r.expr, 'media_kind'));
-  const contentKinds = rules.flatMap((r) => labelValuesIn(r.expr, 'content_kind'));
-
-  it('POSITIVE CONTROL (no-client-rules): at least one rule is found, each with an expr', () => {
-    expect(rules.length, `no-client-rules: no "- alert:" item in ${CLIENT_RULES}`).toBeGreaterThan(
-      0,
-    );
-    const empty = rules.filter((r) => r.expr === '').map((r) => r.name);
-    expect(empty, 'no-expr: rules whose expr was not extracted').toEqual([]);
-  });
-
-  it('POSITIVE CONTROL (no-reason-values): at least one reason value is selected', () => {
-    expect(
-      reasons.length,
-      'no-reason-values: no reason matcher extracted from any client rule',
-    ).toBeGreaterThan(0);
-  });
-
-  it('POSITIVE CONTROL (no-media-kind-values): at least one media_kind value is selected', () => {
-    expect(
-      kinds.length,
-      'no-media-kind-values: no media_kind matcher extracted from any client rule',
-    ).toBeGreaterThan(0);
-  });
-
-  it('every selected reason is in the SDK frame-reject vocabulary (ALL_REJECT_REASONS)', () => {
-    const known: readonly string[] = ALL_REJECT_REASONS;
-    const unknown = reasons.filter((r) => !known.includes(r));
-    expect(
-      unknown,
-      'reason-value-drift: a client rule selects a reason the SDK never emits',
-    ).toEqual([]);
-    expect(known, 'sender_server_muted must be in the SDK video reject vocabulary (A5)').toContain(
-      'sender_server_muted',
-    );
-  });
-
-  it('every selected media_kind is a value of MEDIA_KIND_LABEL_VALUES', () => {
-    const known: readonly string[] = MEDIA_KIND_LABEL_VALUES;
-    const unknown = kinds.filter((k) => !known.includes(k));
-    expect(
-      unknown,
-      'media-kind-value-drift: a client rule selects a media_kind the SDK never emits',
-    ).toEqual([]);
-  });
-
-  it('every selected content_kind is a value of CONTENT_KIND_LABEL_VALUES', () => {
-    const known: readonly string[] = CONTENT_KIND_LABEL_VALUES;
-    const unknown = contentKinds.filter((k) => !known.includes(k));
-    expect(
-      unknown,
-      'content-kind-value-drift: a client rule selects a content_kind the SDK never emits',
-    ).toEqual([]);
-  });
-
-  it('ALL OR NONE: a rule selecting a media_kind value also selects a content_kind value, per selector', () => {
-    // 2026-10-26: the two labels are co-carried; a selector pinning only one
-    // silently widens to screen share once it ships.
-    const lone = rules
-      .flatMap((r) => [...r.expr.matchAll(/\{[^}]*\}/g)].map((m) => [r.name, m[0]] as const))
-      .filter(
-        ([, sel]) => /\bmedia_kind\s*=~?\s*"/.test(sel) !== /\bcontent_kind\s*=~?\s*"/.test(sel),
-      )
-      .map(([name, sel]) => `${name}: ${sel}`);
-    expect(lone, 'kind-label-pairing: selector names one kind label without the other').toEqual([]);
-  });
-
-  it('every dt_client_* name a client rule selects is a literal the emitter registers', () => {
-    const emitter = readFileSync(EMITTER, 'utf8');
-    const names = new Set(rules.flatMap((r) => [...clientNamesIn(r.expr)].map(instrumentName)));
-    expect(
-      names.size,
-      'no-names-extracted: no dt_client_* name in any client rule',
-    ).toBeGreaterThan(0);
-    const missing = [...names].filter((n) => !emitter.includes(`'${n}'`));
-    expect(
-      missing,
-      `emitter-drift: selected by a client rule but not registered in ${EMITTER}`,
-    ).toEqual([]);
-  });
-});
-
-describe('the run marker on client series (CLIENT_RUN_LABEL, runOrgIdOf)', () => {
-  const ORG = '4b1e9f2a-0c7d-4e8b-9a35-6f0d2c1b7e44';
-  /** An unsigned JWT-shaped string carrying `claims` (fixture only: never a credential). */
-  const jwtWith = (claims: object): string =>
-    ['e30', Buffer.from(JSON.stringify(claims)).toString('base64url'), 'sig'].join('.');
-
-  it('is the label GC stamps from the claim and the collector keeps', () => {
-    const gc = readFileSync(
-      resolve(REPO, 'crates/gc-service/src/services/telemetry_filter.rs'),
-      'utf8',
-    );
-    expect(
-      gc.includes(`const ORG_ID_KEY: &str = "${CLIENT_RUN_LABEL}";`) &&
-        gc.includes('fn stamp_org_id('),
-      `run-marker-drift: GC's telemetry filter no longer stamps \`${CLIENT_RUN_LABEL}\``,
-    ).toBe(true);
-    const handler = readFileSync(
-      resolve(REPO, 'crates/gc-service/src/handlers/telemetry.rs'),
-      'utf8',
-    );
-    expect(
-      handler.includes(`filter_metrics(&mut req, &user_claims.${CLIENT_RUN_LABEL})`),
-      'run-marker-drift: GC no longer stamps metrics from the authenticated org claim',
-    ).toBe(true);
-    const collector = readFileSync(
-      resolve(REPO, 'infra/services/otel-collector/collector.yaml'),
-      'utf8',
-    );
-    const keep = collector
-      .split('\n')
-      .filter((l) => l.trim().startsWith('- keep_keys(attributes,'));
-    expect(keep.length, 'run-marker-drift: no keep_keys statement found in collector.yaml').toBe(1);
-    expect(
-      keep[0]!.includes(`"${CLIENT_RUN_LABEL}"`),
-      `run-marker-drift: the collector's keep_keys drops \`${CLIENT_RUN_LABEL}\``,
-    ).toBe(true);
-  });
-
-  it('reads the one org the tokens were issued in', () => {
-    expect(runOrgIdOf([jwtWith({ org_id: ORG, sub: 'a' }), jwtWith({ org_id: ORG })])).toBe(ORG);
-  });
-
-  it('refuses no token, a missing or malformed claim, and two orgs — never printing a token', () => {
-    expect(() => runOrgIdOf([])).toThrow(/run-org-unknown/);
-    for (const bad of [
-      jwtWith({ sub: 'a' }),
-      jwtWith({ org_id: 7 }),
-      // Not a canonical UUID: would not be safe inside a PromQL string.
-      jwtWith({ org_id: `${ORG}"} or up{x="` }),
-      jwtWith({ org_id: ORG.toUpperCase() }),
-      'not-a-jwt',
-      'a.%%%.c',
-    ]) {
-      let message = '';
-      try {
-        runOrgIdOf([jwtWith({ org_id: ORG }), bad]);
-      } catch (err) {
-        message = (err as Error).message;
-      }
-      expect(message).toMatch(/^run-org-unknown: access token #1 /);
-      expect(message.includes(bad)).toBe(false);
-    }
-    expect(() =>
-      runOrgIdOf([jwtWith({ org_id: ORG }), jwtWith({ org_id: ORG.replace('4b', '5b') })]),
-    ).toThrow(/run-org-ambiguous/);
   });
 });

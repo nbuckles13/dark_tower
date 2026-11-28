@@ -803,12 +803,11 @@ async fn test_metrics_pii_nonscalar_value_dropped() {
 #[cfg(feature = "observability")]
 use env_tests::fixtures::metric_hygiene::{CONTENT_KIND_KEY, MEDIA_KIND_KEY};
 
-/// An EXPORTED, per-kind client name that NO alert or browser read-back
-/// selects on, written at value 0 (also the PII read-back's probe metric). Not `frames_received`: that feeds
-/// `MCMediaMissingKeyMaterial` and the R-29 browser read-back, and a synthetic
-/// `media_kind="video"` series living there for `metric_expiration` would let a
-/// later video read-back pass vacuously. A gauge also sidesteps
-/// `delta_to_cumulative` temporality.
+/// An EXPORTED, per-kind client name that NO alert selects on, written at
+/// value 0 (also the PII read-back's probe metric). Not `frames_received`: that
+/// feeds `MCMediaMissingKeyMaterial`, and these probes plant `bogus` and
+/// non-string kind values. A gauge also sidesteps `delta_to_cumulative`
+/// temporality.
 const MEDIA_KIND_PROBE_METRIC: &str = "dt_client_media_send_queue_depth";
 
 /// One gauge datapoint at 0 whose `client_version` is a per-case MARKER (kept
@@ -980,6 +979,155 @@ async fn kind_value_rule_fires_and_applies(
 }
 
 // ============================================================================
+// R-27 / story 3 R-29: the pipe carries the client frame counters intact
+// (moved here from the browser e2e read-backs, 2026-11-28)
+// ============================================================================
+
+/// The pipe GC -> collector -> Prometheus stores the SDK's sent and received
+/// frame counters under their EXACT exported names (the `_total` suffix
+/// neither lost nor doubled) with EXACTLY the kind labels they were sent with
+/// — `media_kind="audio"|"video"`, `content_kind="main"` — and invents no
+/// series of either name without them.
+///
+/// This test is a simulated client: it posts the same OTLP a browser's SDK
+/// exports (DELTA monotonic sums, one datapoint per published kind) through
+/// the real GC proxy with a user JWT, marked with a per-TEST `client_version`,
+/// and reads back ONLY its own marked series. So the stored set is compared
+/// EXACTLY with the posted set: nothing missing (a stripped or rewritten kind
+/// label, a renamed metric), nothing extra (a kind-less twin).
+///
+/// The names and label values are the SDK's
+/// (`fixtures::client_frame_series`, pinned to the emitter's source). That the
+/// SDK itself emits them so is its own unit test
+/// (`packages/sdk-core/src/media/setup/__tests__/mediaMetrics.test.ts`, "the
+/// frame counters the export pipe carries").
+///
+/// Presence and label shape only: no value is compared with anything.
+#[cfg(feature = "observability")]
+#[tokio::test]
+async fn test_client_frame_counters_keep_their_names_and_kind_labels() {
+    use env_tests::fixtures::client_frame_series::{FRAMES_RECEIVED, FRAMES_SENT, PUBLISHED_KINDS};
+    use std::collections::BTreeSet;
+
+    let cluster = cluster().await;
+    let token = &own_user_token(cluster, "Telemetry User 10").await;
+    let gc = GcClient::new(&cluster.gc_base_url);
+    let marker = format!(
+        "et31-fc-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+
+    // (name, media_kind, content_kind) of every series posted.
+    let posted: BTreeSet<(String, String, String)> = [FRAMES_SENT, FRAMES_RECEIVED]
+        .into_iter()
+        .flat_map(|name| {
+            PUBLISHED_KINDS.map(|k| {
+                (
+                    name.to_string(),
+                    k.media_kind.to_string(),
+                    k.content_kind.to_string(),
+                )
+            })
+        })
+        .collect();
+    let time = now_unix_ns();
+    let start = time - 10_000_000_000;
+    let metrics: Vec<Metric> = posted
+        .iter()
+        .map(|(name, media_kind, content_kind)| {
+            delta_counter(
+                name,
+                1,
+                vec![
+                    string_attr("client_version", &marker),
+                    string_attr("key_custody", "operator"),
+                    string_attr(MEDIA_KIND_KEY, media_kind),
+                    string_attr(CONTENT_KIND_KEY, content_kind),
+                ],
+                start,
+                time,
+            )
+        })
+        .collect();
+    let body = ExportMetricsServiceRequest {
+        resource_metrics: vec![ResourceMetrics {
+            resource: None,
+            scope_metrics: vec![ScopeMetrics {
+                scope: None,
+                metrics,
+                schema_url: String::new(),
+            }],
+            schema_url: String::new(),
+        }],
+    }
+    .encode_to_vec();
+    let resp = gc
+        .raw_ingest_telemetry("metrics", Some(token), Some(PROTOBUF_CT), body)
+        .await
+        .expect("network request should succeed");
+    assert_eq!(
+        resp.status().as_u16(),
+        202,
+        "the frame-counter POST must be accepted"
+    );
+
+    // Everything stored under EITHER name for this test's marker. The regex is
+    // anchored by Prometheus, so a name that lost or doubled `_total` does not
+    // match — it shows up as a missing series below.
+    let selector =
+        format!("{{__name__=~\"{FRAMES_SENT}|{FRAMES_RECEIVED}\",client_version=\"{marker}\"}}");
+    let stored_now = || async {
+        let prom = PrometheusClient::new(&cluster.prometheus_base_url);
+        prom.query_promql(&selector).await.ok().map(|r| {
+            r.data
+                .result
+                .iter()
+                .map(|s| {
+                    let label = |k: &str| s.metric.get(k).cloned();
+                    (
+                        label("__name__").unwrap_or_default(),
+                        label(MEDIA_KIND_KEY),
+                        label(CONTENT_KIND_KEY),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let want: Vec<(String, Option<String>, Option<String>)> = posted
+        .iter()
+        .map(|(n, m, c)| (n.clone(), Some(m.clone()), Some(c.clone())))
+        .collect();
+    // Positive control first: every posted series arrived. Only then is "no
+    // other series of this marker exists" meaningful.
+    let arrived =
+        env_tests::eventual::assert_eventually(ConsistencyCategory::MetricsScrape, || async {
+            stored_now()
+                .await
+                .is_some_and(|stored| want.iter().all(|w| stored.contains(w)))
+        })
+        .await;
+    let mut stored = stored_now()
+        .await
+        .expect("Prometheus answers the read-back query");
+    stored.sort();
+    assert!(
+        arrived.is_ok(),
+        "client-frame-series-not-stored: not every posted frame-counter series reached \
+         Prometheus via GC -> collector -> scrape under its exact name with its kind labels. \
+         Posted (name, media_kind, content_kind): {want:?}. Stored for this test's marker: \
+         {stored:?}. A series stored with `invalid` or without a kind label means a hop rewrote \
+         or stripped it (GC MEDIA_DATAPOINT_EXTRA / collector keep_keys and value rules); nothing \
+         stored under a name means the name did not survive the export."
+    );
+    assert_eq!(
+        stored, want,
+        "client-frame-series-extra: the pipe stored a frame-counter series this test did not \
+         post — a twin missing `{MEDIA_KIND_KEY}` or `{CONTENT_KIND_KEY}`, or one with a rewritten \
+         kind value"
+    );
+}
+
+// ============================================================================
 // Story 3 OBS-B: FIRE + APPLY for the client video alert rules
 // (ClientVideoServerMutedSenderFrames A5, ClientVideoDecodeErrorRatio A6,
 // ClientVideoSlotUnfulfilled A9)
@@ -1119,7 +1267,7 @@ fn sdk_slot_unfulfilled_bounds() -> Vec<f64> {
 /// This is the FIRE of the client pipeline. The client rules' APPLY is carried
 /// by `dt-guard client-metrics-export` (names, label keys),
 /// `packages/web-app/tests/clientMetricNames.test.ts` (names, label values) and
-/// the browser read-backs (the live pipe).
+/// `test_client_frame_counters_keep_their_names_and_kind_labels` (the live pipe).
 #[cfg(feature = "observability")]
 #[tokio::test]
 async fn test_story3_client_video_alerts_fire_and_apply() {

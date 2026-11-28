@@ -59,14 +59,6 @@ impl QueryRequest {
             time: None,
         }
     }
-
-    /// Create a new instant query at a specific time.
-    pub fn instant_at(query: impl Into<String>, time: i64) -> Self {
-        Self {
-            query: query.into(),
-            time: Some(time),
-        }
-    }
 }
 
 /// Client for querying Prometheus.
@@ -178,35 +170,16 @@ impl PrometheusClient {
         Ok(response.text().await?)
     }
 
-    /// Get the raw metrics from a specific endpoint.
-    ///
-    /// This bypasses Prometheus storage and queries the service's /metrics endpoint directly.
-    pub async fn fetch_metrics(&self, metrics_url: &str) -> Result<String, PrometheusError> {
-        let response = self.http_client.get(metrics_url).send().await?;
-
-        if !response.status().is_success() {
-            return Err(PrometheusError::QueryFailed(format!(
-                "Metrics endpoint returned status: {}",
-                response.status()
-            )));
-        }
-
-        Ok(response.text().await?)
-    }
-
     /// Get the HTTP client for custom requests.
     pub fn http_client(&self) -> &Client {
         &self.http_client
     }
 
-    /// Read a per-instance snapshot of a counter via a `sum by (instance)(...)`
-    /// PromQL query.
+    /// Read a per-instance snapshot via a `... by (instance)(...)` PromQL
+    /// query.
     ///
     /// The returned [`InstanceCounters`] maps each scrape target's `instance`
-    /// label (pod IP:port) to that instance's current counter value. Use it as
-    /// the baseline/current input to [`any_instance_exceeds_baseline`] for a
-    /// pod-rollover-robust monotonic-increase delta check (see that function's
-    /// doc for the rationale).
+    /// label (pod IP:port) to that instance's current value.
     ///
     /// FAIL-LOUDLY (docs/TODO.md §Env-Test Resilience, defect #2): a transport /
     /// HTTP-status / deserialization error PANICS, naming the PromQL and the
@@ -329,107 +302,6 @@ pub fn instance_map_from_query(
     }
 }
 
-/// **THE per-instance monotonic-increase rule.** Which currently-present
-/// instances exceed their OWN baseline? Returned sorted, so a diagnostic built
-/// from it is deterministic across runs.
-///
-/// # One rule, several read shapes
-///
-/// This is the single home of the absent-from-baseline convention below. Every
-/// other per-instance "did it rise" question in this module is expressed as a
-/// read over this function's result — [`any_instance_exceeds_baseline`] is
-/// `!…is_empty()`, and "did THIS instance rise" is a membership check. They are
-/// wrappers that CALL this, never restatements of it: three hand-written copies
-/// of a non-trivial convention means the next correction to it lands in one, two
-/// or three of them and the ones it misses stay green. `any_instance_exceeds_baseline`
-/// also has a live TypeScript mirror (`packages/web-app/e2e/instanceCounters.ts`),
-/// whose lockstep survives only while the Rust side is a true wrapper.
-///
-/// Contrast [`instance_maps_equal`], which is deliberately NOT folded in here:
-/// map-equality asks "did anything move at all" and this asks "which instances
-/// beat their own baseline", and the two differ precisely on the absent-instance
-/// convention. One rule forced to answer for both would be a false SSoT.
-///
-/// An instance absent from `baseline` (a fresh pod that appeared after a
-/// rollover) is treated as baseline `0.0`, so it passes as soon as its value
-/// exceeds zero. A stale instance that expired between baseline and now is
-/// simply absent from `current` and cannot inflate anything — because no other
-/// pod shares its `instance` value, per-instance comparison never sums across
-/// pods. This is the whole point of the fix: the old cluster-wide `sum(...)`
-/// baseline was inflated by soon-to-expire old-pod series, so fresh pods could
-/// never beat it (docs/TODO.md §Env-Test Resilience, defect #1).
-///
-/// # Residual false-pass window (@security, Gate 3 — NOT a "by construction"
-/// guarantee). Treating an absent-from-baseline instance as baseline `0.0` is
-/// sound for the intended case (a fresh post-rollover pod whose counter really
-/// starts at 0). It is NOT sound for a *pre-existing* pod that was merely
-/// MISSING from the baseline read (its target unscraped beyond
-/// `query.lookback-delta`, or a transient empty result) and then reappears
-/// carrying its full prior value: that value exceeds 0 without the test having
-/// caused any increment → a narrow false pass. The old cluster-wide form could
-/// not produce this (its churn failure mode was one-directional, false-negative
-/// only); rollover-robustness was traded for it. The window is narrow and the
-/// failure mode it replaces is worse, so it is documented rather than designed
-/// out — there is no cheap way to distinguish a new pod from a returning one
-/// without pod start time. Note the asymmetry: the notification path's
-/// `wait_for_notification_counter_stable` (two identical per-instance maps 16s
-/// apart) would catch an instance reappearing BETWEEN the two reads — but not
-/// one that reappears after the second, for the same reason spelled out at
-/// [`poll_until_stable`]; the `mc_participant_mh_status` path and the TS specs
-/// have no such stabilize at all.
-///
-/// **A caller that must ATTRIBUTE a rise to its own action, rather than merely
-/// observe one, has to close that window itself** — see [`poll_until_stable`],
-/// which closes the in-flight-increment and transient-empty-result causes.
-///
-/// It does **not** close all of them, and this referral must not promise more
-/// than the referred-to function delivers: a target unscraped beyond
-/// `query.lookback-delta` is absent from both of its reads and is NOT covered.
-/// That slice needs the `up{job=...}` liveness check named at
-/// [`poll_until_stable`], which is also where the derivation lives — pointed at
-/// rather than restated here, so the two cannot drift.
-#[must_use]
-pub fn instances_exceeding_baseline(
-    baseline: &InstanceCounters,
-    current: &InstanceCounters,
-) -> Vec<String> {
-    let mut risen: Vec<String> = current
-        .iter()
-        .filter(|(instance, &value)| value > baseline.get(*instance).copied().unwrap_or(0.0))
-        .map(|(instance, _)| instance.clone())
-        .collect();
-    risen.sort();
-    risen
-}
-
-/// Pure per-instance monotonic-increase decision: does ANY currently-present
-/// instance's value exceed its OWN baseline?
-///
-/// A **true wrapper** over [`instances_exceeding_baseline`], which is where the
-/// rule and its residual-false-pass note live. Deliberately not a second
-/// implementation that happens to agree today: see that function for why, and
-/// `wrapper_and_rule_agree_*` for the tests that pin it on both arms.
-#[must_use]
-pub fn any_instance_exceeds_baseline(
-    baseline: &InstanceCounters,
-    current: &InstanceCounters,
-) -> bool {
-    !instances_exceeding_baseline(baseline, current).is_empty()
-}
-
-/// Two per-instance snapshots are equal when they cover the same instances with
-/// (float-)equal values. Counter values are whole numbers, but we compare with
-/// an epsilon for float-safety. The TS families have no stabilize counterpart
-/// today, so this predicate is Rust-only — kept here (beside
-/// [`any_instance_exceeds_baseline`]) so both pure `InstanceCounters` decisions
-/// share one home with unit coverage rather than one of them living in a test
-/// binary.
-pub fn instance_maps_equal(a: &InstanceCounters, b: &InstanceCounters) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .all(|(k, v)| b.get(k).is_some_and(|w| (v - w).abs() < f64::EPSILON))
-}
-
 /// Render a per-instance snapshot for a diagnostic message: `{a=1, b=2}`,
 /// entries SORTED by instance so the output is deterministic across runs (a
 /// `HashMap`'s iteration order is not — and comparing a failure's map across
@@ -496,34 +368,6 @@ pub async fn eventually_returns_series(prom: &PrometheusClient, promql: &str) ->
     })
     .await
     .is_ok()
-}
-
-/// The ONE Rust counter-delta poll loop (its TS twin,
-/// `pollUntilAnyInstanceAbove`, was deleted with the browser suite's counter
-/// waits on 2026-11-28; this one goes when its last callers do). Reads
-/// `promql` as a per-instance snapshot (fail-loud on query error), and returns
-/// once SOME currently-present instance exceeds its OWN baseline (see
-/// [`any_instance_exceeds_baseline`]); on timeout, panics with
-/// `timeout_message(&current)`.
-pub async fn poll_until_any_instance_above(
-    prom: &PrometheusClient,
-    promql: &str,
-    baseline: &InstanceCounters,
-    timeout: Duration,
-    interval: Duration,
-    timeout_message: impl Fn(&InstanceCounters) -> String,
-) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let current = prom.instance_counter_map(promql).await;
-        if any_instance_exceeds_baseline(baseline, &current) {
-            return;
-        }
-        if Instant::now() > deadline {
-            panic!("{}", timeout_message(&current));
-        }
-        tokio::time::sleep(interval).await;
-    }
 }
 
 /// The settle for a stability wait over a series scraped by one of the four
@@ -736,198 +580,6 @@ pub async fn service_job_scrape_settle(prom: &PrometheusClient) -> Duration {
     SERVICE_JOB_SCRAPE_SETTLE
 }
 
-/// Poll until two consecutive per-instance reads, `settle` apart, are identical.
-///
-/// # This is a PRECONDITION, not a delta gate
-///
-/// It answers "has everything **that Prometheus has seen** settled?", so that a
-/// LATER rise is attributable to the caller's own action. Note the qualifier: the
-/// property delivered is attribution that is **sound for everything scraped
-/// within the window**, not sound simply — see the two causes below for the
-/// slice it does not reach. Without it, the
-/// residual false-pass window documented on [`instances_exceeding_baseline`]
-/// makes an unearned rise reachable — a pre-existing instance merely missing
-/// from the baseline read reappears with its full prior value and looks like it
-/// rose. That is reachable **single-threaded**; it is not only a concurrency
-/// hazard, and no amount of test serialisation closes it.
-///
-/// # WHICH of the two causes this closes — it is one, not both
-///
-/// [`instances_exceeding_baseline`] names two ways an instance can be missing
-/// from a baseline read, and this loop closes exactly one of them:
-///
-/// - **A transient empty result — CLOSED.** The instance reappears inside the
-///   settle window, the two maps differ, and the routine non-equal round retries
-///   until it is present in both.
-/// - **A target unscraped beyond `query.lookback-delta` — NOT CLOSED, and this
-///   loop structurally cannot close it.** Such a target is absent from *both*
-///   reads, so the maps compare equal and this returns "stable" having never
-///   observed that instance at all.
-///
-///   Stated at full size rather than rounded down to "narrow": nothing sets
-///   `--query.lookback-delta` (the container args at
-///   `infra/kubernetes/observability/prometheus-config.yaml` set only
-///   `--config.file` and `--storage.tsdb.path`), so the gap is the **5m default**
-///   against [`SERVICE_JOB_SCRAPE_SETTLE`] — about **fifty times** the window.
-///   (It was about twenty times against the former 16s settle: shortening the
-///   settle when the service jobs' scrape cadence dropped is what moved the
-///   ratio. The residual itself is unchanged and structural — see below — so
-///   do not read the larger figure as a new defect.) An overstatement on a
-///   weak control gets caught; an overstatement on a strong one is what
-///   survives, and this control is otherwise good.
-///
-///   **Do not reach for a longer settle — it cannot work.** The settle is
-///   FLOORED by the scrape interval (below it, both reads come from one scrape
-///   and this is vacuous) and would have to EXCEED 5m to span the gap, which no
-///   caller can pay. The residual is structural, not a tuning error.
-///
-/// A caller that needs the stronger property — "every instance that EXISTS was
-/// observed", not merely "everything observed has settled" — must establish it
-/// itself, e.g. by checking the stabilised instance set against
-/// `count(up{job="..."} == 1)`, which distinguishes *absent because gone* from
-/// *absent because unscraped*. That is deliberately not done here: it would put a
-/// Prometheus job-label coupling into a general-purpose loop on behalf of one
-/// caller.
-///
-/// # `settle` is a CORRECTNESS parameter, not a budget
-///
-/// Pass the scrape interval of the job that produces `promql`'s series, plus a
-/// margin. For the ac/gc/mc/mh service jobs that value is
-/// [`SERVICE_JOB_SCRAPE_SETTLE`], obtained through
-/// [`service_job_scrape_settle`], which first checks it against the LIVE
-/// config. **A value at or below one scrape interval makes this VACUOUS rather than
-/// merely fast**: both reads then come from the same scrape, are trivially
-/// identical, and the loop returns having proved nothing. That failure is
-/// invisible on the page, because [`instance_maps_equal`] looks correct at any
-/// interval. Shortening this to "make the test faster" silently removes the
-/// control.
-///
-/// # A non-equal round is ROUTINE, not evidence of interference
-///
-/// Counters are monotonic, so the other cause of two reads differing is an
-/// instance *appearing* between them — which is this function's own success
-/// path: the stale-scrape case it exists to catch is absent from read one and
-/// present in read two, producing exactly one non-equal round **by
-/// construction**. Pod rollover mid-test is the same shape. So it fires on
-/// FAILURE TO CONVERGE ACROSS ROUNDS, never on a single inequality — budget
-/// accordingly, and do not read "an idle cluster converges immediately" as
-/// meaning the budget is padding. The margin is what the normal case consumes.
-///
-/// # `settle` and `timeout` are required parameters with NO DEFAULT, deliberately
-///
-/// A default would let a caller adopt a window it never reasoned about, and the
-/// window is the whole correctness content of a stability wait: **too short and
-/// the two reads fall inside one scrape interval, so they compare equal and this
-/// loop returns "stable" having observed nothing.** Every downstream baseline is
-/// then taken on an unstabilised snapshot. That is review-protocol §Assertion
-/// Vacuity mechanism 1 — the check ran over input that could not disagree — and
-/// it is precisely what a `DEFAULT_SETTLE` hoisted from an unrelated caller
-/// would cause. Callers passing the same pair of values is exactly the adjacency
-/// that makes such a hoist look like an obvious win.
-///
-/// **A SHARED VALUE PASSED EXPLICITLY IS NOT A DEFAULT.**
-/// [`SERVICE_JOB_SCRAPE_SETTLE`] is one reasoned value, derived from the one
-/// cadence every current caller's series is scraped at, and each caller still
-/// names it at its own call site next to its own why-it-waits paragraph. What
-/// this paragraph forbids is a value a caller ADOPTS BY OMISSION; a caller that
-/// passes the service-job settle has chosen it, and a caller gating a series
-/// from a different job class must choose differently (see that constant).
-///
-/// (Deliberately no count of those callers here. A restated count is the only
-/// part of this paragraph that can rot, and it rots at the first addition — the
-/// argument does not need it.)
-///
-/// Whether any two callers' values agree, and whether they must move together,
-/// is knowable only at the call sites. **This loop makes no claim about it** —
-/// stated rather than left silent, so a future reader does not fill the silence
-/// in either direction.
-///
-/// Per-instance map comparison rather than a cluster-wide scalar is also
-/// churn-robust: if a stale old-pod series expires between the two reads the maps
-/// differ and we retry, and once the expired series is gone from both reads they
-/// match. (A cluster-wide scalar would self-heal the same way, but re-introduces
-/// the cross-pod `sum` the per-instance helpers exist to remove.) Fail-loud on a
-/// Prometheus query error is inherited from `instance_counter_map`.
-///
-/// # `timeout` is a floor on the LAST round, not a ceiling on total time
-///
-/// The deadline is evaluated *after* a completed round, so a round that starts
-/// just under the deadline runs to completion: the effective ceiling is
-/// `timeout + settle + two query round trips`. Budget against that number, not
-/// against `timeout` — with a 90s budget and [`SERVICE_JOB_SCRAPE_SETTLE`] the
-/// real ceiling is about 96s (timeout + one settle + two query round trips). The two
-/// delta polls in this module have the same post-round shape but overshoot only
-/// by their poll interval, which is why it is called out here and not there.
-///
-/// Panics on timeout, inside this function, for the same reason as
-/// [`poll_until_any_instance_above`]: a gate that hands its verdict to the call
-/// site becomes a no-op the first time someone drops it.
-#[must_use = "the returned map is the STABILISED snapshot and is what the caller must use as its \
-              baseline; discarding it and re-reading separately yields a possibly-unstabilised \
-              baseline, which is the exact hazard this function exists to prevent"]
-pub async fn poll_until_stable(
-    prom: &PrometheusClient,
-    promql: &str,
-    settle: Duration,
-    timeout: Duration,
-    timeout_message: impl Fn(&InstanceCounters, &InstanceCounters) -> String,
-) -> InstanceCounters {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let first = prom.instance_counter_map(promql).await;
-        tokio::time::sleep(settle).await;
-        let second = prom.instance_counter_map(promql).await;
-        if instance_maps_equal(&first, &second) {
-            return second;
-        }
-        if Instant::now() > deadline {
-            panic!("{}", timeout_message(&first, &second));
-        }
-    }
-}
-
-/// THE baseline rule for every "rose past / did not rise from its baseline"
-/// check: a per-instance counter snapshot that has STOPPED MOVING across one
-/// service-job scrape ([`service_job_scrape_settle`], which fails closed if the
-/// settle does not exceed the live scrape interval). An unsettled read lets an
-/// earlier or concurrent test's increment, still being scraped, satisfy a later
-/// "rose" check with nothing from the caller (a false pass) or trip a "did not
-/// rise" check (a false fail). Pods persist across Layer-7 runs (ADR-0038), so
-/// the hazard is the common case, not an edge.
-///
-/// The RETURNED map is the baseline; callers never re-read. `bound` is the
-/// caller's failure-only ceiling; `context` names what is NOT at fault in the
-/// timeout message (e.g. "the admission assertion under test").
-///
-/// # Panics
-///
-/// When the snapshot does not stabilise within `bound` — a PRECONDITION
-/// (environment/scrape) failure, worded so it never reads as the check itself.
-#[must_use = "the returned map IS the settled baseline; re-reading yields an unsettled one"]
-pub async fn settled_baseline(
-    prom: &PrometheusClient,
-    promql: &str,
-    bound: Duration,
-    context: &str,
-) -> InstanceCounters {
-    poll_until_stable(
-        prom,
-        promql,
-        service_job_scrape_settle(prom).await,
-        bound,
-        |v1, v2| {
-            format!(
-                "PRECONDITION: baseline did not stabilise for `{promql}` within {bound:?} \
-                 (two reads a scrape apart: v1={}, v2={}). An environment/scrape condition \
-                 (other traffic still moving the counter), not {context}.",
-                format_instance_map(v1),
-                format_instance_map(v2),
-            )
-        },
-    )
-    .await
-}
-
 /// Read an EAGERLY-REGISTERED gauge per `instance`, polling until the series is
 /// present on at least `min_instances` instances or `timeout` elapses.
 ///
@@ -1112,12 +764,11 @@ pub fn instance_for_pod_ip<'a>(
 /// Poll ONE pinned instance — the pod at `pod_ip` — until `predicate` holds on
 /// its value, and return that value.
 ///
-/// # Why pinned, and not [`poll_until_any_instance_above`]
+/// # Why pinned
 ///
-/// "Some instance rose" is the right question when the test does not control
-/// which handler acts. When the test CALLED a specific pod, it is the wrong
-/// one: any-instance lets a rise on one handler and a fall on the other satisfy
-/// a single pod's before/after, or lets another suite's activity satisfy it.
+/// When the test reads a value about a specific pod, any other instance's
+/// series is the wrong one — and after a roll a terminated predecessor's
+/// series is still returned for its staleness window.
 ///
 /// # Every read is a sampled, eventually-consistent value
 ///
@@ -1128,8 +779,9 @@ pub fn instance_for_pod_ip<'a>(
 /// # Only for values no other suite can move against the predicate
 ///
 /// Pinning isolates the POD, not the test: suites share pods. Use this for
-/// presence, for monotonic counters (`>= own baseline + n`), and for values
-/// published once from config. Never assert the VALUE of a pod-wide occupancy
+/// presence and for values published once from config — never to wait on or
+/// assert a counter (a counter is process-wide, so it is not evidence about
+/// one test's meeting). Never assert the VALUE of a pod-wide occupancy
 /// gauge (e.g. `mh_media_registered_meetings`, `mh_media_egress_edges`):
 /// concurrent suites move it in both directions, so a rise or fall may never be
 /// observed. Prove per-meeting state from the service's direct replies instead,
@@ -1447,21 +1099,9 @@ pub fn planned_margin_drift_verdict(
     Ok(())
 }
 
-/// Failure bound for a settled per-pod baseline ([`settled_baseline`]): two
-/// reads a scrape apart agreeing. A PRECONDITION bound, never a pass
-/// condition; under cluster load the notification and push chains converge in
-/// several non-equal rounds of the settle. One home for every suite.
-pub const BASELINE_SETTLE_BOUND: Duration = Duration::from_secs(90);
-
 /// Failure bound for a pinned-pod counter becoming visible
 /// ([`poll_until_pinned_instance`]). Never a pass condition. One home.
 pub const PINNED_METRIC_BOUND: Duration = Duration::from_secs(90);
-
-/// Per-pod sum of MH's frame-drop counter for one `reason` token.
-#[must_use]
-pub fn reason_promql(reason: &str) -> String {
-    format!(r#"sum by (instance) (mh_media_frames_dropped_total{{reason="{reason}"}})"#)
-}
 
 #[cfg(test)]
 mod tests {
@@ -1709,134 +1349,11 @@ mod tests {
     }
 
     #[test]
-    fn passes_when_old_instance_gone_and_new_instance_above_zero() {
-        // Baseline captured before a rollover: only the old pod present at 5.
-        let baseline =
-            results_to_instance_map(TEST_PROMQL, &instance_response(&[("10.0.0.1:8081", "5")]));
-        // After the rollover the old pod's series expired and a FRESH pod
-        // (new IP → absent from baseline) is at 1. The inflated cluster-wide
-        // sum would have blocked this; per-instance it must PASS.
-        let current =
-            results_to_instance_map(TEST_PROMQL, &instance_response(&[("10.0.0.2:8081", "1")]));
-        assert!(any_instance_exceeds_baseline(&baseline, &current));
-    }
-
-    #[test]
-    fn does_not_pass_when_all_present_and_none_increased() {
-        let baseline = results_to_instance_map(
-            TEST_PROMQL,
-            &instance_response(&[("10.0.0.1:8081", "5"), ("10.0.0.2:8081", "3")]),
-        );
-        // Same instances, identical values — nothing incremented.
-        let current = results_to_instance_map(
-            TEST_PROMQL,
-            &instance_response(&[("10.0.0.1:8081", "5"), ("10.0.0.2:8081", "3")]),
-        );
-        assert!(!any_instance_exceeds_baseline(&baseline, &current));
-    }
-
-    /// The wrapper AGREES with the rule on the rollover case — the `true` arm.
-    ///
-    /// # Why this case, specifically
-    ///
-    /// The plausible wrong re-derivation iterates the BASELINE's keys and looks
-    /// each up in `current`. That misses a brand-new instance entirely and
-    /// returns `false` where the rule returns `true` — and a test built on two
-    /// stable instances passes against exactly that bug. The rollover case is the
-    /// one that separates them.
-    ///
-    /// This pins `any_instance_exceeds_baseline` as a genuine wrapper rather than
-    /// a second implementation that happens to agree today, which is what keeps
-    /// it in lockstep with its TypeScript mirror
-    /// (`packages/web-app/e2e/instanceCounters.ts`) when the convention changes
-    /// on one side only.
-    #[test]
-    fn wrapper_and_rule_agree_on_the_rollover_case() {
-        let baseline =
-            results_to_instance_map(TEST_PROMQL, &instance_response(&[("10.0.0.1:8081", "5")]));
-        let current =
-            results_to_instance_map(TEST_PROMQL, &instance_response(&[("10.0.0.2:8081", "1")]));
-
-        let risen = instances_exceeding_baseline(&baseline, &current);
-        assert_eq!(risen, vec!["10.0.0.2:8081".to_string()]);
-        assert_eq!(
-            any_instance_exceeds_baseline(&baseline, &current),
-            !risen.is_empty()
-        );
-        assert!(any_instance_exceeds_baseline(&baseline, &current));
-    }
-
-    /// The wrapper agrees with the rule on the NEGATIVE case — the `false` arm.
-    ///
-    /// Without this arm the pair of assertions above passes against a wrapper
-    /// hardcoded to `true`, so the agreement claim would be vacuous.
-    #[test]
-    fn wrapper_and_rule_agree_when_nothing_rose() {
-        let snapshot = results_to_instance_map(
-            TEST_PROMQL,
-            &instance_response(&[("10.0.0.1:8081", "5"), ("10.0.0.2:8081", "3")]),
-        );
-        let risen = instances_exceeding_baseline(&snapshot, &snapshot);
-        assert!(risen.is_empty());
-        assert_eq!(
-            any_instance_exceeds_baseline(&snapshot, &snapshot),
-            !risen.is_empty()
-        );
-        assert!(!any_instance_exceeds_baseline(&snapshot, &snapshot));
-    }
-
-    /// The risen set is SORTED and names every riser, so a caller can key on a
-    /// specific instance and a diagnostic is deterministic across runs.
-    #[test]
-    fn the_risen_set_is_sorted_and_complete() {
-        let baseline = results_to_instance_map(
-            TEST_PROMQL,
-            &instance_response(&[("10.0.0.9:8081", "1"), ("10.0.0.1:8081", "1")]),
-        );
-        let current = results_to_instance_map(
-            TEST_PROMQL,
-            &instance_response(&[
-                ("10.0.0.9:8081", "2"),
-                ("10.0.0.1:8081", "2"),
-                ("10.0.0.5:8081", "7"),
-            ]),
-        );
-        assert_eq!(
-            instances_exceeding_baseline(&baseline, &current),
-            vec![
-                "10.0.0.1:8081".to_string(),
-                "10.0.0.5:8081".to_string(),
-                "10.0.0.9:8081".to_string(),
-            ]
-        );
-    }
-
-    /// Exactly-one-rose is expressible as a membership read over the rule, which
-    /// is why no separate named-instance predicate exists.
-    #[test]
-    fn a_named_instance_check_is_a_membership_read_over_the_one_rule() {
-        let baseline = results_to_instance_map(
-            TEST_PROMQL,
-            &instance_response(&[("10.0.0.1:8081", "1"), ("10.0.0.2:8081", "1")]),
-        );
-        let current = results_to_instance_map(
-            TEST_PROMQL,
-            &instance_response(&[("10.0.0.1:8081", "1"), ("10.0.0.2:8081", "4")]),
-        );
-        let risen = instances_exceeding_baseline(&baseline, &current);
-        assert_eq!(risen, vec!["10.0.0.2:8081".to_string()]);
-        assert!(risen.iter().any(|i| i == "10.0.0.2:8081"));
-        assert!(!risen.iter().any(|i| i == "10.0.0.1:8081"));
-    }
-
-    #[test]
     fn empty_result_is_an_empty_map_not_an_error() {
         // A successful query for a not-yet-observed series (e.g. a failure-only
         // counter) is legitimately zero, DISTINCT from a query error.
         let map = instance_map_from_query(TEST_PROMQL, Ok(instance_response(&[])));
         assert!(map.is_empty());
-        // And an empty baseline vs an empty current does not pass.
-        assert!(!any_instance_exceeds_baseline(&map, &map));
     }
 
     #[test]
@@ -1919,38 +1436,6 @@ mod tests {
                 "simulated Prometheus outage".to_string(),
             )),
         );
-    }
-
-    #[test]
-    fn instance_maps_equal_matches_same_instances_and_values() {
-        let a = results_to_instance_map(
-            TEST_PROMQL,
-            &instance_response(&[("10.0.0.1:8081", "5"), ("10.0.0.2:8081", "3")]),
-        );
-        let b = results_to_instance_map(
-            TEST_PROMQL,
-            &instance_response(&[("10.0.0.2:8081", "3"), ("10.0.0.1:8081", "5")]),
-        );
-        assert!(instance_maps_equal(&a, &b));
-    }
-
-    #[test]
-    fn instance_maps_equal_rejects_same_keys_different_values() {
-        let a = results_to_instance_map(TEST_PROMQL, &instance_response(&[("10.0.0.1:8081", "5")]));
-        let b = results_to_instance_map(TEST_PROMQL, &instance_response(&[("10.0.0.1:8081", "6")]));
-        assert!(!instance_maps_equal(&a, &b));
-    }
-
-    #[test]
-    fn instance_maps_equal_rejects_when_key_set_differs() {
-        // The stabilize loop relies on this to retry across a series expiry: an
-        // instance present in one read and gone in the other is NOT stable.
-        let a = results_to_instance_map(
-            TEST_PROMQL,
-            &instance_response(&[("10.0.0.1:8081", "5"), ("10.0.0.2:8081", "3")]),
-        );
-        let b = results_to_instance_map(TEST_PROMQL, &instance_response(&[("10.0.0.1:8081", "5")]));
-        assert!(!instance_maps_equal(&a, &b));
     }
 
     #[test]

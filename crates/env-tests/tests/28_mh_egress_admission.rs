@@ -3,19 +3,75 @@
 //! on egress bandwidth, not connection count").
 //!
 //! ONE `#[tokio::test]` brings up ONE run-owned MH, places ONE meeting on it
-//! and drives THAT handler past the DEPLOYED stream ceiling through REAL GC/MC
-//! joins, then asserts it refused admission and counted it. Every failure
-//! message names its phase: PRECONDITION / JOIN-FANOUT / ADMISSION / GAUGES /
-//! ALERT-JOIN-EMPTY (and the fixtures' own tokens for the MH pool, the
-//! placement search and the meeting end) — so a flaky join is triaged as the
-//! environment, never as admission logic.
+//! and asks THAT handler, through REAL GC/MC joins, for more egress streams
+//! than its DEPLOYED stream ceiling. It asserts what the meeting's own
+//! participants observe, and nothing else:
+//!
+//! - ADMITTED (positive control): below the ceiling the handler works. The
+//!   first participant's declared slots are filled on the owned handler, and a
+//!   frame another participant sends through the owned MH arrives on one of
+//!   those slots — so that egress stream was installed there.
+//! - REMOVAL: once the whole meeting has declared (P x S streams, more than
+//!   the ceiling — asserted by sizing), EVERY participant receives a
+//!   `MediaHandlerSet` that no longer lists the owned handler. That the two
+//!   happen in that order is what is observed; that the ceiling is WHY is not
+//!   (next section).
+//! - Throughout: every FILLED audio slot in every `StreamAssignments` any
+//!   participant receives names the owned handler, so the meeting's load was
+//!   on the run-owned MH and on no baseline MH.
+//! - AFTER-REMOVAL: the participants then leave one at a time, and every one
+//!   still in the meeting reads its signalling up to MC's `ParticipantLeft`
+//!   for each departure. No `StreamAssignments` it receives on the way has a
+//!   filled slot — on a removed handler, a baseline one or a replacement. The
+//!   bound is that roster message, never a quiet interval; the first to leave
+//!   is the one participant with no such round.
+//!
+//! Every failure message names its phase: PRECONDITION / JOIN-FANOUT /
+//! ADMITTED / REMOVAL / AFTER-REMOVAL / GAUGES / ALERT-JOIN-EMPTY (and the fixtures' own
+//! tokens for the MH pool, the placement search and the meeting end) — so a
+//! flaky join is triaged as the environment, never as admission logic.
+//!
+//! # What this does NOT prove (and where it is proven)
+//!
+//! No admission counter is read — `mh_media_stream_admission_total` is not
+//! something a participant observes, and reasons and counts are service-level
+//! claims. WHY the handler left the set is therefore NOT asserted here — the
+//! test observes a meeting sized past the ceiling and then the handler's
+//! removal, and does not tie the one to the other. The cause is proven at
+//! service level:
+//!
+//! - MH refuses the policy that would cross its ceiling WHOLE, keeps the prior
+//!   generation live, and counts it `rejected_stream_ceiling` (and the
+//!   admitted ones `admitted`):
+//!   `crates/mh-service/tests/stream_admission_integration.rs::admission_is_counted_by_outcome_and_the_ratio_follows`;
+//!   that the refusal reaches MC on MH's heartbeat as `STREAM_CEILING`:
+//!   `crates/mh-service/tests/mc_heartbeat_integration.rs` (the
+//!   `ApplyRefusal::StreamCeiling` case).
+//! - MC declares a handler refusing its own push for capacity Impaired
+//!   (`apply_lag`), removes it and releases the meeting on it:
+//!   `crates/mc-service/tests/handler_detection_integration.rs::a_real_capacity_refusal_of_mcs_push_is_declared_within_two_intervals`.
+//!
+//! What this test adds is the deployed outcome: with the REAL budget, the REAL
+//! slot cap and REAL joins, a meeting sized past the ceiling is seen to lose
+//! the handler, and a meeting below it is forwarded.
+//!
+//! "The ceiling held" is NOT asserted from `StreamAssignments`, because it
+//! cannot be: a filled slot is MC's INTENT (composed from MC's slot table,
+//! `crates/mc-service/src/media_signaling/assignments.rs`), sent to the
+//! subscriber whether or not MH installed the edge. One filled slot on a
+//! handler is one MH egress stream (`media_routing/slots.rs::render`: one
+//! `EgressStreamPlan` per (subscriber, kind, slot ordinal) with an edge), but
+//! MC fills all P x S of them, so the participants collectively SEE more
+//! filled slots on the owned handler than its ceiling — the `S9:` line prints
+//! that count beside the ceiling. A frame-delivery count would be sound in
+//! principle; it is not taken, because how many streams MH admitted is the
+//! service-level tests' claim (above), not this one's.
 //!
 //! # The overload happens ONLY on an MH this run owns
 //!
 //! A handler at its ceiling refuses every new stream and drops out of GC
-//! placement, so overloading a BASELINE MH starves every other media suite and
-//! couples them through its counters. This test therefore uses resources it
-//! owns and can uniquely identify:
+//! placement, so overloading a BASELINE MH starves every other media suite.
+//! This test therefore uses resources it owns and can uniquely identify:
 //!
 //! - It runs inside `MhPool::run_leg` (bare `#[serial]`, enforced by
 //!   `env_tests::resilience_hygiene`): one MH brought up with `mh.sh up
@@ -30,27 +86,14 @@
 //!   client says (`crates/mc-service/src/media_routing/slots.rs` "One general
 //!   rule", `connectivity.rs` "Source"). So every stream of the meeting lands
 //!   on the owned MH and the baseline member carries none. That is asserted,
-//!   not assumed: every FILLED slot in every `StreamAssignments` a participant
-//!   receives must name the owned handler (at least one must be seen). No
-//!   baseline pod's counter is read for this: a baseline MH's
-//!   `rejected_stream_ceiling` is shared by every meeting on it, so it is not
-//!   evidence about this one.
-//! - MC answers the refusal by declaring the handler impaired (`apply_lag`,
-//!   cause `stream_ceiling`), REMOVING it from the meeting's set, releasing the
-//!   meeting on it and asking GC for a replacement (mc-service
-//!   `media_routing/handler_health.rs` and `replacement.rs`; observed on the
-//!   live cluster within about two seconds of the first refusal). That does
-//!   not move the load: the survivor and any replacement are handlers no
-//!   participant here ever dials, so they carry a registration and no stream.
-//!   It does bound what this test may assert about the owned MH afterwards —
-//!   its occupancy gauges fall back to their baseline, so only its monotonic
-//!   admission counters are read after the overload.
-//! - Every per-pod read (ceiling, edges, registered meetings, the admission
-//!   counters) is pinned to the owned pod's IP. A fresh
-//!   run-owned MH holds exactly the meeting under test (asserted from its
-//!   `mh_media_registered_meetings` once the meeting is placed, and never more
-//!   than it afterwards), so its counter deltas are this meeting's and its
-//!   baselines need no settling.
+//!   not assumed (the "Throughout" check above; at least one filled slot must
+//!   be seen).
+//! - After the removal MC asks GC for a replacement. That does not move the
+//!   load: the survivor and any replacement are handlers no participant here
+//!   ever dials, so they carry a registration and no stream. That is checked
+//!   as far as the participants' own signalling reaches: no slot is filled in
+//!   anything a participant receives from its removal to the last departure
+//!   it witnesses (AFTER-REMOVAL above).
 //!
 //! # Why real joins, not a direct `RegisterMeeting`
 //!
@@ -68,57 +111,55 @@
 //! # Sizing — deterministic, read from the live system
 //!
 //! Nothing here is a literal: the ceiling is read from the owned MH's
-//! `mh_media_egress_stream_ceiling`, the per-subscriber slot cap from the
-//! deployed MC ConfigMap. Each participant declares `S = min(P - 1,
-//! MC_MAX_AUDIO_RECEIVE_SLOTS)` audio slots and `P` is the smallest participant
-//! count with `P * S > 2 * ceiling` (`size_s9_meeting`). That is the
-//! pigeonhole bound for a meeting spread over two handlers by ANY edge chooser;
-//! here every stream is on ONE handler, so the meeting is over-sized by about
-//! a factor of two. That is deliberate: the sizing and the economic participant
-//! limit (`MAX_S9_PARTICIPANTS`) live in `env_tests::fixtures::egress_admission`,
-//! their ONE home, because `01_mh_deployment_config.rs` bounds the Kind budget
-//! from ABOVE against the same limit. The figures are derived at run time and
-//! printed as the `S9:` line, never recorded here (a restated ceiling goes
-//! stale the moment the profile or MH's overhead constant moves): P AC
-//! registrations, P MH sessions, and the owned handler briefly carries up to a
-//! ceiling's worth of concurrent egress streams during this test.
+//! `mh_media_egress_stream_ceiling` (a config-published gauge), the
+//! per-subscriber slot cap from the deployed MC ConfigMap. Each participant
+//! declares `S = min(P - 1, MC_MAX_AUDIO_RECEIVE_SLOTS)` audio slots and `P` is
+//! the smallest participant count with `P * S > 2 * ceiling`
+//! (`size_s9_meeting`). That is the pigeonhole bound for a meeting spread over
+//! two handlers by ANY edge chooser; here every stream is on ONE handler, so
+//! the meeting is over-sized by about a factor of two. That is deliberate: the
+//! sizing and the economic participant limit (`MAX_S9_PARTICIPANTS`) live in
+//! `env_tests::fixtures::egress_admission`, their ONE home, because
+//! `01_mh_deployment_config.rs` bounds the Kind budget from ABOVE against the
+//! same limit. The figures are derived at run time and printed as the `S9:`
+//! line, never recorded here (a restated ceiling goes stale the moment the
+//! profile or MH's overhead constant moves): P AC registrations, P MH
+//! sessions, and the owned handler briefly carries up to a ceiling's worth of
+//! concurrent egress streams during this test.
 //!
-//! # Which guard trips — asserted, not assumed
+//! # Which guard would trip
 //!
 //! MH checks the stream ceiling BEFORE the aggregate edge bound, and refuses to
 //! boot when the ceiling exceeds that bound; the per-meeting egress-stream
-//! bound is a request-validation step that would count `rejected_invalid`, a
-//! DIFFERENT label. The PRECONDITION phase asserts from the live ConfigMap
-//! (the ONE generation every MH pod, the owned one included, runs) that neither
-//! other bound can trip first, and the ADMISSION phase keys on the exact
-//! `rejected_stream_ceiling` label alone (never summed with
-//! `mh_media_policy_applies_total`). The positive control is on the SAME pod:
-//! the owned MH's `admitted` rose too, so the refusal is the ceiling binding,
-//! not a handler refusing everything. Assertions are deltas from the owned
-//! pod's pre-placement values, never an exact admission count.
+//! bound is a request-validation step (an INVALID refusal, which MC treats as
+//! its own contract fault and never as a removal). The PRECONDITION phase
+//! asserts from the live ConfigMap (the ONE generation every MH pod, the owned
+//! one included, runs) that neither other bound can be reached first by this
+//! meeting. (That rules those two bounds out by configuration; it does not
+//! make the removal's cause an observation of this test.)
 //!
 //! # No wall-clock gate
 //!
-//! Counters are polled to a bound (`poll_until_pinned_instance`); nothing
-//! sleeps-then-asserts, and no latency is asserted. The rejection RATIO gauge
-//! is asserted for presence and range only: MH is scraped on its job's
-//! `scrape_interval` (`infra/kubernetes/observability/prometheus.yml`), which
-//! is not aligned with the ratio's window buckets, so a transient ratio value
-//! can be invisible.
+//! Every wait is a bounded read of the participants' own signalling or media;
+//! nothing sleeps-then-asserts, and no latency is asserted.
 //!
-//! # The one fleet-wide phase
+//! # The two fleet-wide phases — presence and label shape only
 //!
-//! ALERT-JOIN-EMPTY evaluates the two gauge-vs-gauge MH alert expressions over
-//! EVERY live MH pod (the owned one included). It is read-only and asserts only
-//! that the label sets match per pod, whatever the values, so it does not
-//! depend on any other suite being quiet.
+//! GAUGES requires the rejection-ratio gauge to EXIST on every live MH pod
+//! (its value is derived from process-wide counters and is not read) and the
+//! threshold gauge — published once from config — to equal the deployed
+//! ConfigMap. ALERT-JOIN-EMPTY evaluates the two gauge-vs-gauge MH alert
+//! expressions with their comparison made `bool`, over EVERY live MH pod, and
+//! asserts only WHICH instances the join returns a series for: a label-set
+//! check, whatever the values. Both are read-only and depend on no other suite
+//! being quiet.
 //!
 //! # Cleanup — inside the leg
 //!
 //! The meeting ends INSIDE the leg, before the scaffold tears the owned MH
-//! down: every participant leaves gracefully and MC's end and release of THIS
-//! meeting (and of every placement miss) are proved from per-meeting Loki
-//! lines (`meeting_end::leave_and_await_ended`). A meeting still live at
+//! down: every participant leaves gracefully (one at a time, AFTER-REMOVAL)
+//! and MC's end and release of THIS meeting (and of every placement miss) are
+//! proved from per-meeting Loki lines (`meeting_end::await_ended`). A meeting still live at
 //! teardown would be re-placed by MC onto a baseline MH — the load this test
 //! exists to keep off them (`40_resilience.rs` header). A panic before that
 //! point still tears the owned MH down (`run_leg`), and the pool's Drop prints
@@ -139,8 +180,9 @@
 
 #![cfg(feature = "flows")]
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use env_tests::fixtures::alert_rules_loaded::{alert_expr_in_yaml, RULES_DIR};
 use env_tests::fixtures::egress_admission::{
@@ -152,28 +194,37 @@ use env_tests::fixtures::kube::{
 };
 use env_tests::fixtures::loki::require_loki;
 use env_tests::fixtures::mc_session::{JoinDeclaration, MhSession};
-use env_tests::fixtures::meeting_end::leave_and_await_ended;
+use env_tests::fixtures::media::{assert_relayed_on_slot, bind_until_received};
+use env_tests::fixtures::meeting_end::await_ended;
 use env_tests::fixtures::metrics::{
-    gauge_by_pods, instance_for_pod_ip, instance_is_pod, poll_until_pinned_instance,
-    PINNED_METRIC_BOUND,
+    gauge_by_pods, gauge_on_live_pod, instance_for_pod_ip, instance_is_pod,
 };
 use env_tests::fixtures::mh_pool::MhPool;
 use env_tests::fixtures::owned_placement::{live_placement_attempts, place_on_owned};
-use env_tests::fixtures::participant::{reach, slots_of, Participant, AUDIO};
-use env_tests::fixtures::resilience_legs::{
-    connected_cluster, pinned, MH_REGISTERED_MEETINGS, POLL,
+use env_tests::fixtures::participant::{
+    reach, settle_window, slots_of, Participant, AUDIO, VIEW_MARGIN,
 };
+use env_tests::fixtures::resilience_legs::connected_cluster;
 use env_tests::fixtures::{AuthClient, GcClient, PrometheusClient};
 use env_tests::repo_root;
-use proto_gen::dark_tower::signaling::v1::server_message;
+use proto_gen::dark_tower::signaling::v1::{server_message, StreamAssignments};
 use serial_test::serial;
 
-/// Rig bound on MC pushing, MH refusing, and Prometheus scraping the count.
-const ADMISSION_BOUND: Duration = Duration::from_secs(120);
+/// Rig bound from the last declaration to every participant having been told
+/// the owned handler is gone (a failure bound; the removal was observed about
+/// two seconds after the declarations).
+const REMOVAL_BOUND: Duration = Duration::from_secs(120);
 
-/// How long one participant's signalling stream must stay quiet before the
-/// drain moves on (a cadence, not a bound on MC).
-const DRAIN_QUIET: Duration = Duration::from_millis(500);
+/// Rig bound on MC announcing a cleanly-departed participant to the others (a
+/// failure bound; a clean close is removed from the roster at once).
+const LEFT_BOUND: Duration = Duration::from_secs(60);
+
+/// How long one participant's signalling stream is read before the round moves
+/// to the next participant (a cadence, not a bound on MC).
+const READ_SLICE: Duration = Duration::from_millis(100);
+
+/// The marker byte of the positive control's frames.
+const MARK: u8 = 0xA9;
 
 /// Smallest `P` satisfying the pigeonhole condition (see the module doc), with
 /// the slots each participant declares — or a PRECONDITION failure naming the
@@ -191,82 +242,110 @@ fn size_meeting(ceiling: u64, slot_cap: u64) -> (u64, u64) {
     })
 }
 
-fn admission_promql(outcome: &str) -> String {
-    format!("sum by (instance) (mh_media_stream_admission_total{{outcome=\"{outcome}\"}})")
-}
-
 /// Bound on a config gauge appearing for every live MH pod (a scrape or two).
 const GAUGE_PRESENT_BOUND: Duration = Duration::from_secs(60);
 
-/// An eagerly-published MH gauge, read from the pod at `pod_ip` and no other
-/// (`resilience_legs::pinned`: absence is a presence failure, never a zero).
-async fn owned_gauge(prom: &PrometheusClient, metric: &str, pod_ip: &str, phase: &str) -> f64 {
-    pinned(
-        prom,
-        &format!("max by (instance) ({metric})"),
-        pod_ip,
-        &format!("{phase} (owned MH `{metric}`)"),
-    )
-    .await
+/// What the meeting's participants were told about slots on the owned handler.
+#[derive(Default)]
+struct Observed {
+    /// Every `(participant index, slot id)` seen FILLED on the owned handler.
+    /// MC's intent, not MH's admissions (module doc): printed, never compared
+    /// with the ceiling.
+    filled_on_owned: BTreeSet<(usize, u32)>,
 }
 
-/// Read every participant's signalling stream until it is quiet (so MC is
-/// never back-pressured by an unread client), keeping each participant's view
-/// and handler sets current, and CHECK what it carries: every FILLED audio slot
-/// names the owned handler (module doc: nobody is connected to anything else).
-/// Returns how many filled slots were seen, so the caller can refuse a vacuous
-/// pass.
-async fn drain_on_owned(phase: &str, ps: &mut [Participant], owned: &str) -> usize {
-    let mut filled = 0;
-    for p in ps.iter_mut() {
-        while let Some(m) = p
-            .session
-            .try_read(DRAIN_QUIET)
-            .await
-            .and_then(|m| m.message)
-        {
-            match m {
-                server_message::Message::MediaHandlerSet(set) => p.sets.apply(&set),
-                server_message::Message::StreamAssignments(view) => {
-                    // `None` once MC has removed the refusing handler from the
-                    // set (module doc): from then on NO slot may be filled.
-                    let owned_ref = p.sets.ref_for_url(owned);
-                    for a in slots_of(&view, AUDIO) {
-                        if a.sender_id.is_none() {
-                            continue;
-                        }
-                        assert!(
-                            owned_ref == Some(a.handler_ref),
-                            "{phase}: {}'s slot {} is filled on handler_ref {}, not the run-owned \
-                             MH ({owned}, handler_ref {owned_ref:?} in its current set {:?}). No \
-                             participant opened a session to any other handler, so MC placed an \
-                             edge on a handler it never observed the pair on — and this \
-                             meeting's load is now on a BASELINE MH.",
-                            p.label,
-                            a.slot_id,
-                            a.handler_ref,
-                            p.sets.urls()
-                        );
-                        filled += 1;
-                    }
-                    p.view = Some(view);
-                }
-                server_message::Message::Error(e) => {
-                    panic!("{phase}: MC rejected {}'s request: {}", p.label, e.message)
-                }
-                // Roster traffic and directives. Nothing is logged: it carries names.
-                _ => {}
+/// CHECK one `StreamAssignments` participant `i` received: every FILLED audio
+/// slot names the owned handler in the participant's CURRENT set (module doc:
+/// nobody is connected to anything else) — so once MC has removed the owned
+/// handler from that set, no slot may be filled at all.
+fn check_view(
+    phase: &str,
+    i: usize,
+    p: &Participant,
+    owned: &str,
+    view: &StreamAssignments,
+    observed: &mut Observed,
+) {
+    let owned_ref = p.sets.ref_for_url(owned);
+    for a in slots_of(view, AUDIO) {
+        if a.sender_id.is_none() {
+            continue;
+        }
+        assert!(
+            owned_ref == Some(a.handler_ref),
+            "{phase}: {}'s slot {} is filled on handler_ref {}, not the run-owned MH ({owned}, \
+             handler_ref {owned_ref:?} in its current set {:?}; None = MC has removed it, and \
+             then no slot may be filled at all). No participant opened a session to any other \
+             handler, so MC placed an edge on a handler it never observed the pair on — and \
+             this meeting's load is now on a handler that is not the run-owned one.",
+            p.label,
+            a.slot_id,
+            a.handler_ref,
+            p.sets.urls()
+        );
+        observed.filled_on_owned.insert((i, a.slot_id));
+    }
+}
+
+/// Read participant `i`'s signalling for at most `slice`, keeping its view and
+/// handler sets current and CHECKING every view ([`check_view`]). Reading every
+/// participant in rounds also keeps MC from being back-pressured by an unread
+/// client.
+async fn read_checked(
+    phase: &str,
+    i: usize,
+    p: &mut Participant,
+    owned: &str,
+    slice: Duration,
+    observed: &mut Observed,
+) {
+    while let Some(m) = p.session.try_read(slice).await.and_then(|m| m.message) {
+        match m {
+            server_message::Message::MediaHandlerSet(set) => p.sets.apply(&set),
+            server_message::Message::StreamAssignments(view) => {
+                check_view(phase, i, p, owned, &view, observed);
+                p.view = Some(view);
             }
+            server_message::Message::ParticipantLeft(left) => {
+                p.left.insert(left.participant_id);
+            }
+            server_message::Message::Error(e) => {
+                panic!("{phase}: MC rejected {}'s request: {}", p.label, e.message)
+            }
+            // Roster traffic and directives. Nothing is logged: it carries names.
+            _ => {}
         }
     }
-    filled
+}
+
+/// Read participant `i` through the CHECKED reader until MC has announced that
+/// `departed` left: every `StreamAssignments` it received up to that roster
+/// message has been through [`check_view`]. The bound is a FAILURE.
+async fn read_checked_until_left(
+    i: usize,
+    p: &mut Participant,
+    owned: &str,
+    departed: (&'static str, &str),
+    observed: &mut Observed,
+) {
+    let (departed_label, departed_id) = departed;
+    let deadline = Instant::now() + LEFT_BOUND;
+    while !p.left.contains(departed_id) {
+        assert!(
+            Instant::now() < deadline,
+            "AFTER-REMOVAL: {} saw no ParticipantLeft for {departed_label} within {LEFT_BOUND:?} \
+             of its graceful leave, so nothing bounds the after-removal read",
+            p.label
+        );
+        read_checked("AFTER-REMOVAL", i, p, owned, READ_SLICE, observed).await;
+    }
 }
 
 /// `#[serial]`: this binary mutates the MH pool (`env_tests::resilience_hygiene`
 /// requires every test in a pool-mutating binary to be serialized).
 #[tokio::test]
 #[serial]
-async fn test_mh_refuses_admission_past_the_deployed_stream_ceiling() {
+async fn test_a_meeting_sized_past_the_deployed_stream_ceiling_loses_that_handler() {
     // The shared leg scaffold: baseline before, the body in its own task, the
     // asserted owner teardown + GC settle on EVERY path, baseline after.
     MhPool::run_leg(|pool, prom_url| async move { leg(pool, &prom_url).await }).await;
@@ -292,21 +371,24 @@ async fn leg(pool: Arc<MhPool>, prom_url: &str) {
     // the owned one is up: the owned pod must be one of them (the pin names a
     // live handler), and the rest are the baseline pods this test must not load.
     let mh_pods = live_mh_pods().await;
-    assert!(
-        mh_pods.iter().any(|p| p.ip == pod_ip),
-        "PRECONDITION: the run-owned MH (slot {}, pod {}, {pod_ip}) is not among the live MH \
-         pods {:?}",
-        slot.slot,
-        slot.pod,
-        mh_pods.iter().map(|p| (&p.name, &p.ip)).collect::<Vec<_>>()
-    );
+    let owned_pod = mh_pods.iter().find(|p| p.ip == pod_ip).unwrap_or_else(|| {
+        panic!(
+            "PRECONDITION: the run-owned MH (slot {}, pod {}, {pod_ip}) is not among the \
+                 live MH pods {:?}",
+            slot.slot,
+            slot.pod,
+            mh_pods.iter().map(|p| (&p.name, &p.ip)).collect::<Vec<_>>()
+        )
+    });
 
     let ceiling = {
-        let v = owned_gauge(
+        // A CONFIG-PUBLISHED gauge (derived once from the budget at boot), read
+        // from the owned pod and no other.
+        let v = gauge_on_live_pod(
             &prom,
             "mh_media_egress_stream_ceiling",
-            &pod_ip,
-            "PRECONDITION",
+            owned_pod,
+            GAUGE_PRESENT_BOUND,
         )
         .await;
         assert!(
@@ -330,8 +412,8 @@ async fn leg(pool: Arc<MhPool>, prom_url: &str) {
     assert!(
         per_meeting >= participants * slots,
         "PRECONDITION: MH_MAX_EGRESS_STREAMS_PER_MEETING={per_meeting} is below this meeting's \
-         {} streams, all on the run-owned handler; the per-meeting bound (rejected_invalid) could \
-         trip instead of the stream ceiling and make this test vacuous.",
+         {} streams, all on the run-owned handler; the per-meeting bound (an INVALID refusal, \
+         which MC never answers with a removal) would trip instead of the stream ceiling.",
         participants * slots
     );
     let edge_bound = configmap_u64(&mh_config, "MH_MAX_TOTAL_EGRESS_EDGES");
@@ -341,50 +423,17 @@ async fn leg(pool: Arc<MhPool>, prom_url: &str) {
          {ceiling}; MH refuses to boot in that state, so the running pods predate the ConfigMap; \
          {REDEPLOY_HINT}."
     );
-    eprintln!(
-        "S9: ceiling={ceiling} slot_cap={slot_cap} -> {participants} participants x {slots} slots"
-    );
-
-    // The owned MH before anything is placed on it. It is fresh, and a
-    // placement miss never lands on it, so these values move only for the
-    // meeting under test — no settling needed.
-    let edges_before = owned_gauge(&prom, "mh_media_egress_edges", &pod_ip, "PRECONDITION").await;
-    let registered_before = pinned(
-        &prom,
-        MH_REGISTERED_MEETINGS,
-        &pod_ip,
-        "PRECONDITION (owned MH registered-meetings baseline)",
-    )
-    .await;
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "ceiling and slots are small integers, far below 2^53"
-    )]
-    let (ceiling_f, slots_f) = (ceiling as f64, slots as f64);
+    // The positive control needs ONE participant's slots to fit under the
+    // ceiling on a fresh handler (true for every ceiling >= 2 by the sizing
+    // arithmetic; asserted so a sizing change cannot make it vacuous).
     assert!(
-        ceiling_f - edges_before >= slots_f,
-        "PRECONDITION (foreign-mh-activity): the freshly started run-owned MH already carries \
-         {edges_before} of {ceiling} streams ({registered_before} meetings), leaving less than \
-         one participant's {slots} slots — something other than this test placed load on it, and \
-         the positive control (an ADMITTED decision) could starve."
+        slots <= ceiling,
+        "PRECONDITION: one participant's {slots} slots exceed the stream ceiling {ceiling}, so \
+         the ADMITTED positive control could not be admitted"
     );
-    let admitted_before = pinned(
-        &prom,
-        &admission_promql("admitted"),
-        &pod_ip,
-        "PRECONDITION (owned MH admitted baseline)",
-    )
-    .await;
-    let rejected_before = pinned(
-        &prom,
-        &admission_promql("rejected_stream_ceiling"),
-        &pod_ip,
-        "PRECONDITION (owned MH rejected_stream_ceiling baseline)",
-    )
-    .await;
     eprintln!(
-        "S9: run-owned MH slot {} ({owned}, pod {pod_ip}): {edges_before}/{ceiling} streams, \
-         {registered_before} meetings, admitted {admitted_before}, rejected {rejected_before}",
+        "S9: ceiling={ceiling} slot_cap={slot_cap} -> {participants} participants x {slots} slots \
+         on run-owned MH slot {} ({owned}, pod {pod_ip})",
         slot.slot
     );
 
@@ -409,18 +458,6 @@ async fn leg(pool: Arc<MhPool>, prom_url: &str) {
         meeting.attempts,
         first.offered()
     );
-    // The owned MH holds exactly the meeting under test.
-    poll_until_pinned_instance(
-        &prom,
-        MH_REGISTERED_MEETINGS,
-        &pod_ip,
-        PINNED_METRIC_BOUND,
-        POLL,
-        "JOIN-FANOUT (registered-on-owned)",
-        "the meeting registered on the owned MH (baseline + 1)",
-        |v| (v - registered_before - 1.0).abs() < f64::EPSILON,
-    )
-    .await;
 
     let mut ps = vec![first];
     for i in 1..users {
@@ -434,110 +471,126 @@ async fn leg(pool: Arc<MhPool>, prom_url: &str) {
     // through connectivity MH OBSERVES, so (a) a participant with no session
     // would have no edges and the meeting could never reach the ceiling, and
     // (b) with no session on the baseline member, no edge can be placed there.
+    // (`reach` resolves the dial token from each participant's CURRENT set, so
+    // the owned handler is in every participant's set here — the state REMOVAL
+    // below must see change.)
     let mut media: Vec<MhSession> = Vec::new();
     for p in &ps {
         media.push(reach("JOIN-FANOUT", p, &owned).await);
     }
 
-    // Every participant declares S audio slots (ids 0..S). Declarations are
-    // the structural changes that make MC re-render and push to the handler.
+    // ---- ADMITTED: below the ceiling, the owned handler forwards ------------
+    // P0 alone declares its S audio slots (ids 0..S): S streams, under the
+    // ceiling. MC fills them on the owned handler and the handler installs
+    // them — proved by a frame arriving on one of them.
     let slot_ids: Vec<u32> = (0..u32::try_from(slots).expect("slot count fits u32")).collect();
-    for p in &mut ps {
+    let mut observed = Observed::default();
+    ps[0].declare(&slot_ids, &[]).await;
+    let owned_ref = ps[0].sets.ref_for_url(&owned).unwrap_or_else(|| {
+        panic!(
+            "ADMITTED: P0's set {:?} lost the run-owned MH before any slot was declared",
+            ps[0].sets.urls()
+        )
+    });
+    let view_bound = settle_window(&cluster).await + VIEW_MARGIN;
+    ps[0]
+        .converge("ADMITTED", view_bound, |v, _| {
+            v.is_some_and(|v| {
+                slots_of(v, AUDIO)
+                    .iter()
+                    .any(|a| a.sender_id.is_some() && a.handler_ref == owned_ref)
+            })
+        })
+        .await;
+    let view = ps[0].view().clone();
+    check_view("ADMITTED", 0, &ps[0], &owned, &view, &mut observed);
+    let (source, source_slot) = slots_of(&view, AUDIO)
+        .iter()
+        .find_map(|a| a.sender_id.map(|s| (s, a.slot_id)))
+        .expect("converged on a filled slot");
+    let from = ps
+        .iter()
+        .position(|p| p.sender_id() == source)
+        .unwrap_or_else(|| {
+            panic!("ADMITTED: P0's slot {source_slot} names a sender that is no participant here")
+        });
+    let got = bind_until_received(
+        "ADMITTED (a frame through the run-owned MH, below its ceiling)",
+        media[0].connection(),
+        &[(media[from].connection(), MARK)],
+        &[],
+    )
+    .await;
+    assert_relayed_on_slot("ADMITTED", &got[&MARK], source_slot, MARK, ps[from].label);
+
+    // ---- REMOVAL: past the ceiling, the meeting loses the handler -----------
+    // Everyone else declares S audio slots. Declarations are the structural
+    // changes that make MC re-render and push; together the meeting now asks
+    // the owned handler for P x S streams, more than its ceiling.
+    for p in ps.iter_mut().skip(1) {
         p.declare(&slot_ids, &[]).await;
     }
-    let mut filled = drain_on_owned("JOIN-FANOUT", &mut ps, &owned).await;
-
-    // ---- ADMISSION: refused and counted ON THE OWNED POD --------------------
-    let rejected_after = poll_until_pinned_instance(
-        &prom,
-        &admission_promql("rejected_stream_ceiling"),
-        &pod_ip,
-        ADMISSION_BOUND,
-        Duration::from_secs(3),
-        &format!(
-            "ADMISSION: the run-owned MH did not count mh_media_stream_admission_total\
-             {{outcome=\"rejected_stream_ceiling\"}} after a {participants}-participant meeting, \
-             all of it connected to that handler alone, was driven past its stream ceiling of \
-             {ceiling} (baseline {rejected_before}). Check MH's `mh.session.policy` WARN with \
-             reason egress_stream_ceiling_exceeded and mh_media_policy_applies_total{{outcome}}"
-        ),
-        "above its pre-placement baseline",
-        |v| v > rejected_before,
-    )
-    .await;
-    // Positive control, on the SAME pod: the handler that refused also
-    // ADMITTED, so the refusal is the ceiling binding, not a handler refusing
-    // everything.
-    let admitted_after = poll_until_pinned_instance(
-        &prom,
-        &admission_promql("admitted"),
-        &pod_ip,
-        ADMISSION_BOUND,
-        Duration::from_secs(3),
-        &format!(
-            "ADMISSION (positive control): the run-owned MH refused (rejected_stream_ceiling \
-             {rejected_before} -> {rejected_after}) but never counted an ADMITTED decision \
-             (baseline {admitted_before}). The refusing handler never admitted below the ceiling, \
-             so the rejection proves less than it seems"
-        ),
-        "above its pre-placement baseline",
-        |v| v > admitted_before,
-    )
-    .await;
+    let still_listed = |ps: &[Participant]| -> Vec<&'static str> {
+        ps.iter()
+            .filter(|p| p.sets.ref_for_url(&owned).is_some())
+            .map(|p| p.label)
+            .collect()
+    };
+    let deadline = Instant::now() + REMOVAL_BOUND;
+    while !still_listed(&ps).is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "REMOVAL: {REMOVAL_BOUND:?} after a {participants}-participant meeting, all of it \
+             connected to the run-owned MH alone, declared {participants} x {slots} audio slots \
+             (more than that handler's stream ceiling of {ceiling}), {} participant(s) still \
+             list the handler in their MediaHandlerSet: {:?}. The meeting asked for more streams \
+             than the handler may carry and kept the handler. This test does not observe why; \
+             the two halves are proven in \
+             crates/mh-service/tests/stream_admission_integration.rs (MH refuses the policy \
+             that crosses its ceiling) and \
+             crates/mc-service/tests/handler_detection_integration.rs (MC removes a handler \
+             that refuses its push for capacity).",
+            still_listed(&ps).len(),
+            still_listed(&ps)
+        );
+        for (i, p) in ps.iter_mut().enumerate() {
+            read_checked("REMOVAL", i, p, &owned, READ_SLICE, &mut observed).await;
+        }
+    }
+    for p in &ps {
+        assert!(
+            p.sets.current().is_some(),
+            "REMOVAL: {} never received a MediaHandlerSet",
+            p.label
+        );
+    }
+    // Not vacuous: the meeting's slots WERE filled on the owned handler (and,
+    // by `check_view`, on no other) before it was removed.
+    assert!(
+        !observed.filled_on_owned.is_empty(),
+        "REMOVAL (streams-on-owned): no participant received a StreamAssignments with a filled \
+         audio slot — the placement check saw nothing"
+    );
     eprintln!(
-        "S9: on the run-owned MH, admitted {admitted_before} -> {admitted_after}, \
-         rejected_stream_ceiling {rejected_before} -> {rejected_after}"
-    );
-
-    // Those decisions are THIS meeting's: the owned MH holds no meeting but
-    // the one under test — or none at all, once MC has answered the refusal by
-    // removing the handler and releasing the meeting on it (module doc).
-    let registered_now = pinned(
-        &prom,
-        MH_REGISTERED_MEETINGS,
-        &pod_ip,
-        "ADMISSION (registered-exclusive)",
-    )
-    .await;
-    assert!(
-        registered_now <= registered_before + 1.0,
-        "ADMISSION (foreign-mh-activity): the owned MH holds {registered_now} meetings, expected \
-         at most the one under test (baseline {registered_before} + 1), so its admission counters \
-         are not this meeting's alone"
-    );
-
-    // The meeting's streams are on the owned MH and nowhere else: every filled
-    // slot any participant was told about names it (checked inside the drain),
-    // and at least one was seen — the ADMITTED decisions above mean MC placed
-    // edges, so zero filled slots is a vacuous check, not a pass.
-    filled += drain_on_owned("ADMISSION", &mut ps, &owned).await;
-    assert!(
-        filled > 0,
-        "ADMISSION (streams-on-owned): no participant received a StreamAssignments with a filled \
-         audio slot, though the owned MH admitted streams — the placement check saw nothing"
+        "S9: every participant's set dropped the run-owned MH; participants were told of {} \
+         distinct filled slots on it (MC's intent — NOT admissions; ceiling {ceiling})",
+        observed.filled_on_owned.len()
     );
 
     // ---- GAUGES: ratio and threshold present on every instance -------------
     // FLEET-WIDE and read-only: every live MH pod, the owned one included. A
-    // range check and a config-gauge equality, so no other test's traffic can
-    // change the verdict — and the long-lived baseline pods are the ones most
-    // likely to predate a ConfigMap. (No occupancy assertion on the owned pod:
-    // MC removes the refusing handler and releases the meeting on it within
-    // seconds, so its `mh_media_egress_edges` is back at baseline before a
-    // scrape need have seen it.)
-    let ratios = gauge_by_pods(
+    // PRESENCE check and a config-gauge equality, so no other test's traffic
+    // can change the verdict — and the long-lived baseline pods are the ones
+    // most likely to predate a ConfigMap. The ratio's VALUE is derived from
+    // process-wide admission counters and is not read: `gauge_by_pods` fails
+    // unless every pod publishes the series, and that is all that is asserted.
+    let _present = gauge_by_pods(
         &prom,
         "mh_media_stream_admission_rejection_ratio",
         &mh_pods,
         GAUGE_PRESENT_BOUND,
     )
     .await;
-    for (instance, ratio) in &ratios {
-        assert!(
-            (0.0..=1.0).contains(ratio),
-            "GAUGES: {instance} publishes a rejection ratio of {ratio}, outside 0..=1"
-        );
-    }
     let deployed_threshold: f64 = {
         let raw = configmap_key(&mh_config, "MH_EGRESS_REJECTION_RATIO_THRESHOLD");
         raw.parse().unwrap_or_else(|e| {
@@ -598,6 +651,8 @@ async fn leg(pool: Arc<MhPool>, prom_url: &str) {
              so the join probe cannot be derived from it; update this probe with the rule"
         );
         let join = expr.replacen(" > ", " > bool ", 1);
+        // Keyed by instance; only WHICH instances returned a series is read
+        // (the `bool` comparison's 0/1 values are never looked at).
         let joined = prom.instance_counter_map(&join).await;
         // Per POD, not a bare count: a count could be met by a stale or extra
         // instance standing in for a pod whose series is missing.
@@ -622,9 +677,25 @@ async fn leg(pool: Arc<MhPool>, prom_url: &str) {
         );
     }
 
-    // ---- END: inside the leg, before the scaffold tears the owned MH down ---
-    // Graceful leaves, then THIS meeting (and every placement miss) proved
-    // ended and released on MC (module doc §Cleanup).
+    // ---- AFTER-REMOVAL / END: inside the leg, before the owned MH goes ------
+    // Graceful leaves, ONE AT A TIME, newest participant first. After each,
+    // every participant still in the meeting reads through the checked reader
+    // up to MC's ParticipantLeft for it — so everything it was sent between
+    // losing the handler and that roster message has been checked for a filled
+    // slot (there must be none: `check_view`). The first to leave gets no such
+    // round (module doc).
     drop(media);
-    leave_and_await_ended("S9 END", &cluster, &prom, ps, meeting.missed).await;
+    let mut departures = meeting.missed;
+    while let Some(leaver) = ps.pop() {
+        let departed_label = leaver.label;
+        let departed_id = leaver.join.participant_id.clone();
+        departures.push(leaver.leave());
+        for (i, p) in ps.iter_mut().enumerate() {
+            read_checked_until_left(i, p, &owned, (departed_label, &departed_id), &mut observed)
+                .await;
+        }
+    }
+    // THIS meeting (and every placement miss) proved ended and released on MC
+    // (module doc §Cleanup).
+    await_ended("S9 END", &cluster, &prom, departures).await;
 }

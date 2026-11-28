@@ -9,7 +9,6 @@ import {
   CREATED_NEVER_SEEN,
   LOKI_QUERY_FAILED,
   MC_CLEAN_CLOSE,
-  MC_CONNECTIVITY_CHANGED,
   MC_CREATED,
   MC_GRACE_EXPIRED,
   MC_LEAVE_REQUEST,
@@ -30,7 +29,6 @@ import {
   meetingEndBudgetMs,
   meetingLogql,
   missingDepartures,
-  mostHandlersObserved,
   newestDeparture,
   pickEnd,
   releasedVerdict,
@@ -63,7 +61,6 @@ describe('drift pins (one Rust home each)', () => {
     ['MC_CLEAN_CLOSE', MC_CLEAN_CLOSE],
     ['MC_GRACE_EXPIRED', MC_GRACE_EXPIRED],
     ['MC_LEAVE_REQUEST', MC_LEAVE_REQUEST],
-    ['MC_CONNECTIVITY_CHANGED', MC_CONNECTIVITY_CHANGED],
   ])('loki.rs %s', (name, line) => {
     expect(logLineConst(loki, name)).toEqual(line);
   });
@@ -289,29 +286,5 @@ describe('verdicts', () => {
     expect(() => releasedVerdict([rel(11, 1, 1, 0), rel(12, 1, 1, 0)], 10n)).toThrow(
       MEETING_NOT_RELEASED,
     );
-  });
-});
-
-describe("mostHandlersObserved (MC's per-participant connectivity line)", () => {
-  const line = (ts: number, participant: string, ids: string | undefined): Entry =>
-    entry(ts, { participant_id: participant, connected_mh_ids: ids });
-
-  test('counts distinct ids on ONE line, for that participant only', () => {
-    const es = [
-      line(1, 'p1', ''),
-      line(2, 'p1', 'mh-a'),
-      line(3, 'p2', 'mh-a,mh-b,mh-c'),
-      line(4, 'p1', 'mh-a,mh-b'),
-    ];
-    expect(mostHandlersObserved('p1', es)).toBe(2);
-    expect(mostHandlersObserved('p2', es)).toBe(3);
-  });
-
-  test('never unions across lines, ignores blanks and repeats, and is 0 without a line', () => {
-    expect(mostHandlersObserved('p1', [line(1, 'p1', 'mh-a'), line(2, 'p1', 'mh-b')])).toBe(1);
-    expect(mostHandlersObserved('p1', [line(1, 'p1', 'mh-a, mh-a,,')])).toBe(1);
-    expect(mostHandlersObserved('p1', [line(1, 'p1', undefined)])).toBe(0);
-    expect(mostHandlersObserved('p1', [line(1, 'p2', 'mh-a')])).toBe(0);
-    expect(mostHandlersObserved('p1', [])).toBe(0);
   });
 });

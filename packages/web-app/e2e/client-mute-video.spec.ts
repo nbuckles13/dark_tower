@@ -101,12 +101,7 @@ test.describe('story 3 R-17: client mute, per kind', () => {
       await expectSendTracks(b, live);
       for (const r of [a, c, d]) await scenario.expectVideo(r.label, 'B video unmuted');
       const audio = [a, b, c, d].map(asAudioMember);
-      await expectHearsAtAllLayers(
-        audio[0]!,
-        audio[2]!,
-        tonesOf(audio),
-        scenario.admissionBaseline,
-      );
+      await expectHearsAtAllLayers(audio[0]!, audio[2]!, tonesOf(audio));
 
       // 4. D (camera mode): the REAL track ends on mute; unmute hands out a new live one.
       const before = await recordedVideoTrackStates(d.page);

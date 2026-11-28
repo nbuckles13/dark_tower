@@ -1,6 +1,6 @@
 // File: packages/web-app/e2e/multi-party-see.spec.ts
 //
-// Story 3 — SEE AND HEAR BY CONTENT (R-1, R-5, R-32, R-33; R-29 read-back).
+// Story 3 — SEE AND HEAR BY CONTENT (R-1, R-5, R-32, R-33).
 //
 // Four participants (the suite's registered cohort), every one publishing BOTH
 // kinds, each declaring N=3 audio and M=3 video slots (per-context levers;
@@ -18,14 +18,13 @@
 // S1's three audio layers). Every video publisher's announced pattern id is its
 // own join-bound sender id (a separate check; layer 3 never uses it).
 //
-// R-29: after every member's forced export has been scraped,
-// `dt_client_media_frames_{received,sent}_total{media_kind="video",
-// content_kind="main"}` are STORED for THIS RUN's organization (the `org_id`
-// GC stamps from the members' own tokens — the read's positive control), and
-// no received series of this run is stored missing either kind label. Presence
-// and label shape only (no baseline, no rise), per RUN, not per meeting
-// (`mcMetrics.ts`, "WHAT THEY DO NOT PROVE"): what this meeting's clients
-// counted is on their own buses (layer 2 above).
+// NO client series is read back from Prometheus here (operator ruling,
+// 2026-11-28): what this meeting's clients counted is on their own buses
+// (layer 2 above). R-29's "video series carry media_kind/content_kind" is
+// proven a tier down — the SDK's emission in
+// `packages/sdk-core/src/media/setup/__tests__/mediaMetrics.test.ts`, the pipe
+// in `crates/env-tests/tests/31_gc_telemetry.rs`
+// (`test_client_frame_counters_keep_their_names_and_kind_labels`).
 //
 // No wall-clock gate: every wait is a liveness bound, every window uses the
 // shared stop rule (`windowSampling.ts`).
@@ -33,9 +32,6 @@
 import { test } from 'playwright/test';
 import { asAudioMember, tonesOf } from './cohortContexts.js';
 import type { CohortMemberPlan } from './cohort.js';
-import { flushTelemetryAndAwaitScrape } from './fixtures.js';
-import { runOrgIdOf } from './clientMetricNames.js';
-import { expectClientSeriesStored, expectNoKindlessReceivedSeries } from './mcMetrics.js';
 import { expectHearsAtAllLayers, expectPatternAnnounced } from './receiveEvidence.js';
 import { VideoScenario } from './videoScenario.js';
 
@@ -64,33 +60,9 @@ test.describe('story 3: N+1 participants see and hear each other by content', ()
       for (const receiver of audio) {
         for (const sender of audio) {
           if (sender === receiver) continue;
-          await expectHearsAtAllLayers(receiver, sender, cohort, scenario.admissionBaseline);
+          await expectHearsAtAllLayers(receiver, sender, cohort);
         }
       }
-
-      await test.step('R-29: video client series are stored with media_kind="video", content_kind="main", never without', async () => {
-        await flushTelemetryAndAwaitScrape(members.map((m) => m.page));
-        // THIS run's series: the org_id GC stamps from these members' tokens
-        // (`mcMetrics.ts`: the read's positive control, and its bound).
-        const runOrgId = runOrgIdOf(members.map((m) => m.token));
-        await expectClientSeriesStored(
-          'received_video',
-          runOrgId,
-          'R-29: no received-frames series is stored with media_kind="video", ' +
-            'content_kind="main": a kind label was stripped (GC MEDIA_DATAPOINT_EXTRA / collector ' +
-            'keep_keys) or rewritten to invalid.',
-        );
-        await expectClientSeriesStored(
-          'sent_video',
-          runOrgId,
-          'R-29: no sent-frames series is stored with media_kind="video", content_kind="main".',
-        );
-        // The absence half, read after the kinded series were found stored.
-        await expectNoKindlessReceivedSeries(
-          runOrgId,
-          'R-29: a received-frames series of this run is stored WITHOUT media_kind or WITHOUT content_kind.',
-        );
-      });
     } finally {
       await scenario.close();
     }

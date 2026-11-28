@@ -310,7 +310,7 @@ cadence disagree.
 | Signal | Config key (authoritative file) | Deployed value | Compose file |
 |---|---|---|---|
 | MH scrape | `scrape_configs[job_name=mh-service].scrape_interval` | **Read the key** (per-job) | Same intent; its own per-job key |
-| MC scrape | `scrape_configs[job_name=mc-service].scrape_interval` | **Read the key** (per-job) — deliberately the SAME as MH, not the coarser value the compose file carries: the env-tests' `mh_notifications` group gates on MC counters | **Deliberately diverges** (coarser); reciprocal `ANCHOR (DRY):` notes in both files |
+| MC scrape | `scrape_configs[job_name=mc-service].scrape_interval` | **Read the key** (per-job) — the SAME as MH, not the coarser value the compose file carries. No test waits on a moving MC series any more (the `mh_notifications` group is gone); MC keeps MH's value because the four service jobs are one cadence to their consumers — see the SERVICE-JOB CADENCE comment in the deployed config | **Deliberately diverges** (coarser); reciprocal `ANCHOR (DRY):` notes in both files |
 | GC scrape | `scrape_configs[job_name=gc-service].scrape_interval` | **Read the key** (per-job) | **Deliberately diverges** (coarser), same note |
 | AC scrape | `scrape_configs[job_name=ac-service].scrape_interval` | **Read the key** (per-job) | Not scraped by compose |
 | Infra jobs (`prometheus`, `kube-state-metrics`, `node-exporter`, `kubelet`) | `global.scrape_interval` (no per-job key) | Read the key | — |

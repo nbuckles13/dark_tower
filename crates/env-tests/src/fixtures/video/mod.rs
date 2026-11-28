@@ -59,6 +59,13 @@
 //!   [`PublisherEvent::StreamStoppedByPeer`]; frames are then withheld until
 //!   the next decided group start, which opens a fresh stream. A group
 //!   rollover calls `finish()` explicitly.
+//! * [`GroupEnd`] — how a group's stream ends: a FIN (default), or
+//!   `ReadProof`, which ends it with a frame of a DIFFERENT label and waits
+//!   for MH's STOP_SENDING. MH reads a stream in order and stops it at a
+//!   label change, so that stop is the publisher's own per-stream evidence
+//!   that MH READ the whole group (a FIN's acknowledgement is only transport
+//!   receipt). Consumer: `38_mh_video_forwarding.rs` phase (c), which may
+//!   lift a mute only after the muted groups were read under it.
 //!
 //! There is no key-id-stream knob (ruled out at story design).
 //!
@@ -140,7 +147,8 @@ pub mod transport;
 pub use encode::{encode_video_frame, key_id_sender, pack_key_id, VideoFrameSpec};
 pub use probe::{until_video_on_slot, BackgroundPublisher};
 pub use publisher::{
-    FrameOutcome, PublisherMode, UplinkLabel, VideoPublisher, VideoPublisherConfig, VideoTransport,
+    FrameOutcome, GroupEnd, PublisherMode, UplinkLabel, VideoPublisher, VideoPublisherConfig,
+    VideoTransport,
 };
 pub use reader::{ReadError, ReceivedFrame, ReceivedStream, StreamEnd, StreamFrameReader};
 pub use schedule::{Decision, GroupScheduler, GroupStartCause, GroupStartSource, PublisherEvent};

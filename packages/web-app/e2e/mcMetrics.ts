@@ -5,17 +5,16 @@
 //
 // NO SPEC WAITS ON OR ASSERTS ON A COUNTER HERE (operator ruling, 2026-11-28:
 // a counter is process-wide, so it is never evidence about one spec's meeting —
-// pinning it to one pod does not change that). What this module reads:
-//   * DIAGNOSTICS for a failure message that some per-participant assertion
-//     already raised: MH admission rejections (`diagnoseMissingSender`) and the
-//     video dump (`videoDiagnosticReads`). Never a pass condition.
-//   * PRESENCE / LABEL SHAPE of THIS RUN's client series
-//     (`expectClientSeriesStored`, `expectNoKindlessReceivedSeries`): a series
-//     with this exact name and label set, stamped with this run's `org_id`,
-//     exists, or does not. No value is compared with anything.
-//   * CONFIG-ECHO gauges and scrape health (`up`, its sample time) for the
-//     MH-replacement legs' bounds.
-//   * ONE counter delta, pending a ruling: the GC recompute tick
+// pinning it to one pod does not change that), and none is read to decorate a
+// failure either: the missing-sender (S1) and video failure diagnostics that
+// read MH/MC counters were deleted on the same ruling. What this module reads:
+//   * The alert rule Prometheus LOADED (`loadedAlertClientNames`): rule
+//     configuration, no series. No client series is read back here any more:
+//     names and kind labels are an sdk-core unit test, the pipe that stores
+//     them is `crates/env-tests/tests/31_gc_telemetry.rs`.
+//   * CONFIG-ECHO gauges and scrape health (`up`) for the MH-replacement
+//     legs' bounds.
+//   * ONE counter delta, until a GC API replaces it: the GC recompute tick
 //     (`gcRecomputeSuccessByInstance`, `mhLeg.ts`'s settle wait).
 // Server-side proof about a spec's own meeting comes from MC's per-meeting
 // log lines (`mcLoki.ts`).
@@ -24,11 +23,9 @@
 // The label is `instance` (NOT `pod`): the mc/mh scrape jobs use `role: pod`
 // with no `pod` target_label, so `instance` = pod IP:port is the per-pod
 // identity, fresh on every rollover
-// (`infra/kubernetes/observability/prometheus.yml`). Parsing and the
-// diagnostic's delta decision live in `./instanceCounters` (pure, node-tested).
+// (`infra/kubernetes/observability/prometheus.yml`). Parsing lives in
+// `./instanceCounters` (pure, node-tested).
 
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { e2eEnv } from './env.js';
 import {
   GC_SETTLE_HEALTHY_SERIES,
@@ -38,36 +35,13 @@ import {
   GC_SETTLE_STATES,
 } from './mhLegRules.js';
 import {
-  anyInstanceExceedsBaseline,
   formatInstanceMap,
   resultsToInstanceMap,
   type InstanceCounters,
   type PromResultRow,
 } from './instanceCounters.js';
-import {
-  CONTENT_KIND_AUDIO,
-  CONTENT_KIND_VIDEO,
-  MEDIA_KIND_AUDIO,
-  MEDIA_KIND_VIDEO,
-  CLIENT_RUN_LABEL,
-  RECEIVED_COUNTER,
-  SEND_COUNTER,
-  clientNamesIn,
-} from './clientMetricNames.js';
-import { pollConverge } from './windowSampling.js';
-import {
-  classifyMissingSender,
-  COLLECTOR_SCRAPE_JOB,
-  MH_ADMISSION_REJECTED_OUTCOME,
-  MH_ADMISSION_REJECTION_RATIO,
-  MH_ADMISSION_TOTAL,
-  MH_EGRESS_EDGES,
-  MH_EGRESS_STREAM_CEILING,
-  GC_SCRAPE_JOB,
-  MC_SCRAPE_JOB,
-  MH_SCRAPE_JOB,
-  type MissingSenderDiagnosis,
-} from './s1Diagnostic.js';
+import { clientNamesIn } from './clientMetricNames.js';
+import { GC_SCRAPE_JOB, MC_SCRAPE_JOB, MH_SCRAPE_JOB } from './mhLegRules.js';
 
 interface PromQueryResponse {
   readonly status?: string;
@@ -116,297 +90,8 @@ async function promInstantRows(promql: string): Promise<readonly PromResultRow[]
 }
 
 // ============================================================================
-// Story 2 S1 diagnostic — MH egress admission (server-side, independent of the
-// client metrics pipe). Names and classification: `./s1Diagnostic`.
+// Story 2 R-27 — the alert rule Prometheus LOADED (rule configuration only).
 // ============================================================================
-
-const MH_REJECTED_SUM_PROMQL = `sum by (instance) (${MH_ADMISSION_TOTAL}{outcome="${MH_ADMISSION_REJECTED_OUTCOME}"})`;
-const MH_RATIO_PROMQL = `max by (instance) (${MH_ADMISSION_REJECTION_RATIO})`;
-const MH_CEILING_PROMQL = `max by (instance) (${MH_EGRESS_STREAM_CEILING})`;
-const MH_EDGES_PROMQL = `max by (instance) (${MH_EGRESS_EDGES})`;
-const MH_UP_PROMQL = `max by (instance) (up{job="${MH_SCRAPE_JOB}"})`;
-
-/**
- * Per-MH-instance stream-ceiling rejection counter. Take this BEFORE a
- * multi-party scenario's first join and hand it to {@link diagnoseMissingSender}:
- * a baseline taken after the joins would hide the very rejection it looks for.
- */
-export async function mhAdmissionRejectionsByInstance(): Promise<InstanceCounters> {
-  return promInstantByInstance(MH_REJECTED_SUM_PROMQL);
-}
-
-/**
- * The S1 diagnostic: call it when a receiver is missing an expected sender and
- * put the returned `report` in the failure message.
- *
- * Waits up to `settleMs` for an in-window rejection to reach Prometheus before
- * concluding anything else — a rejection that happened after MH's last scrape
- * would otherwise read as misrouting. The default is three scrapes of the
- * `mh-service` job (`scrape_interval: 5s` in
- * `infra/kubernetes/observability/prometheus.yml`). This is a bounded wait for
- * evidence, never a latency assertion.
- */
-export async function diagnoseMissingSender(
-  baselineRejected: InstanceCounters,
-  what: string,
-  { settleMs = 15_000, intervalMs = 2_000 }: { settleMs?: number; intervalMs?: number } = {},
-): Promise<MissingSenderDiagnosis> {
-  // The shared poll kernel; not converging is an ANSWER here (no rejection
-  // arrived in the settle window), which the classifier words.
-  const { last: currentRejected } = await pollConverge(
-    () => promInstantByInstance(MH_REJECTED_SUM_PROMQL),
-    (current) => anyInstanceExceedsBaseline(baselineRejected, current),
-    settleMs,
-    () => new Promise((resolveSleep) => setTimeout(resolveSleep, intervalMs)),
-  );
-  const [rejectionRatio, streamCeiling, egressEdges, scrapeUp] = await Promise.all([
-    promInstantByInstance(MH_RATIO_PROMQL),
-    promInstantByInstance(MH_CEILING_PROMQL),
-    promInstantByInstance(MH_EDGES_PROMQL),
-    promInstantByInstance(MH_UP_PROMQL),
-  ]);
-  return classifyMissingSender(what, {
-    baselineRejected,
-    currentRejected,
-    rejectionRatio,
-    streamCeiling,
-    egressEdges,
-    scrapeUp,
-  });
-}
-
-// ============================================================================
-// Story 3 C-C1 — VIDEO failure diagnostics (MH pending / keyframe events, MC
-// video slot states). FLEET / POD-LEVEL, DIAGNOSTICS ONLY: never a
-// per-participant assertion (that comes from the participant's own bus). Names
-// from `docs/observability/metrics/{mh,mc}-service.md`; every PromQL string of
-// the suite lives in this module (`failureDiagnostics.ts` only orchestrates).
-// ============================================================================
-
-const MH_EDGES_PENDING_PROMQL = 'max by (instance) (mh_media_edges_pending)';
-const MH_EDGE_PENDING_OLDEST_PROMQL = 'max by (instance) (mh_media_edge_pending_oldest_seconds)';
-const MH_KEYFRAME_REQUESTS_SENT_PROMQL =
-  'sum by (instance, trigger) (mh_media_keyframe_requests_sent_total)';
-const MH_KEYFRAME_WRITE_FAILURES_PROMQL =
-  'sum by (instance) (mh_media_keyframe_request_write_failures_total)';
-const MC_VIDEO_SLOT_STATES_PROMQL = `sum by (instance, slot_state) (mc_media_slot_states_total{media_kind="${MEDIA_KIND_VIDEO}", content_kind="${CONTENT_KIND_VIDEO}"})`;
-const MC_UNREACHABLE_SENDERS_PROMQL = 'sum by (instance) (mc_media_unreachable_senders_total)';
-
-/** One labelled diagnostic read: its name and the raw rows, formatted. */
-export interface DiagnosticRead {
-  readonly label: string;
-  readonly value: string;
-}
-
-/**
- * Read every video diagnostic at once. NEVER THROWS: a failed read is reported
- * as its own text, so a broken Prometheus can never replace the original
- * assertion failure this dump decorates.
- */
-export async function videoDiagnosticReads(): Promise<readonly DiagnosticRead[]> {
-  const reads: ReadonlyArray<readonly [string, string, readonly string[]]> = [
-    ['MH pending edges (a missing keyframe event if > 0 and stuck)', MH_EDGES_PENDING_PROMQL, []],
-    ['MH oldest pending edge age, s', MH_EDGE_PENDING_OLDEST_PROMQL, []],
-    ['MH keyframe requests sent, by trigger', MH_KEYFRAME_REQUESTS_SENT_PROMQL, ['trigger']],
-    ['MH keyframe request write failures', MH_KEYFRAME_WRITE_FAILURES_PROMQL, []],
-    ['MC video slot states conveyed, by state', MC_VIDEO_SLOT_STATES_PROMQL, ['slot_state']],
-    ['MC unreachable senders named', MC_UNREACHABLE_SENDERS_PROMQL, []],
-  ];
-  return Promise.all(
-    reads.map(async ([label, query, by]) => {
-      try {
-        const rows = await promInstantRows(query);
-        const value =
-          rows.length === 0
-            ? '(empty)'
-            : rows
-                .map((r) => {
-                  const key = [
-                    r.metric?.['instance'] ?? '?',
-                    ...by.map((k) => r.metric?.[k] ?? '?'),
-                  ];
-                  return `${key.join('/')}=${r.value?.[1] ?? '?'}`;
-                })
-                .join(', ');
-        return { label, value };
-      } catch (err) {
-        return { label, value: `READ FAILED: ${err instanceof Error ? err.message : String(err)}` };
-      }
-    }),
-  );
-}
-
-// ============================================================================
-// Story 2 R-27 / story 3 R-29 — CLIENT series: presence and label shape.
-//
-// WHAT THESE PROVE: THIS RUN's export pipe (SDK -> GC proxy -> collector ->
-// Prometheus) stored a series under the EXACT name (`_total` survival)
-// carrying the kind labels, and stored none that lacks one.
-//
-// THE POSITIVE CONTROL IS THE RUN'S ORGANIZATION, plus the app's own version.
-// Every selector carries `org_id="<org>"`, where <org> is the `org_id` claim
-// of the spec's own members' access tokens (`clientMetricNames.ts:runOrgIdOf`).
-// GC stamps that label server-side from the exporter's authenticated claim
-// and Layer 7 provisions a fresh organization per run, so a series these reads
-// find was exported in THIS run, through the pipe THIS run deployed — not by
-// an earlier run whose series the collector (`metric_expiration`) or
-// Prometheus still holds. A bare selector could pass on such a leftover.
-// Every selector also carries `client_version="<this app's version>"`
-// (`APP_CLIENT_VERSION`): the Rust env-tests of the same Layer-7 run share the
-// org and post `dt_client_*` series through the same GC proxy
-// (`crates/env-tests/tests/31_gc_telemetry.rs`), always under their own
-// `client_version` markers, which this matcher excludes.
-//
-// WHAT THEY DO NOT PROVE (the bound of the claim): which SPEC of this run
-// exported the series. Client series carry no participant, meeting or page
-// label (R-28), and `client_version` is the compile-time `__SDK_VERSION__`
-// (`packages/sdk-core/src/session/MeetingSession.ts`), the same for every
-// page, with no runtime hook a page could set. So an earlier spec of the SAME
-// run (same tree, same pipe, same org) can have stored the series. What THIS meeting's clients counted
-// is asserted on each participant's own E2E bus (`receiveEvidence.ts`).
-// A hand-set, REUSED `E2E_ORG_SUBDOMAIN` weakens the control to "any run in
-// that organization" (README, "Environment knobs").
-//
-// Nothing here compares a value, takes a baseline or waits for a rise.
-//
-// ORDER (so the absence check is bounded by something that arrives): the spec
-// forces every member's export and waits for Prometheus to have SAMPLED the
-// collector twice after it (`fixtures.ts:flushTelemetryAndAwaitScrape`), and
-// only then are the selectors read, once, without polling.
-// ============================================================================
-
-const kinds = (media: string, content: string): string =>
-  `media_kind="${media}", content_kind="${content}"`;
-
-/** Which stored client series a presence read is about. */
-export type ClientSeries = 'sent' | 'received' | 'received_audio' | 'received_video' | 'sent_video';
-
-// The stored series themselves (no aggregation): name + extra matchers; the
-// run matcher is added to EVERY one by `runSelector`.
-const CLIENT_SERIES: Record<ClientSeries, readonly [name: string, matchers: string]> = {
-  sent: [SEND_COUNTER, ''],
-  received: [RECEIVED_COUNTER, ''],
-  // BOTH kind labels (`content_kind` co-carried since 2026-10-26): all three
-  // hops carried both (SDK emission, GC datapoint tier, collector keep_keys +
-  // exact value rules).
-  received_audio: [RECEIVED_COUNTER, kinds(MEDIA_KIND_AUDIO, CONTENT_KIND_AUDIO)],
-  received_video: [RECEIVED_COUNTER, kinds(MEDIA_KIND_VIDEO, CONTENT_KIND_VIDEO)],
-  sent_video: [SEND_COUNTER, kinds(MEDIA_KIND_VIDEO, CONTENT_KIND_VIDEO)],
-};
-
-/**
- * The `client_version` the app under test exports: the dev server's
- * `__SDK_VERSION__`, which `vite.config.ts` reads from this package's
- * `package.json` — read here from the same file, never retyped. Held to the
- * collector's own shape rule for the label (`collector.yaml`: anything else is
- * stored as `invalid`), which also keeps it safe inside a PromQL string.
- */
-const APP_CLIENT_VERSION: string = (() => {
-  const file = fileURLToPath(new URL('../package.json', import.meta.url));
-  const version: unknown = (JSON.parse(readFileSync(file, 'utf8')) as { version?: unknown })
-    .version;
-  if (typeof version !== 'string' || !/^[0-9A-Za-z.+-]{1,64}$/.test(version)) {
-    throw new Error(
-      `${file}: "version" (${JSON.stringify(version)}) is not a client_version the collector ` +
-        'stores verbatim (^[0-9A-Za-z.+-]{1,64}$): the client-series read-back cannot select on it',
-    );
-  }
-  return version;
-})();
-
-/**
- * `name{<matchers>, client_version="<app>", org_id="<runOrgId>"}`: the series
- * THIS RUN's app exported, only. `runOrgId` comes from `runOrgIdOf` (a
- * canonical UUID, so it cannot break the PromQL string).
- */
-const runSelector = (name: string, matchers: string, runOrgId: string): string =>
-  `${name}{${matchers === '' ? '' : `${matchers}, `}` +
-  `client_version="${APP_CLIENT_VERSION}", ${CLIENT_RUN_LABEL}="${runOrgId}"}`;
-
-// `=""` matches a series WITHOUT the label: one missing EITHER kind label.
-const receivedKindlessSelector = (runOrgId: string): string =>
-  `${runSelector(RECEIVED_COUNTER, 'media_kind=""', runOrgId)} or ` +
-  runSelector(RECEIVED_COUNTER, 'content_kind=""', runOrgId);
-
-// `timestamp()` of the bare selector, filtered by `and`: `timestamp(up == 1)`
-// would answer the EVALUATION time (a comparison's result is a new sample), so
-// every read would look like a fresh scrape.
-const COLLECTOR_UP = `up{job="${COLLECTOR_SCRAPE_JOB}"}`;
-const COLLECTOR_SCRAPE_TIMESTAMP_PROMQL = `max by (instance) (timestamp(${COLLECTOR_UP}) and ${COLLECTOR_UP} == 1)`;
-
-/**
- * When Prometheus last SAMPLED each up collector instance (unix seconds).
- * Scrape health only — no client series is read. The wait built on it is
- * `fixtures.ts:flushTelemetryAndAwaitScrape`.
- */
-export async function collectorScrapeTimestampByInstance(): Promise<InstanceCounters> {
-  return promInstantByInstance(COLLECTOR_SCRAPE_TIMESTAMP_PROMQL);
-}
-
-const describeSeries = (rows: readonly PromResultRow[]): string =>
-  rows.length === 0
-    ? '(none)'
-    : rows
-        .map((r) => JSON.stringify(r.metric ?? {}))
-        .slice(0, 8)
-        .join(' ');
-
-/**
- * Throw unless a series matching `which` — the EXACT exported name with its
- * kind labels — is stored FOR THIS RUN (`runOrgId`: `runOrgIdOf` of the spec's
- * own members' tokens). ONE read (after
- * `fixtures.ts:flushTelemetryAndAwaitScrape`); presence only, no value is
- * looked at. The failure says whether the name is stored for ANOTHER
- * organization (the pipe works; this run's export or GC's stamp did not) or
- * for none.
- */
-export async function expectClientSeriesStored(
-  which: ClientSeries,
-  runOrgId: string,
-  why: string,
-): Promise<void> {
-  const [name, matchers] = CLIENT_SERIES[which];
-  const selector = runSelector(name, matchers, runOrgId);
-  const rows = await promInstantRows(selector);
-  if (rows.length > 0) return;
-  // DIAGNOSTIC only (never a pass condition): the same series for any org.
-  const anyOrg = matchers === '' ? name : `${name}{${matchers}}`;
-  const elsewhere = await promInstantRows(anyOrg).then(
-    (r) =>
-      r.length === 0
-        ? 'No organization has such a series either: nothing with this name and label set is stored at all.'
-        : `${r.length} such series ARE stored under other ${CLIENT_RUN_LABEL} / client_version ` +
-          `values (${describeSeries(r)}), so the pipe stores this shape — THIS run's app export ` +
-          `did not arrive, GC stamped a different ${CLIENT_RUN_LABEL}, or the dev server is not ` +
-          `this tree's build (client_version).`,
-    (err: unknown) =>
-      `(diagnostic read failed: ${err instanceof Error ? err.message : String(err)})`,
-  );
-  throw new Error(
-    `client-series-absent: no series matches \`${selector}\`. ${why} ${elsewhere} Check the SDK ` +
-      `export (flushMetrics), GC's /api/v1/telemetry proxy (MEDIA_DATAPOINT_EXTRA, stamp_org_id), ` +
-      `the collector's name filter, keep_keys and value rules, its Prometheus exporter ` +
-      `(add_metric_suffixes) and its scrape job.`,
-  );
-}
-
-/**
- * Throw if ANY received-frames series of THIS RUN (`runOrgId`) is stored
- * WITHOUT `media_kind` or WITHOUT `content_kind`. ONE read, after
- * `flushTelemetryAndAwaitScrape` and after a kinded sibling of the same run
- * was found stored — so the pipe demonstrably carried this run's data when
- * "none" is concluded.
- */
-export async function expectNoKindlessReceivedSeries(runOrgId: string, why: string): Promise<void> {
-  const selector = receivedKindlessSelector(runOrgId);
-  const rows = await promInstantRows(selector);
-  if (rows.length > 0) {
-    throw new Error(
-      `client-series-kindless: ${rows.length} series match \`${selector}\`: ` +
-        `${describeSeries(rows)}. ${why}`,
-    );
-  }
-}
 
 interface PromRulesResponse {
   readonly status?: string;
@@ -469,17 +154,7 @@ const GC_RECOMPUTE_PROMQL = `sum by (instance) (${GC_SETTLE_RECOMPUTE_SERIES}{op
 const MC_REPLACEMENT_RETRY_BUDGET_PROMQL =
   'max by (instance) (mc_media_handler_replacement_retry_budget_seconds)';
 
-const MH_UP_TIMESTAMP_PROMQL = `max by (instance) (timestamp(up{job="${MH_SCRAPE_JOB}"}))`;
-
-/**
- * When each MH instance's `up` sample was TAKEN (unix seconds; twin of Rust
- * `mh_pool::MH_UP_TIMESTAMP_PROMQL`): the freshness half of the post-restart
- * scrape wait — an in-place restart keeps the pod IP, so `up == 1` alone may be
- * the pre-restart incarnation's sample.
- */
-export async function mhScrapeTimestampByInstance(): Promise<InstanceCounters> {
-  return promInstantByInstance(MH_UP_TIMESTAMP_PROMQL);
-}
+const MH_UP_PROMQL = `max by (instance) (up{job="${MH_SCRAPE_JOB}"})`;
 
 /** `up{job="mh-service"}` per instance (the up_scraped wait). */
 export async function mhScrapeUpByInstance(): Promise<InstanceCounters> {

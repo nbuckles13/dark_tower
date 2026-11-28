@@ -46,7 +46,7 @@
 ## Browser E2E (ADR-0028 env-test tier)
 - Harness config (Chromium-only, `retries: 0`); topology + global-setup → `packages/web-app/playwright.config.ts`, `e2e/env.ts`, `e2e/global-setup.ts`, `e2e/configEnv.ts`
 - Fixtures + test bus → `packages/web-app/e2e/fixtures.ts`, `src/lib/e2eBus.ts`, `vite.config.ts`; Prometheus helpers (one PromQL home) + client metric names → `e2e/mcMetrics.ts`, `e2e/clientMetricNames.ts`
-- Multi-party cohort + per-instance counters + tone detection + S1 diagnostic + credential scan → `packages/web-app/e2e/cohort.ts`, `cohortContexts.ts`, `instanceCounters.ts`, `toneDetector.ts`, `s1Diagnostic.ts`, `credentialScan.ts`
+- Multi-party cohort + per-instance Prometheus parse + tone detection + credential scan → `packages/web-app/e2e/cohort.ts`, `cohortContexts.ts`, `instanceCounters.ts`, `toneDetector.ts`, `credentialScan.ts`
 - Video scenario/plan + evidence, test-pattern detector, slot oracle, VP8 probe, CPU sampling, failure diagnostics → `packages/web-app/e2e/videoScenario.ts`, `videoPlan.ts`, `videoEvidence.ts`, `patternDetector.ts`, `slotOracle.ts`, `vp8Probe.ts`, `processCpu.ts`, `failureDiagnostics.ts`; Node-tier tests (one per helper) → `packages/web-app/tests/`
 - Window stop rule + same-page mover → `packages/web-app/e2e/windowSampling.ts`, `receiveEvidence.ts:observeWindow`
 - Specs (audio: `multi-party-hear` etc.; video: `multi-party-see`, `publish-mixes`, `*-video`, `client-mute-roster`) + division vs Rust env-tests → `packages/web-app/e2e/*.spec.ts`, `e2e/README.md`; debug panel (never exported) → `src/__tests__/debugPanel.test.ts`, `tests/debugNeverExported.test.ts`

@@ -32,7 +32,6 @@ import {
   pollBus,
   VIDEO_SLOT_STATE_LIVENESS_MS,
 } from './fixtures.js';
-import type { InstanceCounters } from './instanceCounters.js';
 import type { JoinedMember, Member } from './cohortContexts.js';
 import type { JoinedBusEvent, MuteKind, ROSTER_CLIENT_STATE_ATTRIBUTE } from './fixtures.js';
 
@@ -151,15 +150,14 @@ export async function expectReceiveLayers(
 
 /**
  * All three layers for (receiver, sender): layers 1/2 above, then the layer-3
- * two-sided tone check (with the S1 diagnostic on a missing sender).
+ * two-sided tone check.
  */
 export async function expectHearsAtAllLayers(
   receiver: JoinedMember,
   sender: JoinedMember,
   cohort: readonly CohortTone[],
-  admissionBaseline: InstanceCounters,
 ): Promise<void> {
-  await expectHearsSender(receiver.page, receiver.tone, sender.tone, cohort, { admissionBaseline });
+  await expectHearsSender(receiver.page, receiver.tone, sender.tone, cohort);
   await expectReceiveLayers(receiver, sender);
 }
 

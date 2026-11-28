@@ -38,6 +38,10 @@ pub trait UplinkStream {
     /// Finish the stream (FIN) explicitly. Awaits the peer's acknowledgement, so
     /// it too surfaces a STOP_SENDING.
     async fn finish(&mut self) -> Result<(), UplinkError>;
+    /// Wait until the peer STOPS this (unfinished) stream and return its
+    /// STOP_SENDING code. Anything else — the connection going away — is an
+    /// error: the caller asked for a stop and none came.
+    async fn stopped(&mut self) -> Result<u32, UplinkError>;
 }
 
 /// The publisher's connection to its media handler.
@@ -91,6 +95,12 @@ impl UplinkStream for wtransport::SendStream {
             .await
             .map_err(write_error)
     }
+    async fn stopped(&mut self) -> Result<u32, UplinkError> {
+        match write_error(wtransport::SendStream::stopped(self).await) {
+            UplinkError::Stopped(code) => Ok(code),
+            other => Err(other),
+        }
+    }
 }
 
 impl UplinkTransport for wtransport::Connection {
@@ -136,6 +146,8 @@ pub(crate) mod memory {
         Opened(usize),
         Wrote(usize, Vec<u8>),
         Finished(usize),
+        /// The publisher waited for the peer's STOP_SENDING and got it.
+        Stopped(usize),
         /// Dropped without a finish (a real `SendStream` drop is a FIN).
         Dropped(usize),
         Datagram(Vec<u8>),
@@ -211,6 +223,12 @@ pub(crate) mod memory {
             self.closed = true;
             self.log.lock().unwrap().push(Wire::Finished(self.id));
             Ok(())
+        }
+        /// The double's peer stops every stream it is asked about, at once.
+        async fn stopped(&mut self) -> Result<u32, UplinkError> {
+            self.closed = true;
+            self.log.lock().unwrap().push(Wire::Stopped(self.id));
+            Ok(STOP_CODE)
         }
     }
 

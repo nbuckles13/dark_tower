@@ -20,10 +20,10 @@
 //      browser refuses the MC/MH handshakes and assertion (b) can only time out.
 //   2. Host-side Kind cluster reachable: AC + GC health, Prometheus healthy
 //      and Loki ready. Both are REQUIRED: Prometheus for failure diagnostics,
-//      the client-series read-back and the MH-replacement bounds; Loki
-//      (`E2E_LOKI_URL`, no default) because what MC did for a spec's own
-//      meeting is proved from MC's per-meeting log lines (`mcLoki.ts`:
-//      join-happy-path assertion (d), the MH-replacement legs' end proof).
+//      the loaded-alert-rule check and the MH-replacement bounds; Loki
+//      (`E2E_LOKI_URL`, no default) because the MH-replacement legs prove
+//      their meeting ended from MC's per-meeting log lines (`mcLoki.ts`,
+//      `mh-replacement.spec.ts`).
 //   3. Story 2 R-30: the N+1 multi-party cohort fits AC's auth-rate window
 //      (limit READ from the AC config, never restated), then is registered
 //      ONCE per run through the real sign-up UI and handed to the workers via
@@ -171,14 +171,14 @@ export default async function globalSetup(): Promise<void> {
     'Is the host-side Kind cluster up? Bring it up with infra/kind/scripts/setup.sh ' +
     '(see e2e/README.md prerequisites).';
   const prometheusFix =
-    'The observability stack is REQUIRED by this suite (failure diagnostics, the client-series ' +
-    'read-back and the MH-replacement bounds read Prometheus). The environment root always ' +
+    'The observability stack is REQUIRED by this suite (failure diagnostics, the loaded-alert-rule ' +
+    'check and the MH-replacement bounds read Prometheus). The environment root always ' +
     'deploys it, so it is missing or not Ready yet: check the cluster ' +
     "(host: kubectl -n dark-tower-observability get pods; devloop: 'dev-cluster status').";
   const lokiFix =
-    "Loki is REQUIRED by this suite: what MC did for a spec's own meeting is proved from MC's " +
-    'per-meeting log lines (e2e/mcLoki.ts; join-happy-path and the MH-replacement legs), so ' +
-    `without it those specs fail mid-run with ${PRECONDITION_LOKI_UNAVAILABLE} or ` +
+    "Loki is REQUIRED by this suite: that an MH-replacement leg's own meeting ended is proved " +
+    "from MC's per-meeting log lines (e2e/mcLoki.ts; mh-replacement.spec.ts), so " +
+    `without it that spec fails mid-run with ${PRECONDITION_LOKI_UNAVAILABLE} or ` +
     `${LOKI_QUERY_FAILED}. The environment root always deploys it: check loki-0 and promtail ` +
     "(host: kubectl -n dark-tower-observability get pods; devloop: 'dev-cluster status').";
   // No default (env.ts): Loki has no static Kind address this suite may assume.
