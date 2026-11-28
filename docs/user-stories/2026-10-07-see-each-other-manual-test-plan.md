@@ -498,13 +498,13 @@ Automated equivalents:
   - `packages/web-app/e2e/server-mute.spec.ts`, "a NON-host server-mute request is REFUSED by MC,
     and the refused client stays joined". This is audio; **no video-specific non-host browser spec
     exists**.
-  - `crates/env-tests/tests/35_mc_server_mute_teardown.rs::test_non_host_server_mute_is_refused_and_counted`.
+  - `crates/env-tests/tests/35_mc_server_mute_teardown.rs::test_non_host_server_mute_is_refused`.
 - The patched client under server video mute:
   - `35_mc_server_mute_teardown.rs::test_video_server_mute_withdraws_drops_a_patched_publisher_and_unmute_restores_it`;
   - `crates/env-tests/tests/37_mh_stream_attribution.rs::test_per_stream_attribution_on_the_datagram_path`
     (phase (c)).
 - Client video mute at MH:
-  `35_mc_server_mute_teardown.rs::test_client_video_mute_pauses_without_touching_the_directive_and_a_storm_converges`.
+  `35_mc_server_mute_teardown.rs::test_client_video_mute_keeps_forwarding_without_touching_the_directive_and_a_storm_converges`.
 
 ## Phase 5 — Watched-only directives
 
@@ -1138,7 +1138,7 @@ no human.
 | Phase 3: truncation | `video-over-subscription.spec.ts` | **PASS** (automated). The under-fill copy: **NOT RUN** (human-only; no automated assertion) |
 | Phase 4: client mute | `client-mute-video.spec.ts` | **PASS** (automated) |
 | Phase 4: server mute, unmute resume, notice | `server-mute-video.spec.ts` | **PASS** (automated) |
-| Phase 4: non-host refused | `server-mute.spec.ts` "a NON-host server-mute request is REFUSED by MC, and the refused client stays joined" (audio); `35_mc_server_mute_teardown.rs::test_non_host_server_mute_is_refused_and_counted` | **PASS** (automated). Video-kind browser refusal: **gap** (no spec) |
+| Phase 4: non-host refused | `server-mute.spec.ts` "a NON-host server-mute request is REFUSED by MC, and the refused client stays joined" (audio); `35_mc_server_mute_teardown.rs::test_non_host_server_mute_is_refused` | **PASS** (automated). Video-kind browser refusal: **gap** (no spec) |
 | Phase 4: patched client under server video mute | `35_mc_server_mute_teardown.rs::test_video_server_mute_withdraws_drops_a_patched_publisher_and_unmute_restores_it`; `37_mh_stream_attribution.rs::test_per_stream_attribution_on_the_datagram_path` | **PASS** (automated; automation-only by nature) |
 | Phase 5: watched-only | `watched-only-video.spec.ts`; `27_mc_slot_placement.rs::test_pairing_stability_and_watched_only_video_directive` | **PASS** (automated) |
 | Phase 6: rotation with video; late joiner | `kek-rotation-video.spec.ts`; `late-joiner-video.spec.ts`; `34_mc_kek_rotation.rs`; `39_mh_video_keyframes.rs::test_on_demand_keyframes_and_recovery` | **PASS** (automated). Leaver lockout `videoReceiver.test.ts` is SDK unit tier, not run by Layer 7 |

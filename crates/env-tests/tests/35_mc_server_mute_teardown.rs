@@ -10,9 +10,10 @@
 //! # Evidence, per the env-tests README evidence rule
 //!
 //! Suites run in parallel against SHARED pods, so the proof is always
-//! per-entity — what THIS test's own connections observed — and a counter is
-//! only ever `>= own baseline + 1`, as SECONDARY evidence. No assertion reads
-//! the value of a shared pod-level gauge.
+//! per-entity — what THIS test's own connections observed. No counter is read
+//! at all (a counter is process-wide, so neither its rise nor its non-rise is
+//! evidence about this test's meeting), and no assertion reads the value of a
+//! shared pod-level gauge.
 //!
 //! **A contradiction with the task text, resolved in the README's favour and
 //! recorded here so it is not silent.** Story 2 task 12 asked for "a meeting
@@ -28,30 +29,40 @@
 //! # No wall-clock gates
 //!
 //! Every wait is a bounded poll on an observation (a view converging, a frame
-//! arriving, a connection closing, a counter rising); the bounds are rig
-//! bounds for unreliable datagrams and scrape latency, never performance
-//! assertions.
+//! arriving, a connection closing); the bounds are rig bounds for unreliable
+//! datagrams, never performance assertions.
 //!
-//! # Server-muted drops are attributable because the producers are SERIALISED
+//! # The two server-mute fns are serialised
 //!
-//! `mh_media_frames_dropped_total{reason="server_muted"}` carries no sender,
-//! and test fns within one file run concurrently (files run one after
-//! another). So EVERY fn here that produces `server_muted` drops (S3 audio, and
-//! the story-3 VIDEO server mute with its patched publisher) holds the
-//! file-level [`SERVER_MUTED_PRODUCERS`] lock for its whole body. Under that
-//! lock a pinned per-pod delta of at least K — K being the label-1 uni-stream
-//! frames the patched publisher sent to THAT pod while muted — is a
-//! single-entity attribution. The other fns (client mute, the non-host refusal,
-//! teardown) produce no `server_muted` drops and run concurrently: in
-//! particular the client-mute fn's fence is an AUDIO server mute of a publisher
-//! that sends no audio, so its DROP_AT_INGRESS stream receives no frames.
+//! S3 (audio) and the story-3 VIDEO server mute hold the file-level
+//! [`SERVER_MUTED_PRODUCERS`] lock for their whole bodies. The lock was
+//! introduced to make a per-pod `server_muted` drop-counter delta attributable
+//! to one fn; no counter is read any more, so it proves nothing today. It is
+//! kept only so this file's concurrency (and its edge sum below) is unchanged.
 //!
-//! The client-mute fn's `mh_media_paused_source_frames_total` delta (at least
-//! K per pod) is attributable WITHOUT the lock: no other fn in this file
-//! produces paused-source arrivals — the video server-mute fn never
-//! client-mutes, and S3 is audio-only with no client mute.
+//! # What these env-tests do NOT prove
 //!
-//! # What these env-tests do NOT prove (story 3 MC-B)
+//! What MH COUNTED is not observable per entity, so it is proven in-process,
+//! where nothing else shares the registry:
+//!
+//! - a server-muted stream's frames are counted `server_muted` and a label-1
+//!   datagram `transport_mismatch`
+//!   (`crates/mh-service/tests/media_attribution_integration.rs`:
+//!   `an_audio_drop_at_ingress_stream_drops_server_muted`,
+//!   `label_1_datagram_is_a_transport_mismatch`; on the uni-stream path,
+//!   `media_stream_forward_integration.rs::stream_path_attribution_rows`). Here
+//!   the video server-mute fn proves only NON-DELIVERY on S's own slots;
+//! - a client-muted stream is PAUSED (not FORWARD) and its frames are counted
+//!   as paused-source arrivals
+//!   (`media_attribution_integration.rs::a_paused_stream_forwards_and_is_counted_as_a_paused_arrival`,
+//!   `crates/mc-service/tests/server_mute_integration.rs::a_self_muted_participant_is_paused_and_never_dropped_at_ingress`).
+//!   Here the client-mute fn proves only that the frames are STILL FORWARDED;
+//! - a non-host's refusal is counted `not_permitted`
+//!   (`server_mute_integration.rs::a_non_host_server_mute_is_refused_before_the_target_and_programs_nothing`);
+//! - MC counts one release per handler at the meeting's end
+//!   (`crates/mc-service/tests/meeting_teardown_integration.rs::the_last_leave_releases_every_handler_once_after_its_pushes_stopped`)
+//!   and MH counts the release it performs
+//!   (`crates/mh-service/tests/end_meeting_integration.rs::release_over_grpc_drops_the_gauge_the_routes_and_the_edges`).
 //!
 //! The client-mute storm asserts per-entity CONVERGENCE (every holder ends on
 //! the final mute state, the publisher's directive never moved). The NUMERIC
@@ -80,17 +91,12 @@ use std::time::{Duration, Instant};
 
 use env_tests::cluster::ClusterConnection;
 use env_tests::fixtures::gc_client::GcClient;
-use env_tests::fixtures::kube::live_mh_pods;
 use env_tests::fixtures::mc_session::JoinDeclaration;
 use env_tests::fixtures::mc_session::{self, mute_changes, server_muted, MhSession};
 use env_tests::fixtures::media::{
     assert_relayed_on_slot, audio_datagram, bind_until_received, drain, AUDIO_SEND_ID,
 };
-use env_tests::fixtures::metrics::{
-    format_instance_map, gauge_by_instance_present, instance_for_pod_ip, paused_promql,
-    poll_until_any_instance_above, poll_until_pinned_instance, reason_promql, settled_baseline,
-    PrometheusClient, PINNED_METRIC_BOUND,
-};
+use env_tests::fixtures::metrics::{gauge_by_instance_present, PrometheusClient};
 use env_tests::fixtures::mh_close::expect_session_close;
 use env_tests::fixtures::mh_grpc::{self, authed, probe_registration, ReleaseOnDrop};
 use env_tests::fixtures::participant::{
@@ -131,8 +137,8 @@ const PHASE_DEADLINE: Duration = Duration::from_secs(45);
 /// rounds of real traffic, not in elapsed time.
 const FLAT_ROUNDS: u32 = 50;
 
-/// Rig bound on a Prometheus counter becoming visible past its baseline.
-const COUNTER_BUDGET: Duration = Duration::from_secs(120);
+/// Rig bound on the presence-only gauge read becoming visible.
+const GAUGE_PRESENCE_BOUND: Duration = Duration::from_secs(120);
 
 /// Rig bound on the straggler's MH connections closing after the last
 /// participant leaves. It must cover MC's teardown worst case — read it off
@@ -158,8 +164,9 @@ const SEQ_MUTED: u32 = 1_000_000;
 const _: () = assert!(SEQ_MUTED >= env_tests::fixtures::media::AUDIO_SEQUENCE_CEILING);
 const SEQ_UNMUTED: u32 = 2_000_000;
 
-/// Every fn producing `server_muted` drops holds this for its whole body (see
-/// the module doc): the per-pod drop delta is then attributable to one fn.
+/// Held by the two server-mute fns for their whole bodies. Kept only to leave
+/// this file's concurrency unchanged (see the module doc); it no longer
+/// attributes anything.
 static SERVER_MUTED_PRODUCERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A `ServerMuteRequest` about `target`, per kind: `None` = that kind absent
@@ -182,18 +189,6 @@ fn server_mute(
     }
 }
 
-fn server_mute_requests(outcome: &str) -> String {
-    format!(
-        "sum by (instance) (mc_media_server_mute_requests_total{{action=\"mute\",outcome=\"{outcome}\"}})"
-    )
-}
-
-const SERVER_MUTED_DROPS: &str =
-    r#"sum by (instance) (mh_media_frames_dropped_total{reason="server_muted"})"#;
-const MC_RELEASED: &str = r#"sum by (instance) (mc_media_end_meeting_total{outcome="released"})"#;
-const MH_RELEASED: &str =
-    r#"sum by (instance) (mh_media_meeting_teardowns_total{outcome="released"})"#;
-
 // ============================================================================
 // S3 (server half) + unmute: a host's server mute is enforced at MH ingress
 // ============================================================================
@@ -210,14 +205,10 @@ const MH_RELEASED: &str =
 ///   keeps hearing B (A is still connected and sending, not silenced
 ///   client-side).
 /// - Positive control BEFORE the mute: B hears A on B's own slot for A.
-/// - SECONDARY: `mh_media_frames_dropped_total{reason="server_muted"}` rises past
-///   its own baseline on some MH pod (within this file the producers are
-///   serialised; env-test 26's S4 produces the same series, in another file).
 #[tokio::test]
 async fn test_host_server_mute_is_enforced_at_mh_ingress_and_unmute_restores_it() {
     let _serialised = SERVER_MUTED_PRODUCERS.lock().await;
     let cluster = cluster().await;
-    let prom = PrometheusClient::new(&cluster.prometheus_base_url);
     let window = participant::settle_window(&cluster).await;
     let auth = AuthClient::new(&cluster.ac_base_url);
     let gc = GcClient::new(&cluster.gc_base_url);
@@ -263,13 +254,6 @@ async fn test_host_server_mute_is_enforced_at_mh_ingress_and_unmute_restores_it(
     );
 
     // MUTE through MC's public API, by the host.
-    let drops_before = settled_baseline(
-        &prom,
-        SERVER_MUTED_DROPS,
-        COUNTER_BUDGET,
-        "the assertion under test",
-    )
-    .await;
     let a_id = ps[1].join.participant_id.clone();
     ps[0]
         .session
@@ -350,23 +334,6 @@ async fn test_host_server_mute_is_enforced_at_mh_ingress_and_unmute_restores_it(
         flat = if a_reached { 0 } else { flat + 1 };
     }
 
-    // SECONDARY: the drop path ran on some pod.
-    poll_until_any_instance_above(
-        &prom,
-        SERVER_MUTED_DROPS,
-        &drops_before,
-        COUNTER_BUDGET,
-        Duration::from_secs(5),
-        |current| {
-            format!(
-                "S3 DROPS (secondary): server_muted drops rose on no MH pod (baseline {}, now {})",
-                format_instance_map(&drops_before),
-                format_instance_map(current)
-            )
-        },
-    )
-    .await;
-
     // UNMUTE, by the host: B's view flips back, then A's frames land on B's
     // slot for A again — within the next generation MC pushes.
     ps[0]
@@ -420,24 +387,20 @@ fn slot_state_of_view(
 }
 
 // ============================================================================
-// R-8: a non-host is refused, generically, and counted
+// R-8: a non-host is refused, generically
 // ============================================================================
 
+/// The refusal is read on A's OWN connection. That MC also COUNTS it
+/// (`not_permitted`) is proven in-process
+/// (`crates/mc-service/tests/server_mute_integration.rs::a_non_host_server_mute_is_refused_before_the_target_and_programs_nothing`),
+/// not here.
 #[tokio::test]
-async fn test_non_host_server_mute_is_refused_and_counted() {
+async fn test_non_host_server_mute_is_refused() {
     let cluster = cluster().await;
-    let prom = PrometheusClient::new(&cluster.prometheus_base_url);
     let auth = AuthClient::new(&cluster.ac_base_url);
     let gc = GcClient::new(&cluster.gc_base_url);
     let mut ps = meeting_of(&auth, &gc, "Server Mute Non-Host", &["H", "A"]).await;
 
-    let before = settled_baseline(
-        &prom,
-        &server_mute_requests("not_permitted"),
-        COUNTER_BUDGET,
-        "the assertion under test",
-    )
-    .await;
     let h_id = ps[0].join.participant_id.clone();
     ps[1]
         .session
@@ -471,24 +434,6 @@ async fn test_non_host_server_mute_is_refused_and_counted() {
             _ => {}
         }
     }
-
-    // Counted (>= own baseline + 1).
-    poll_until_any_instance_above(
-        &prom,
-        &server_mute_requests("not_permitted"),
-        &before,
-        COUNTER_BUDGET,
-        Duration::from_secs(5),
-        |current| {
-            format!(
-                "NON-HOST: the refusal was not counted as not_permitted on any MC (baseline {}, \
-                 now {})",
-                format_instance_map(&before),
-                format_instance_map(current)
-            )
-        },
-    )
-    .await;
 }
 
 // ============================================================================
@@ -550,7 +495,13 @@ async fn test_meeting_end_releases_every_handler_even_with_a_straggler() {
     let meeting_id = ps[0].gc.meeting_id.to_string();
 
     // GAUGE PRESENCE only (never its value — see the module docs).
-    gauge_by_instance_present(&prom, "mh_media_registered_meetings", 2, COUNTER_BUDGET).await;
+    gauge_by_instance_present(
+        &prom,
+        "mh_media_registered_meetings",
+        2,
+        GAUGE_PRESENCE_BOUND,
+    )
+    .await;
 
     // S keeps its sessions alive; B and C use ordinary ones.
     let s_x = reach_kept_alive("TEARDOWN", &ps[0], &x).await;
@@ -591,21 +542,6 @@ async fn test_meeting_end_releases_every_handler_even_with_a_straggler() {
         s_y.connection(),
         &[(c_y.connection(), MARK_C)],
         &[],
-    )
-    .await;
-
-    let mc_before = settled_baseline(
-        &prom,
-        MC_RELEASED,
-        COUNTER_BUDGET,
-        "the assertion under test",
-    )
-    .await;
-    let mh_before = settled_baseline(
-        &prom,
-        MH_RELEASED,
-        COUNTER_BUDGET,
-        "the assertion under test",
     )
     .await;
 
@@ -701,40 +637,6 @@ async fn test_meeting_end_releases_every_handler_even_with_a_straggler() {
         cleanup.forget(&meeting_id);
     }
 
-    // SECONDARY, >= own baseline + 1: MC recorded releases, and some MH counted
-    // one. Never attributed to this test alone.
-    poll_until_any_instance_above(
-        &prom,
-        MC_RELEASED,
-        &mc_before,
-        COUNTER_BUDGET,
-        Duration::from_secs(5),
-        |current| {
-            format!(
-                "TEARDOWN (secondary): mc_media_end_meeting_total{{outcome=\"released\"}} rose on \
-                 no MC (baseline {}, now {})",
-                format_instance_map(&mc_before),
-                format_instance_map(current)
-            )
-        },
-    )
-    .await;
-    poll_until_any_instance_above(
-        &prom,
-        MH_RELEASED,
-        &mh_before,
-        COUNTER_BUDGET,
-        Duration::from_secs(5),
-        |current| {
-            format!(
-                "TEARDOWN (secondary): mh_media_meeting_teardowns_total{{outcome=\"released\"}} \
-                 rose on no MH (baseline {}, now {})",
-                format_instance_map(&mh_before),
-                format_instance_map(current)
-            )
-        },
-    )
-    .await;
     drop((s_x, s_y, closed));
 }
 
@@ -980,11 +882,12 @@ async fn until_fresh_video_on_slot(
 ///    with the pre-control (P's video reached S before the mute), a liveness
 ///    control (C's video keeps reaching S in the same window) and a window
 ///    bounded by TRAFFIC (rounds, then a C frame arrives after P's last):
-///    - label 1, uni stream: no P frame on any S video slot; MH counts at least
-///      K `server_muted` drops on EACH pod (P transmitted K frames to each;
-///      attributable under [`SERVER_MUTED_PRODUCERS`]);
-///    - label 1, datagram: `transport_mismatch` (the transport check runs
-///      before the disposition), never a video slot;
+///    - label 1, uni stream: no P frame on any S video slot, over a window in
+///      which P transmitted on every handler. NON-DELIVERY only: the drop
+///      REASON MH records is proven in-process (module doc);
+///    - label 1, datagram: never a video slot, while P's genuine audio sent
+///      after the last video datagram on the same connection still arrives
+///      (the `transport_mismatch` reason is likewise proven in-process);
 ///    - relabelled to 0, datagram: reaches S's AUDIO slot for P (allowed by
 ///      R-16: audio is not muted) and never a video slot. P's genuine audio
 ///      keeps reaching that slot too — the other kind flows.
@@ -1000,10 +903,6 @@ async fn test_video_server_mute_withdraws_drops_a_patched_publisher_and_unmute_r
     const PHASE: &str = "VIDEO SERVER MUTE";
     let _serialised = SERVER_MUTED_PRODUCERS.lock().await;
     let cluster = cluster().await;
-    let prom = PrometheusClient::new(&cluster.prometheus_base_url);
-    // EVERY live MH pod, resolved ONCE for this test (before any baseline): every
-    // pinned check below reads this same snapshot.
-    let mh_pods = live_mh_pods().await;
     let bound = participant::settle_window(&cluster).await + VIEW_MARGIN;
     let auth = AuthClient::new(&cluster.ac_base_url);
     let gc = GcClient::new(&cluster.gc_base_url);
@@ -1120,20 +1019,6 @@ async fn test_video_server_mute_withdraws_drops_a_patched_publisher_and_unmute_r
     assert_relayed_on_slot(PHASE, &pre_audio[&MARK_P], p_audio_slot, MARK_P, "P");
 
     // ---- 1. MUTE video ------------------------------------------------------
-    let dropped_base = settled_baseline(
-        &prom,
-        &reason_promql("server_muted"),
-        COUNTER_BUDGET,
-        "the assertion under test",
-    )
-    .await;
-    let mismatch_base = settled_baseline(
-        &prom,
-        &reason_promql("transport_mismatch"),
-        COUNTER_BUDGET,
-        "the assertion under test",
-    )
-    .await;
     h.session
         .write(&server_mute(&p_pid, None, Some(true)))
         .await;
@@ -1189,7 +1074,7 @@ async fn test_video_server_mute_withdraws_drops_a_patched_publisher_and_unmute_r
             .any(|f| u32::from(f.key_id_sender) == p_id || u32::from(f.slot_id) == p_vslot);
         flat = if p_reached { 0 } else { flat + 1 };
     }
-    // The measured window: K frames per pod, NONE reaching S.
+    // The measured window: P transmits to every handler, NONE reaching S.
     let mut sent = vec![0_u64; p_uni.len()];
     let mut c_since: Option<u32> = None;
     let no_p = |f: &ReceivedFrame, what: &str| {
@@ -1231,32 +1116,14 @@ async fn test_video_server_mute_withdraws_drops_a_patched_publisher_and_unmute_r
     let k = sent.iter().copied().min().unwrap_or(0);
     assert!(
         k > 0,
-        "{PHASE} 2a: positive control — P transmitted on every pod"
+        "{PHASE} 2a: positive control — P transmitted on every handler during the window (an \
+         absence at S with nothing sent would prove nothing)"
     );
-    for pod in &mh_pods {
-        let base = instance_for_pod_ip(&dropped_base, &pod.ip).map_or(0.0, |(_, v)| v);
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "a frame count of a few dozen; exact in f64"
-        )]
-        let want = base + k as f64;
-        poll_until_pinned_instance(
-            &prom,
-            &reason_promql("server_muted"),
-            &pod.ip,
-            PINNED_METRIC_BOUND,
-            Duration::from_secs(2),
-            &format!("{PHASE} 2a DROPS ({})", pod.name),
-            ">= own baseline + K (P's label-1 frames to this pod while muted)",
-            |v| v >= want,
-        )
-        .await;
-    }
     for publisher in &mut p_uni {
         publisher.finish().await;
     }
 
-    // ---- 2b. PATCHED, label 1 as datagrams: transport_mismatch -----------------
+    // ---- 2b. PATCHED, label 1 as datagrams: never a video slot -----------------
     let mut p_dgram = video_publishers(
         &p_mh,
         patched(UplinkLabel::Directed, VideoTransport::Datagram),
@@ -1324,20 +1191,6 @@ async fn test_video_server_mute_withdraws_drops_a_patched_publisher_and_unmute_r
         if check_2b(dgrams, video_frames(&mut s_subs).await, last_window_seq) {
             break;
         }
-    }
-    for pod in &mh_pods {
-        let base = instance_for_pod_ip(&mismatch_base, &pod.ip).map_or(0.0, |(_, v)| v);
-        poll_until_pinned_instance(
-            &prom,
-            &reason_promql("transport_mismatch"),
-            &pod.ip,
-            PINNED_METRIC_BOUND,
-            Duration::from_secs(2),
-            &format!("{PHASE} 2b MISMATCH ({})", pod.name),
-            ">= own baseline + 1 (datagrams may be lost, so not K)",
-            |v| v > base,
-        )
-        .await;
     }
 
     // ---- 2c. PATCHED, relabelled to 0 as datagrams: audio slots only ---------
@@ -1489,29 +1342,25 @@ async fn test_video_server_mute_withdraws_drops_a_patched_publisher_and_unmute_r
 ///   in THAT view, P's video slot must read `AVATAR_CLIENT_MUTED` (the final
 ///   state), on its edge's url. Convergence only — the numeric push bound is
 ///   proven in-process (see the module doc).
-/// - PAUSED, by its per-entity signature: P keeps sending video
-///   (`KeepSendingWhileMuted`), and FRESH frames (a group started after the
-///   holders converged) still reach both holders' video slots — a PAUSED stream
-///   is forwarded; DROP_AT_INGRESS would drop them.
+/// - STILL FORWARDED: P keeps sending video (`KeepSendingWhileMuted`), and
+///   FRESH frames (a group started after the holders converged) still reach
+///   both holders' video slots — DROP_AT_INGRESS would drop them. That the
+///   disposition is PAUSED rather than FORWARD is not visible on the wire and
+///   is proven in-process (module doc).
 /// - The DIRECTIVE never moved: S1 (the meeting's creator, so its token is
 ///   Host) then server-mutes P's AUDIO. The FIRST directive P reads after its
 ///   pre-storm one must be exactly that withdrawal — the pre-storm directive
 ///   with empty AUDIO targets and the VIDEO stream byte-identical. Had any
 ///   client mute moved the directive, an earlier directive would arrive first
-///   (or the video stream would differ). The fence is an AUDIO server mute of a
-///   publisher sending no audio, so it produces no `server_muted` drops and
-///   this fn stays outside [`SERVER_MUTED_PRODUCERS`].
+///   (or the video stream would differ).
 #[tokio::test]
-async fn test_client_video_mute_pauses_without_touching_the_directive_and_a_storm_converges() {
+async fn test_client_video_mute_keeps_forwarding_without_touching_the_directive_and_a_storm_converges(
+) {
     const PHASE: &str = "CLIENT VIDEO MUTE";
     /// Video toggles in the storm: odd (ends muted), and with the audio fence
     /// well under the per-connection mute burst (8), so none is rate-limited.
     const TOGGLES: u32 = 5;
     let cluster = cluster().await;
-    let prom = PrometheusClient::new(&cluster.prometheus_base_url);
-    // EVERY live MH pod, resolved ONCE for this test (before any baseline): every
-    // pinned check below reads this same snapshot.
-    let mh_pods = live_mh_pods().await;
     let bound = participant::settle_window(&cluster).await + VIEW_MARGIN;
     let auth = AuthClient::new(&cluster.ac_base_url);
     let gc = GcClient::new(&cluster.gc_base_url);
@@ -1600,15 +1449,6 @@ async fn test_client_video_mute_pauses_without_touching_the_directive_and_a_stor
         .await;
     }
 
-    // The paused-source baseline, per pod, before any client mute.
-    let paused_base = settled_baseline(
-        &prom,
-        &paused_promql(),
-        COUNTER_BUDGET,
-        "the assertion under test",
-    )
-    .await;
-
     // STORM, then the audio FENCE.
     for i in 0..TOGGLES {
         p.session.write(&mute_request(None, Some(i % 2 == 0))).await;
@@ -1635,22 +1475,19 @@ async fn test_client_video_mute_pauses_without_touching_the_directive_and_a_stor
         );
     }
 
-    // PAUSED: fresh frames (a group started after the holders converged) are
-    // still forwarded to both holders, and every pod P sent to counts them as
-    // paused-source arrivals.
+    // STILL FORWARDED: fresh frames (a group started after the holders
+    // converged) reach both holders.
     let since = newest_group(&p_pubs);
-    let mut sent = vec![0_u64; p_pubs.len()];
     let mut fresh = vec![false; holders.len()];
     let deadline = Instant::now() + FRAME_DEADLINE;
     while fresh.iter().any(|f| !f) {
         assert!(
             Instant::now() < deadline,
-            "{PHASE} PAUSED: within {FRAME_DEADLINE:?} fresh frames did not reach every holder \
-             ({fresh:?}) — a PAUSED stream is forwarded; DROP_AT_INGRESS would drop them"
+            "{PHASE} FORWARDED: within {FRAME_DEADLINE:?} fresh frames did not reach every holder \
+             ({fresh:?}) — a client-muted stream is still forwarded; DROP_AT_INGRESS would drop \
+             them"
         );
-        for (total, n) in sent.iter_mut().zip(pump(&mut p_pubs).await) {
-            *total += n;
-        }
+        let _ = pump(&mut p_pubs).await;
         for (i, ((_, _, _, v), sub)) in holders.iter().zip(subs.iter_mut()).enumerate() {
             fresh[i] |= video_frames(sub).await.iter().any(|f| {
                 u32::from(f.slot_id) == *v
@@ -1659,31 +1496,6 @@ async fn test_client_video_mute_pauses_without_touching_the_directive_and_a_stor
             });
         }
     }
-    let k = sent.iter().copied().min().unwrap_or(0);
-    assert!(
-        k > 0,
-        "{PHASE} PAUSED: positive control — P transmitted on every pod"
-    );
-    for pod in &mh_pods {
-        let base = instance_for_pod_ip(&paused_base, &pod.ip).map_or(0.0, |(_, v)| v);
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "a frame count of a few dozen; exact in f64"
-        )]
-        let want = base + k as f64;
-        poll_until_pinned_instance(
-            &prom,
-            &paused_promql(),
-            &pod.ip,
-            PINNED_METRIC_BOUND,
-            Duration::from_secs(2),
-            &format!("{PHASE} PAUSED ARRIVALS ({})", pod.name),
-            ">= own baseline + K (P's frames to this pod while client-muted)",
-            |v| v >= want,
-        )
-        .await;
-    }
-
     // The directive never moved: the first one after d0 is the host's AUDIO
     // server-mute withdrawal (the fence), with P's video stream untouched.
     let p_pid = p.join.participant_id.clone();

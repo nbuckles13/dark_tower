@@ -29,21 +29,12 @@ pub const MARK: [u8; 2] = [0xA1, 0xB1];
 /// Receive-slot ids A and B declare (non-ordinal, one > 255).
 pub const SLOT: [u32; 2] = [311, 7];
 
-pub const MC_OWNED_HEARTBEATS: &str =
-    r#"sum by (instance) (mc_media_handler_heartbeats_total{outcome="owned"})"#;
 pub const MC_DECLARATIONS_HT: &str =
     r#"sum by (instance) (mc_media_handler_declarations_total{trigger="heartbeat_timeout"})"#;
-pub const MC_DETECTION_COUNT_HT: &str =
-    r#"sum by (instance) (mc_media_handler_detection_seconds_count{trigger="heartbeat_timeout"})"#;
-// Story 4 MC-E: the required loss metric. Summed over `reported` (the
-// before/not split depends on whether the clients noticed first — timing,
-// never pinned); A and B are MH-connected to the killed handler, so the SUM
-// rises only if the denominator was non-empty (non-vacuity).
+// Story 4 MC-E: the required loss metric, summed over `reported`. Read only
+// by the planned-transfer leg, as "did not move" (a planned transfer never
+// observes loss).
 pub const MC_LOSS_CLIENTS: &str = "sum by (instance) (mc_media_handler_loss_clients_total)";
-pub const MC_LOSS_RATIO_COUNT: &str =
-    "sum by (instance) (mc_media_handler_loss_prior_report_ratio_count)";
-pub const MC_FIRST_DECLARATIONS_HT: &str =
-    r#"sum by (instance) (mc_media_handler_first_declarations_total{trigger="heartbeat_timeout"})"#;
 pub const GC_SUPERSEDED_BOTH: &str =
     r#"sum by (instance) (gc_mh_registrations_total{outcome="superseded",match="both"})"#;
 pub const GC_UNKNOWN_HANDLER: &str =

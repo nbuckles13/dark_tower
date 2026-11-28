@@ -31,8 +31,10 @@
 //!   rule", `connectivity.rs` "Source"). So every stream of the meeting lands
 //!   on the owned MH and the baseline member carries none. That is asserted,
 //!   not assumed: every FILLED slot in every `StreamAssignments` a participant
-//!   receives must name the owned handler (at least one must be seen), and no
-//!   baseline pod's `rejected_stream_ceiling` may move.
+//!   receives must name the owned handler (at least one must be seen). No
+//!   baseline pod's counter is read for this: a baseline MH's
+//!   `rejected_stream_ceiling` is shared by every meeting on it, so it is not
+//!   evidence about this one.
 //! - MC answers the refusal by declaring the handler impaired (`apply_lag`,
 //!   cause `stream_ceiling`), REMOVING it from the meeting's set, releasing the
 //!   meeting on it and asking GC for a replacement (mc-service
@@ -152,8 +154,8 @@ use env_tests::fixtures::loki::require_loki;
 use env_tests::fixtures::mc_session::{JoinDeclaration, MhSession};
 use env_tests::fixtures::meeting_end::leave_and_await_ended;
 use env_tests::fixtures::metrics::{
-    format_instance_map, gauge_by_pods, instance_for_pod_ip, instance_is_pod,
-    poll_until_pinned_instance, settled_baseline, PINNED_METRIC_BOUND,
+    gauge_by_pods, instance_for_pod_ip, instance_is_pod, poll_until_pinned_instance,
+    PINNED_METRIC_BOUND,
 };
 use env_tests::fixtures::mh_pool::MhPool;
 use env_tests::fixtures::owned_placement::{live_placement_attempts, place_on_owned};
@@ -298,7 +300,6 @@ async fn leg(pool: Arc<MhPool>, prom_url: &str) {
         slot.pod,
         mh_pods.iter().map(|p| (&p.name, &p.ip)).collect::<Vec<_>>()
     );
-    let baseline_pods: Vec<_> = mh_pods.iter().filter(|p| p.ip != pod_ip).collect();
 
     let ceiling = {
         let v = owned_gauge(
@@ -386,15 +387,6 @@ async fn leg(pool: Arc<MhPool>, prom_url: &str) {
          {registered_before} meetings, admitted {admitted_before}, rejected {rejected_before}",
         slot.slot
     );
-    // The fleet's refusals, settled: the baseline pods' values are compared
-    // after the overload (they must not have moved).
-    let fleet_rejected_before = settled_baseline(
-        &prom,
-        &admission_promql("rejected_stream_ceiling"),
-        ADMISSION_BOUND,
-        "the admission assertion under test",
-    )
-    .await;
 
     // ---- JOIN-FANOUT: one meeting ON THE OWNED MH, real GC -> MC joins ------
     let attempts = live_placement_attempts(&pool).await;
@@ -524,46 +516,6 @@ async fn leg(pool: Arc<MhPool>, prom_url: &str) {
         "ADMISSION (streams-on-owned): no participant received a StreamAssignments with a filled \
          audio slot, though the owned MH admitted streams — the placement check saw nothing"
     );
-    // ...and no BASELINE MH refused anything: the overload stayed on the MH
-    // this run owns. Presence first (the series is zero-initialised at MH
-    // start, so a missing one is a scrape fault, never "unchanged").
-    let fleet_rejected_after = prom
-        .instance_counter_map(&admission_promql("rejected_stream_ceiling"))
-        .await;
-    for pod in &baseline_pods {
-        let read = |map, when: &str| {
-            instance_for_pod_ip(map, &pod.ip)
-                .map(|(_, v)| v)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "ADMISSION (baseline-presence): no rejected_stream_ceiling series for \
-                         baseline MH pod {} ({}) {when} — zero-initialised at MH start, so this \
-                         is a scrape fault, not zero",
-                        pod.name, pod.ip
-                    )
-                })
-        };
-        let (before, after) = (
-            read(&fleet_rejected_before, "before the overload"),
-            read(&fleet_rejected_after, "after the overload"),
-        );
-        #[expect(
-            clippy::float_cmp,
-            reason = "counter values of small integers are exact in f64"
-        )]
-        let unmoved = before == after;
-        assert!(
-            unmoved,
-            "ADMISSION (baseline-untouched): baseline MH pod {} ({}) counted \
-             rejected_stream_ceiling {before} -> {after} while this test overloaded only its \
-             run-owned MH. Either this meeting's streams reached a baseline handler, or another \
-             meeting drove one to its ceiling. Before {}, after {}",
-            pod.name,
-            pod.ip,
-            format_instance_map(&fleet_rejected_before),
-            format_instance_map(&fleet_rejected_after)
-        );
-    }
 
     // ---- GAUGES: ratio and threshold present on every instance -------------
     // FLEET-WIDE and read-only: every live MH pod, the owned one included. A

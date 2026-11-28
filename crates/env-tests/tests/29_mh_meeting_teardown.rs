@@ -6,10 +6,10 @@
 //! That a LONG-RUNNING handler pod, after a meeting ends, admits that meeting
 //! exactly as a fresh pod would, on the deployed image and ConfigMap: the
 //! registering MC's release is acknowledged, a foreign `mc_id` is refused with
-//! `FAILED_PRECONDITION`, a repeat release is an acknowledged no-op, and the
-//! teardown counter records each outcome on the real scrape path. The exact
+//! `FAILED_PRECONDITION`, and a repeat release is an acknowledged no-op. That
+//! the teardown counter records each outcome, and the exact
 //! occupancy accounting (registered meetings and egress edges return to their
-//! previous values after a release) is proved in-process by
+//! previous values after a release), are proved in-process by
 //! `crates/mh-service/tests/end_meeting_integration.rs`, where nothing else
 //! shares the gauges.
 //!
@@ -68,9 +68,10 @@
 //! The gauges are still checked for PRESENCE on the pinned pod (they are
 //! published at 0 from process start, so absence is a failure). The LIMITS
 //! gauges are asserted by value because they are published once from the
-//! deployed ConfigMap and no suite can move them. Teardown COUNTERS are
-//! asserted as `>= own baseline + 1`: a monotonic counter cannot be pushed
-//! below that by concurrent suites.
+//! deployed ConfigMap and no suite can move them. The teardown COUNTER's three
+//! outcome series are checked for PRESENCE only (label shape on the real scrape
+//! path): their values are process-wide, so no value is read or compared — each
+//! outcome is proven by MH's reply for THIS meeting id.
 //!
 //! # How it reaches MH
 //!
@@ -111,7 +112,7 @@
 //! same lookup that feeds the forward), never "any instance". Prometheus
 //! samples on an interval, so every read is a bounded poll until a condition,
 //! never a sleep-then-assert. Each wait fails with its own phase token
-//! (PRECONDITION / LIMITS / REJECT-COUNT / RELEASE-COUNT / UNKNOWN-COUNT), so a
+//! (PRECONDITION / LIMITS), so a
 //! slow scrape never reads as a reclamation bug. A registration refused for
 //! shared CAPACITY (the registered-meeting cap — the only such refusal a
 //! zero-edge policy can still meet) fails with its own `CAPACITY` token, never
@@ -264,39 +265,19 @@ async fn exercise_one_handler(
 
     // PRESENCE on THIS pod. Every series here is published at 0 from process
     // start, so ABSENT is a failure, not zero. The occupancy gauges' VALUES are
-    // never asserted (other suites move them); the counters' values are this
-    // pod's baselines for the monotonic `>= baseline + 1` checks below.
+    // never asserted (other suites move them), and neither are the teardown
+    // counter's: each outcome series is required to EXIST with its label, no
+    // more (the outcomes themselves are MH's replies below).
     let any = |_: f64| true;
-    for gauge in [REGISTERED, EDGES] {
-        pinned(
-            gauge.into(),
-            "PRECONDITION",
-            "presence".into(),
-            Box::new(any),
-        )
-        .await;
-    }
-    let base_rejected = pinned(
+    for series in [
+        REGISTERED.to_string(),
+        EDGES.to_string(),
         teardowns("rejected_ownership"),
-        "PRECONDITION",
-        "presence".into(),
-        Box::new(any),
-    )
-    .await;
-    let base_released = pinned(
         teardowns("released"),
-        "PRECONDITION",
-        "presence".into(),
-        Box::new(any),
-    )
-    .await;
-    let base_unknown = pinned(
         teardowns("unknown_meeting"),
-        "PRECONDITION",
-        "presence".into(),
-        Box::new(any),
-    )
-    .await;
+    ] {
+        pinned(series, "PRECONDITION", "presence".into(), Box::new(any)).await;
+    }
 
     // 1. Register at HELD_GENERATION with an EMPTY policy (module docs: "This
     //    test registers NO edges"). The auth positive control: an error status
@@ -372,7 +353,7 @@ async fn exercise_one_handler(
     .await;
 
     // 3. A DIFFERENT mc_id: FAILED_PRECONDITION (never PERMISSION_DENIED, never an
-    //    acknowledgement), counted, and nothing released. EndMeeting ONLY: an
+    //    acknowledgement), and nothing released. EndMeeting ONLY: an
     //    intruder RegisterMeeting would rebind ownership.
     let rejected = client
         .end_meeting(authed(
@@ -405,15 +386,8 @@ async fn exercise_one_handler(
         "after the rejected release",
     )
     .await;
-    pinned(
-        teardowns("rejected_ownership"),
-        "REJECT-COUNT",
-        format!(">= {}", base_rejected + 1.0),
-        Box::new(move |v| v >= base_rejected + 1.0),
-    )
-    .await;
 
-    // 4. The registering MC releases: acknowledged and counted.
+    // 4. The registering MC releases: acknowledged.
     let released = client
         .end_meeting(authed(
             token,
@@ -428,15 +402,8 @@ async fn exercise_one_handler(
         .into_inner();
     assert!(released.acknowledged, "RELEASE on {name}: not acknowledged");
     cleanup.forget(&meeting_id);
-    pinned(
-        teardowns("released"),
-        "RELEASE-COUNT",
-        format!(">= {}", base_released + 1.0),
-        Box::new(move |v| v >= base_released + 1.0),
-    )
-    .await;
 
-    // 5. Releasing again: an acknowledged no-op, counted as unknown_meeting.
+    // 5. Releasing again: an acknowledged no-op.
     let repeat = client
         .end_meeting(authed(
             token,
@@ -453,13 +420,6 @@ async fn exercise_one_handler(
         repeat.acknowledged,
         "UNKNOWN on {name}: a released meeting must acknowledge"
     );
-    pinned(
-        teardowns("unknown_meeting"),
-        "UNKNOWN-COUNT",
-        format!(">= {}", base_unknown + 1.0),
-        Box::new(move |v| v >= base_unknown + 1.0),
-    )
-    .await;
 
     // 6. THE RELEASE PROOF, for THIS meeting: the same id at generation 1
     //    installs, exactly as on a pod that never saw it. Step 2 showed the
@@ -494,7 +454,7 @@ async fn exercise_one_handler(
          installed NOTHING and reported the prior generation of a just-released meeting. On a \
          busy shared pod that is config-apply back-pressure (MH WARNs with \
          reason=config_apply_mailbox_full or config_apply_timeout), NOT a teardown fault — the \
-         release was already acknowledged and counted above. Re-run; if it persists, read MH's \
+         release was already acknowledged above. Re-run; if it persists, read MH's \
          config-apply WARNs on this pod."
     );
     assert_eq!(

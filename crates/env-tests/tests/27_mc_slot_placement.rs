@@ -148,11 +148,7 @@ const MARK: [u8; 3] = [0xA0, 0xB0, 0xC0];
 /// registers it) closes that residual at Layer 7. What IS asserted live: the
 /// set is complete on a healthy cluster, which needs every initial
 /// `RegisterMeeting` acked (an unacked handler is never listed).
-async fn assert_handler_sets_are_ref_addressed_and_registered(
-    phase: &str,
-    ps: &[Participant],
-    join_pushes_baseline: &env_tests::fixtures::metrics::InstanceCounters,
-) {
+async fn assert_handler_sets_are_ref_addressed_and_registered(phase: &str, ps: &[Participant]) {
     let live = env_tests::fixtures::mh_address::live_mh_addresses().await;
     let first = ps[0].handler_set().clone();
     assert!(
@@ -185,11 +181,8 @@ async fn assert_handler_sets_are_ref_addressed_and_registered(
             p.label
         );
     }
-    assert_media_dial_tokens(phase, ps, join_pushes_baseline).await;
+    assert_media_dial_tokens(phase, ps).await;
 }
-
-/// `mc_media_handler_set_pushes_total{reason="join"}`, per MC instance.
-const JOIN_PUSHES_PROMQL: &str = r#"sum by (instance) (mc_media_handler_set_pushes_total{reason="join",key_custody="operator"})"#;
 
 /// A set's membership — version, then (url, ref) per entry — without the
 /// per-participant `media_dial` tokens.
@@ -231,31 +224,13 @@ fn jws_segment(token: &str, index: usize) -> serde_json::Value {
 /// pod, one value per handler, the same across participants, distinct across
 /// handlers. `exp - iat` is read against the LIVE
 /// `mc_media_dial_token_ttl_seconds` gauge — which also proves the gauge
-/// matches what MC actually mints — and the gauge against the ConfigMap; the
-/// join-reason push counter must rise.
+/// matches what MC actually mints — and the gauge against the ConfigMap. That
+/// the join pushed a set at all is each participant's OWN set, read here (no
+/// push counter is read: it is process-wide).
 /// Tokens are never printed: field-equality assertions only.
-async fn assert_media_dial_tokens(
-    phase: &str,
-    ps: &[Participant],
-    join_pushes_baseline: &env_tests::fixtures::metrics::InstanceCounters,
-) {
+async fn assert_media_dial_tokens(phase: &str, ps: &[Participant]) {
     let cluster = cluster().await;
     let prom = env_tests::fixtures::metrics::PrometheusClient::new(&cluster.prometheus_base_url);
-    // The series is scraped and moves on a real join (a Layer-7 presence
-    // proof; shared-cluster counter, so "rose", never an exact delta).
-    env_tests::fixtures::metrics::poll_until_any_instance_above(
-        &prom,
-        JOIN_PUSHES_PROMQL,
-        join_pushes_baseline,
-        env_tests::fixtures::metrics::PINNED_METRIC_BOUND,
-        Duration::from_secs(2),
-        |now| {
-            format!(
-                "{phase}: mc_media_handler_set_pushes_total{{reason=join}} did not rise ({now:?})"
-            )
-        },
-    )
-    .await;
     let (_, mc_pods) = env_tests::fixtures::kube::settled_serving_pods(
         "app=mc-service",
         Duration::from_secs(60),
@@ -419,14 +394,6 @@ async fn test_canonical_partial_connectivity_across_two_handlers() {
     let window = settle_window(&cluster).await;
     let auth = AuthClient::new(&cluster.ac_base_url);
     let gc = GcClient::new(&cluster.gc_base_url);
-    let prom = env_tests::fixtures::metrics::PrometheusClient::new(&cluster.prometheus_base_url);
-    let join_pushes_baseline = env_tests::fixtures::metrics::settled_baseline(
-        &prom,
-        JOIN_PUSHES_PROMQL,
-        env_tests::fixtures::metrics::BASELINE_SETTLE_BOUND,
-        "media_dial join pushes",
-    )
-    .await;
     let mut ps = meeting_of(&auth, &gc, "Edge Model Canonical", &["A", "B", "C"]).await;
 
     // 1. PRECONDITION. `x` and `y` are an ARBITRARY labelling of the two.
@@ -434,8 +401,7 @@ async fn test_canonical_partial_connectivity_across_two_handlers() {
     // 1b. Story 4 MC-A: the set every joiner was given (only AFTER the
     // completeness precondition, so a late second ack cannot read as a
     // stability failure).
-    assert_handler_sets_are_ref_addressed_and_registered("CANONICAL", &ps, &join_pushes_baseline)
-        .await;
+    assert_handler_sets_are_ref_addressed_and_registered("CANONICAL", &ps).await;
     let ids: Vec<u32> = ps.iter().map(Participant::sender_id).collect();
 
     // 2. REACH: A opens both; B only x; C only y.

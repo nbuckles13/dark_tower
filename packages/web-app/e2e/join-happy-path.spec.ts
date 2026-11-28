@@ -40,12 +40,7 @@ import {
   waitForParticipantLeft,
   flushTelemetry,
 } from './fixtures.js';
-import {
-  mcConnectedStatusByInstance,
-  mcParticipantLeavesByInstance,
-  waitForMcConnectedStatusAbove,
-  waitForMcParticipantLeavesAbove,
-} from './mcMetrics.js';
+import { mcConnectedStatusByInstance, waitForMcConnectedStatusAbove } from './mcMetrics.js';
 import { waitForLeaveAcknowledged } from './cohortContexts.js';
 
 test.describe('join happy path (R-40/R-44/R-46)', () => {
@@ -177,9 +172,6 @@ test.describe('join happy path (R-40/R-44/R-46)', () => {
       await waitForParticipantJoined(page, departedId, 5_000);
       await expectRosterShows(page, departedId, SHARED_USER.displayName);
 
-      // Departure baseline captured immediately before the leave gesture.
-      const leavesBaseline = await mcParticipantLeavesByInstance();
-
       // Drive the demo's OWN teardown for a DETERMINISTIC clean close: navigating
       // away from the join view unmounts JoinMeeting → onDestroy →
       // session.disconnect() → an explicit LeaveRequest (MC removes the
@@ -195,13 +187,12 @@ test.describe('join happy path (R-40/R-44/R-46)', () => {
       await waitForLeaveAcknowledged(leaverPage);
       await leaverContext.close();
 
-      // Context A observes the departure three ways: the bus event, the roster
-      // DOM removal, and MC's server-side leave counter (all-reasons monotonic
-      // sum — see mcMetrics.ts; common path ~1 scrape interval since the leave
-      // is immediate; its ceiling is liveness insurance only).
+      // Context A observes the departure of THIS participant id two ways: the
+      // bus event (MC's own ParticipantLeft, delivered on A's session) and the
+      // roster DOM removal. MC's leave counter is not read: it is fleet-wide,
+      // so a rise is not evidence about this departure.
       await waitForParticipantLeft(page, departedId);
       await expectRosterMissing(page, departedId);
-      await waitForMcParticipantLeavesAbove(leavesBaseline);
     } finally {
       // Idempotent: no-op if already closed above; guards an early failure.
       if (!leaverContext.pages().every((p) => p.isClosed())) {

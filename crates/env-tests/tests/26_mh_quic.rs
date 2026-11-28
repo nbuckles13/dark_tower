@@ -34,9 +34,9 @@
 //!    join, with the four non-`match` outcome series flat. The positive
 //!    composition counterpart to MH's negative unit gates (ADR-0036 §8).
 //! 10. `test_server_muted_sender_is_dropped_at_mh_ingress_and_survives_reassert`
-//!     — S4 (story 2 R-9): server mute dropped at MH ingress under
-//!     `server_muted`, source-only, surviving a re-assert, lifted in one
-//!     generation.
+//!     — S4 (story 2 R-9): a server-muted sender is never forwarded (per
+//!     receiver; no drop counter is read), source-only, surviving a
+//!     re-assert, lifted in one generation.
 //! 11. `test_two_concurrent_senders_into_one_receiver_are_never_misattributed`
 //!     — S5 (R-5): every frame from two concurrent senders lands on the slot
 //!     the receiver's own assignments name for its sender.
@@ -96,10 +96,9 @@ use env_tests::fixtures::mc_session::{self, connect_wt, McSession};
 use env_tests::fixtures::media::{
     assert_relayed_on_slot, bind_until_received, bind_until_received_each, drain, read_frame,
 };
-use env_tests::fixtures::metrics::poll_until_pinned_instance;
 use env_tests::fixtures::metrics::{
-    any_instance_exceeds_baseline, format_instance_map, instance_for_pod_ip,
-    poll_until_any_instance_above, settled_baseline, InstanceCounters,
+    any_instance_exceeds_baseline, format_instance_map, poll_until_any_instance_above,
+    settled_baseline, InstanceCounters,
 };
 use env_tests::fixtures::mh_close::expect_session_close;
 use env_tests::fixtures::mh_grpc::{self, ReleaseOnDrop};
@@ -1206,8 +1205,6 @@ use env_tests::fixtures::participant::VIEW_MARGIN;
 /// QUIC datagrams, never a performance assertion.
 const PHASE_DEADLINE: Duration = Duration::from_secs(30);
 
-use env_tests::fixtures::metrics::PINNED_METRIC_BOUND;
-
 /// Sequence-number floors separating frames by phase, so a frame still queued
 /// from an earlier phase can never be read as evidence about a later one.
 const SEQ_PRE: u32 = 1;
@@ -1219,10 +1216,6 @@ const SEQ_REASSERTED: u32 = 2_000_000;
 const SEQ_UNMUTED: u32 = 3_000_000;
 const SEQ_CHURN_ADD: u32 = 4_000_000;
 const SEQ_CHURN_REMOVE: u32 = 5_000_000;
-
-fn server_muted_promql() -> &'static str {
-    r#"sum by (instance) (mh_media_frames_dropped_total{reason="server_muted"})"#
-}
 
 /// One MC-shaped egress stream (story 2 task 20 edge model): `source` into
 /// `subscriber`'s declared slot at `ordinal`, with MC's id packing
@@ -1240,7 +1233,7 @@ fn mc_shaped_edge(subscriber: u32, ordinal: u32, slot: u32, source: u32) -> Egre
 }
 
 /// S4 (story 2 R-9; ADR-0036 §7; story 3 R-16): a server-muted sender's
-/// datagrams are dropped at MH ingress under `server_muted` — the mute being
+/// datagrams are not forwarded — the mute being
 /// the sender's declared audio stream at DROP_AT_INGRESS, and the unmute that
 /// stream back at FORWARD; the mute is SOURCE-only (the
 /// muted participant still hears its peer); it survives a re-assert at the
@@ -1249,17 +1242,13 @@ fn mc_shaped_edge(subscriber: u32, ordinal: u32, slot: u32, source: u32) -> Egre
 ///
 /// # Evidence, per the env-tests README evidence rule
 ///
-/// - DROPS (SECONDARY): `mh_media_frames_dropped_total{reason="server_muted"}`
-///   rises past its OWN baseline on EACH pinned pod (A sends on both). NOT
-///   attributable to this test alone: from story 2 task 12 MC programs real
-///   mutes, and env-test 35's S3 produces this series on the same shared pods,
-///   in parallel (`crates/env-tests/README.md` evidence rule). It confirms the
-///   drop path ran somewhere on the pod; the NON-FORWARDING bullet below is
-///   the proof that THIS sender was dropped.
 /// - NON-FORWARDING, per receiver: B never receives an A-marked frame whose
-///   sequence number was sent while the mute was live. This replaces the
-///   task text's "forward counter stays flat": a POD-WIDE forward counter
-///   staying flat proves nothing while other suites share the pods.
+///   sequence number was sent while the mute was live, bracketed by B
+///   hearing A BEFORE the mute (PRE) and again after the unmute (UNMUTED).
+///   No drop or forward counter is read: both are process-wide, so neither a
+///   rise nor a flat line is evidence about THIS sender. That the drops are
+///   COUNTED under `server_muted` is proven in-process
+///   (`crates/mh-service/tests/media_attribution_integration.rs::an_audio_drop_at_ingress_stream_drops_server_muted`).
 /// - LIVENESS (positive control): A keeps receiving B's frames while muted.
 ///
 /// The mute is injected directly (see [`Injection`]) because "survives a
@@ -1359,13 +1348,6 @@ async fn server_mute_s4() {
         injections.push(Injection::open(handler, &token, &cleanup, &ps[0], &prom).await);
     }
     assert_mc_programmed_a_carrying_pod(&injections);
-    let baselines = settled_baseline(
-        &prom,
-        server_muted_promql(),
-        BASELINE_SETTLE_BOUND,
-        "the assertion under test",
-    )
-    .await;
     for injection in &mut injections {
         let g = injection.generation(0);
         install_s4(injection, g, edges(), [a, b], Some(a)).await;
@@ -1432,25 +1414,6 @@ async fn server_mute_s4() {
     };
     muted_phase(SEQ_MUTED, "S4 MUTED").await;
 
-    // DROPS counted on EACH pod, past its own baseline.
-    let mut after_first = Vec::new();
-    for handler in &handlers {
-        let base = instance_for_pod_ip(&baselines, &handler.pod_ip).map_or(0.0, |(_, v)| v);
-        after_first.push(
-            poll_until_pinned_instance(
-                &prom,
-                server_muted_promql(),
-                &handler.pod_ip,
-                PINNED_METRIC_BOUND,
-                Duration::from_secs(2),
-                "S4 DROPS",
-                &format!("> {base} (this pod's own baseline)"),
-                |v| v > base,
-            )
-            .await,
-        );
-    }
-
     // RE-ASSERT at the SAME generation (a no-op that must keep the mute), then
     // at a NEW generation still carrying it.
     for injection in &mut injections {
@@ -1462,21 +1425,6 @@ async fn server_mute_s4() {
         install_s4(injection, g, edges(), [a, b], Some(a)).await;
     }
     muted_phase(SEQ_REASSERTED, "S4 REASSERTED").await;
-    for (handler, first) in handlers.iter().zip(&after_first) {
-        let first = *first;
-        poll_until_pinned_instance(
-            &prom,
-            server_muted_promql(),
-            &handler.pod_ip,
-            PINNED_METRIC_BOUND,
-            Duration::from_secs(2),
-            "S4 REASSERT DROPS",
-            &format!("> {first} (still dropping after the re-assert)"),
-            |v| v > first,
-        )
-        .await;
-    }
-
     // UNMUTE: the next generation without A. B hears A again, on B's slot.
     for injection in &mut injections {
         let g = injection.generation(2);
