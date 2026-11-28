@@ -1312,7 +1312,7 @@ __layer7_main() {
   fi
   if [[ -n "${ENV_TEST_LOKI_URL:-}" ]]; then
     __wait_http_ready "${ENV_TEST_LOKI_URL}/ready" "$obs_budget" \
-      || printf 'WARN LOKI_NOT_READY_AFTER=%ss — proceeding; every Loki-dependent test WILL fail and that failure is the observability stack, NOT your diff: test_all_services_have_logs_in_loki, 47_mc_join_window, the injection suites (26 S4/churn, 37, 38, 39), every 40_resilience pool leg and the browser MH-replacement legs (tokens PRECONDITION-loki-unavailable / loki-query-failed). See docs/runbooks/devloop-validation.md §8.\n' "$obs_budget" >&2
+      || printf 'WARN LOKI_NOT_READY_AFTER=%ss — proceeding; every Loki-dependent test WILL fail and that failure is the observability stack, NOT your diff: test_all_services_have_logs_in_loki, 47_mc_join_window, the injection suites (26 S4/churn, 38), every 40_resilience pool leg and the browser MH-replacement legs (tokens PRECONDITION-loki-unavailable / loki-query-failed). See docs/runbooks/devloop-validation.md §8.\n' "$obs_budget" >&2
   fi
   emit_step_duration observability-ready "$t_step"
 

@@ -1463,18 +1463,6 @@ pub fn reason_promql(reason: &str) -> String {
     format!(r#"sum by (instance) (mh_media_frames_dropped_total{{reason="{reason}"}})"#)
 }
 
-/// Per-pod sum of MH's paused-source arrivals overlay.
-#[must_use]
-pub fn paused_promql() -> String {
-    "sum by (instance) (mh_media_paused_source_frames_total)".to_string()
-}
-
-/// Per-pod sum of MH's downlink group resets for one `reason` (story 3).
-#[must_use]
-pub fn group_reset_promql(reason: &str) -> String {
-    format!(r#"sum by (instance) (mh_media_group_resets_total{{reason="{reason}"}})"#)
-}
-
 #[cfg(test)]
 mod tests {
     #[test]

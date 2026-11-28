@@ -453,8 +453,11 @@ a count.
 pairs (`KindLabels::served()`: `audio`/`main`, `video`/`main`), `video` included, is
 zero-initialised at startup; the receive-slot cap is instead SET at boot for both kinds
 from the configured caps (a `video` reading of 0 is the R-26 lever, not a zero-init). So
-**any MC `media_kind="video", content_kind="main"` read-back is baseline -> rise; presence is vacuous**
-(`crates/env-tests/tests/36_mc_media_kind_labels.rs` is the audio precedent).
+**presence of an MC `media_kind="video", content_kind="main"` series says nothing about traffic.**
+Env-tests do not read counter rises at all (`crates/env-tests/README.md` evidence rule):
+`crates/env-tests/tests/32_media_metric_hygiene.rs` checks these families' presence and
+label domain only; that the right kind's series moves is in-process
+(`record_slot_state_carries_the_kind`, `record_send_targets_is_per_kind`).
 
 **2026-10-26 — series identity, not traffic.** `content_kind` was added to every series
 above: each is a NEW series at rollout, so `rate()` / `increase()` across the deploy

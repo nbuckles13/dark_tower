@@ -1,7 +1,7 @@
 //! Test-injected MH forwarding policy for a meeting the REAL MC also programs
 //! — the [`Injection`] helper, hoisted from `tests/26_mh_quic.rs` (server-mute
-//! S4, edge churn) at story 3 MH-A1, when `tests/37_mh_stream_attribution.rs`
-//! became its second consumer. One home; the consumers import it from here.
+//! S4, edge churn) at story 3 MH-A1. One home; its consumers (26 and
+//! `tests/38_mh_video_forwarding.rs`) import it from here.
 //!
 //! Built on [`super::mh_grpc`]; the ownership-gap caveat stated there applies
 //! to every injection here and is not restated.
@@ -262,43 +262,6 @@ impl<'a> Injection<'a> {
                 )
             })
             .into_inner()
-    }
-
-    /// Register at `generation` expecting MH to REFUSE the policy, and return
-    /// the refusal. A registration MH applies is a failure here (it would mean
-    /// the refusal path under test was not reached).
-    pub async fn register_refused(
-        &mut self,
-        generation: u64,
-        streams: Vec<EgressStream>,
-        sources: Vec<SourceStream>,
-    ) -> tonic::Status {
-        let request = RegisterMeetingRequest {
-            meeting_id: self.meeting_id.to_string(),
-            mc_id: self.mc_id.clone(),
-            mc_grpc_endpoint: self.mc_grpc_endpoint.clone(),
-            egress_streams: streams,
-            selection_rules: None,
-            policy_generation: generation,
-            source_streams: sources,
-            heartbeat_interval_ms: self.heartbeat_interval_ms,
-            // Replaces the meeting's dial key on this handler (see
-            // `mh_grpc::fixture_dial_public_key`): inject only AFTER sessions open.
-            media_dial_public_key: mh_grpc::fixture_dial_public_key(),
-        };
-        match self
-            .client
-            .register_meeting(mh_grpc::authed(self.token, request))
-            .await
-        {
-            Ok(r) => panic!(
-                "INJECT on {}: RegisterMeeting at generation {generation} was ACCEPTED (applied \
-                 {}); the test expected MH to refuse it",
-                self.handler.name,
-                r.into_inner().applied_generation
-            ),
-            Err(status) => status,
-        }
     }
 
     /// Install at `generation` with `sources` declared (story 3) and require

@@ -1,7 +1,7 @@
 //! Sizing a video payload so that a HELD subscriber trips MH's
 //! per-destination backlog cap within one fixture group (story 3 R-12, R-21):
-//! shared by every env-test that drives MH's `subscriber_backlog` abandonment
-//! (38's backlog row, 39's backlog-recovery row), so the sizing has one home.
+//! for the env-test that drives MH's `subscriber_backlog` abandonment (38's
+//! backlog row).
 
 /// MH's declared connection send window —
 /// `mh_service::config::CONNECTION_SEND_WINDOW_BYTES`. env-tests cannot import

@@ -32,9 +32,9 @@
 //! leg's meeting or handler; the legs read MC/GC/MH log lines scoped to their
 //! own meeting id or handler id instead, `fixtures::loki`). A meeting that could be handed a leg's
 //! run-owned MH as a replacement is one whose MHs were released behind MC's
-//! back; the suites that do that (the injection suites 26/37/38/39) prove
+//! back; the suites that do that (the injection suites 26 and 38) prove
 //! their OWN meeting ended before returning (`fixtures::meeting_end`), and the
-//! binaries that run right before the pool-leg binaries (39 before the 40s; 41-43,
+//! binaries that run right before the pool-leg binaries (38 before the 40s; 41-43,
 //! which open no MC meeting, before 44) either do so or open none — keep that
 //! in mind when renumbering. 27 before 28 is safe for a different reason: 27
 //! releases nothing behind MC's back, so its meetings (ended by MC's

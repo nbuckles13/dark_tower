@@ -795,7 +795,7 @@ async fn draining_is_recorded_and_removes_nothing() {
 // Layer-7 regression: an out-of-band writer is not a dead or impaired handler
 // ----------------------------------------------------------------------------
 
-/// MC-B2 Layer 7 regression (env-tests 26/37/38/39, whose `Injection`
+/// MC-B2 Layer 7 regression (env-tests 26 and 38, whose `Injection`
 /// fixture registers policy for MC's meeting directly on MH, at a generation
 /// MC never sent). The handler then heartbeats an applied generation AHEAD of
 /// what MC sent, and may report a refusal of THAT policy while MC's own is

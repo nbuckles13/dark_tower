@@ -56,6 +56,20 @@
 //! asymmetry is deliberate. It is stated here and in the runbook because it
 //! reads as an oversight.
 //!
+//! # MC's per-kind families: presence and label shape, no join
+//!
+//! `mc_media_slot_states_total` and `mc_media_send_targets_total` are
+//! zero-initialised at MC boot for every served kind
+//! (`crates/mc-service/src/observability/metrics.rs::zero_initialize_counters`,
+//! pinned by that module's `zero_init_renders_counters_present_at_zero`), so
+//! their series exist with no meeting. This file checks, over the one fetch,
+//! that each family is present for every `media_kind` at `content_kind="main"`
+//! and that no series of either lacks a kind key or carries a value outside
+//! the closed sets ([`MC_KIND_SPLIT_SERIES`]). No value is read and nothing is
+//! waited on: that a join moves the right kind's series is the in-process
+//! proof (same module, `record_slot_state_carries_the_kind` and
+//! `record_send_targets_is_per_kind`).
+//!
 //! Edge-sum (concurrent Σ P×(N+M)): 0
 
 #![cfg(feature = "observability")]
@@ -64,7 +78,8 @@ use env_tests::cluster::ClusterConnection;
 use env_tests::eventual::{assert_eventually, ConsistencyCategory};
 use env_tests::fixtures::metric_hygiene::{
     self, check_series, scrape_reachable_client_series, service_jobs_with_metric_relabeling,
-    Series, STORY_3_EAGER_MC_SERIES, STORY_3_EAGER_MH_SERIES,
+    Series, CONTENT_KIND_KEY, CONTENT_KIND_MAIN, CONTENT_KIND_VALUES, MEDIA_KIND_KEY,
+    MEDIA_KIND_VALUES, STORY_3_EAGER_MC_SERIES, STORY_3_EAGER_MH_SERIES,
 };
 use env_tests::fixtures::PrometheusClient;
 
@@ -94,6 +109,11 @@ const MH_EAGER_ADMISSION_SERIES: &[&str] = &[
     "mh_media_egress_edges",
 ];
 
+/// MC's two families split by kind (story 3 R-29), zero-initialised at MC boot
+/// for every served kind — see the header section on them.
+const MC_KIND_SPLIT_SERIES: &[&str] =
+    &["mc_media_slot_states_total", "mc_media_send_targets_total"];
+
 /// The presence anchor. Eagerly registered at MH startup, so its absence means
 /// MH is not up, not scraped, or its registration path broke.
 const MH_ANCHOR_METRIC: &str = "mh_media_frames_forwarded_total";
@@ -122,6 +142,9 @@ const COLLECTOR_UP_QUERY: &str = r#"up{job="otel-collector"}"#;
 const TRIAGE_SCRAPE: &str = "Triage MH scrape/metric-registration";
 const TRIAGE_VIOLATION: &str = "Triage metric-label policy violation";
 const TRIAGE_RELABEL: &str = "Triage Prometheus relabel configuration";
+/// A series of [`MC_KIND_SPLIT_SERIES`] without a kind key, or with a value
+/// outside the closed sets.
+const TRIAGE_KIND_DOMAIN: &str = "mc-media-kind-label-domain";
 
 async fn cluster() -> ClusterConnection {
     ClusterConnection::new()
@@ -262,6 +285,43 @@ async fn media_metric_labels_carry_no_meeting_identifier_and_no_overclaim() {
          their absence means the MC pod is not scraped or its labels regressed.",
         metric_hygiene::MEDIA_KIND_KEY,
         metric_hygiene::CONTENT_KIND_KEY
+    );
+
+    // MC's per-kind families: present for every media kind (so the shape check
+    // has input), then every series of them inside the closed label domain.
+    for name in MC_KIND_SPLIT_SERIES {
+        for kind in MEDIA_KIND_VALUES {
+            assert!(
+                series.iter().any(|s| s.name == *name
+                    && s.labels.get(MEDIA_KIND_KEY).map(String::as_str) == Some(kind)
+                    && s.labels.get(CONTENT_KIND_KEY).map(String::as_str)
+                        == Some(CONTENT_KIND_MAIN)),
+                "{TRIAGE_SCRAPE}: no `{name}{{{MEDIA_KIND_KEY}=\"{kind}\",{CONTENT_KIND_KEY}=\"{CONTENT_KIND_MAIN}\"}}` \
+                 series in the scrape. MC registers it at zero at boot \
+                 (zero_initialize_counters), so absence means MC no longer labels {name} by \
+                 kind, its zero-initialisation regressed, or the MC pod is not scraped."
+            );
+        }
+    }
+    let outside_domain: Vec<&Series> = series
+        .iter()
+        .filter(|s| MC_KIND_SPLIT_SERIES.contains(&s.name.as_str()))
+        .filter(|s| {
+            !s.labels
+                .get(MEDIA_KIND_KEY)
+                .is_some_and(|v| MEDIA_KIND_VALUES.contains(&v.as_str()))
+                || !s
+                    .labels
+                    .get(CONTENT_KIND_KEY)
+                    .is_some_and(|v| CONTENT_KIND_VALUES.contains(&v.as_str()))
+        })
+        .collect();
+    assert!(
+        outside_domain.is_empty(),
+        "{TRIAGE_KIND_DOMAIN}: {} series of {MC_KIND_SPLIT_SERIES:?} lack {MEDIA_KIND_KEY} / \
+         {CONTENT_KIND_KEY} or carry a value outside {MEDIA_KIND_VALUES:?} / \
+         {CONTENT_KIND_VALUES:?}: {outside_domain:?}",
+        outside_domain.len()
     );
 
     let violations = check_series(&series);

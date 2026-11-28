@@ -77,9 +77,8 @@ use env_tests::fixtures::metrics::{gauge_by_pods, reason_promql};
 use env_tests::fixtures::mh_grpc::{self, ReleaseOnDrop};
 use env_tests::fixtures::participant::{self, open_sessions, AUDIO};
 use env_tests::fixtures::video::{
-    GroupStartSource, NoRequests, PublisherEvent, PublisherMode, ReceivedStream, StreamEnd,
-    SubscriberEvent, UplinkLabel, VideoPublisher, VideoPublisherConfig, VideoSubscriber,
-    VideoTransport,
+    GroupStartSource, PublisherEvent, PublisherMode, ReceivedStream, StreamEnd, SubscriberEvent,
+    UplinkLabel, VideoPublisher, VideoPublisherConfig, VideoSubscriber, VideoTransport,
 };
 use env_tests::fixtures::{AuthClient, GcClient, PrometheusClient};
 use proto_gen::dark_tower::internal::v1::SourceDisposition;
@@ -213,7 +212,7 @@ async fn publish(
         let conn = conn.clone();
         tasks.push(tokio::spawn(async move {
             let mut publisher = VideoPublisher::new(conn, config);
-            publisher.run(&mut NoRequests, ticks).await;
+            publisher.run(ticks).await;
             publisher.finish().await;
             publisher
         }));
@@ -253,7 +252,7 @@ async fn publish_mislabelled_until_all_stopped(a: u32, conns: &[wtransport::Conn
                 ..VideoPublisherConfig::new(a)
             },
         );
-        publisher.run(&mut NoRequests, PHASE_TICKS).await;
+        publisher.run(PHASE_TICKS).await;
         // Never `finish`ed: a stopped stream is already gone, and a publisher
         // with no stream would open an undecided one on its next frame.
         // `send_frame` alone never decides a group start (only `run` polls the
@@ -766,7 +765,7 @@ async fn test_stream_per_group_video_forwarding() {
         runs.push(tokio::spawn(async move {
             let mut publisher = VideoPublisher::new(conn, cfg);
             while !stop.load(Ordering::Acquire) {
-                publisher.run(&mut NoRequests, group_ticks()).await;
+                publisher.run(group_ticks()).await;
             }
             publisher.finish().await;
             publisher
