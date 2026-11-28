@@ -58,12 +58,12 @@ names — each context renders its peer (the roster excludes self). The host (V)
 is signed in, so its name in the peer's roster proves the meeting token carries
 the registered name, not a client-side value.
 
-**Test 3 — participant leave, MC counter, and clean rejoin (gap 2):** a second
+**Test 3 — participant leave and clean rejoin (gap 2):** a second
 participant joins, then departs (the demo's own teardown drives a clean
 `session.disconnect()`, then the context is closed). The first context observes
-the departure three ways — the `participantLeft` bus event, the roster DOM
-removal, and MC's server-side `mc_participant_leaves_total` (all-reasons
-monotonic sum) rising above a pre-departure baseline. Then a FRESH context
+the departure of that participant id two ways — the `participantLeft` bus event
+and the roster DOM removal (MC's fleet-wide leave counter is not read: it is not
+evidence about this departure). Then a FRESH context
 rejoins (via sign-in, no client displayName): a NEW `participant_id`, a fresh
 `joined`, and the roster DOM shows the rejoined peer's TOKEN-CARRIED registered
 name (the sign-up path alone would stay green if the name were band-aided
@@ -95,11 +95,12 @@ rejection cannot false-pass it:
 - **`mc-token-rejection.spec.ts`** (0 registrations — reuses V) — a real token +
   real `mcAssignment`, but the GC join response's `meetingId` is route-rewritten
   to garbage: MC's step-6 binding check rejects with the bounded generic
-  `Unauthorized` → `last-error` renders the typed `SIGNALING:` prefix **and**
-  MC's own `mc_session_join_failures_total{error_type="jwt_validation"}` rises
-  above a pre-join baseline (the server-side proof — a dead/unreachable MC also
-  yields `SIGNALING:` in the DOM but structurally cannot increment its own
-  rejection counter).
+  `Unauthorized` → `last-error` renders the typed `SIGNALING:` prefix, and the
+  same page then joins the same real meeting once the rewrite is cleared (MC
+  was reachable). No server-side signal is attributable to the failed attempt
+  (MC's rejection counter is fleet-wide and is not read), so "it was MC's
+  auth gate, not a transport failure" is proven in-process, by
+  `crates/mc-service/tests/join_tests.rs::test_join_wrong_meeting_id_returns_unauthorized`.
 
 All three additionally assert that no `joined` bus event exists (a
 point-in-time scan after each spec's terminal condition — never a
@@ -169,7 +170,7 @@ rejection / misrouting / unobservable) automatically.
 | `server-mute.spec.ts`          | **Client STRUCTURAL mute** (restores the proof task 6 removed) | C mutes itself: `expectEgressFlatWhileMuted(C)` holds WHILE the other pairs advance; receivers see `avatar_client_muted` with `data-client-state=client_muted`. Unmute resumes. Compose: B client-mutes, is server-muted, client-unmutes — B's egress STAYS flat (the server mute still withholds the directive) and receivers stay flat, WHILE the other pairs advance.                                                                                                                                                                                                                                                                                                              |
 | `server-mute.spec.ts`          | **Non-host refusal** (@security M2)                            | The `forceHostControls` lever renders the affordance for a non-host; MC answers `FORBIDDEN`; the refused client stays joined (post-join `FORBIDDEN` no longer closes the connection) and B keeps being heard.                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `partial-connectivity.spec.ts` | **S10a** partial connectivity                                  | A on every handler; B and C each block one (the `blockHandlers` lever, by exact match against A's offered list). Connected sets proven first; A hears B and C, B and C each hear A (all layers); B and C see each other with `data-reachability=source_unreachable` from `unreachable_sender_ids`, in no slot, not muted; C's accepted count at B stays zero WHILE A's advances (and vice versa).                                                                                                                                                                                                                                                                                     |
-| `kek-rotation.spec.ts`         | **S6** joiner half                                             | A leave; both remaining clients' bus `kekGeneration` advance to the same generation; `dt_client_media_kek_updates_total{source="kek_update"}` and `dt_client_media_kek_generations_retained_total` each rise by ≥ the remaining-client count (a baseline→delta, not `increase()`, which cannot see a series born in the window); a joiner after the rotation holds that generation and opens every remaining sender's frames at all three layers. Budget from MC's config: W (the leave removes at once).                                                                                                                                                                                                 |
+| `kek-rotation.spec.ts`         | **S6** joiner half                                             | A leave; both remaining clients' bus `kekGeneration` advance to the same generation (no fleet-level KEK counter is read); a joiner after the rotation holds that generation and opens every remaining sender's frames at all three layers. Budget from MC's config: W (the leave removes at once).                                                                                                                                                                                                 |
 
 **The token-only scan now covers telemetry** (`credentialScan.ts`): every
 recorded join window forces a metric export (`flushTelemetry` on the E2E bus)
@@ -630,10 +631,7 @@ Building blocks for the N+1 specs; each module header carries the detail.
   never mask with retries.
 - **Timeouts**: 120s/test ceiling; assertion-meaningful waits are tighter (5s
   roster propagation; 60s Prometheus budget for the join-side counter matching
-  the Rust Scenario 7 helper; the departure-side leave counter uses the same 60s scrape-SLA budget,
-  because the leave/rejoin spec first PROVES MC acknowledged the LeaveRequest
-  (`waitForLeaveAcknowledged`; a lost leave fails there, loudly) — so there is
-  no grace path to budget for; see `mcMetrics.ts`).
+  the Rust Scenario 7 helper; see `mcMetrics.ts`).
 
 ## Artifacts & triage
 

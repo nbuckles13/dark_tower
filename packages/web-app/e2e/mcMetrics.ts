@@ -8,11 +8,6 @@
 // (state=CONNECTED) was received AND recorded by MC's R-60 handler (story task
 // #6), read through Prometheus.
 //
-// Task #19 (mc-token-rejection): MC's join-time auth-gate rejection counter —
-// the server-side proof that MC ACTIVELY rejected a join (a dead/unreachable MC
-// yields a client-side Transport error but structurally cannot increment MC's
-// own rejection counter, so this delta kills that false-pass).
-//
 // CROSS-DRIVER PARALLEL (deliberate, reviewed): the connected-status helper
 // asserts the SAME series as the Rust env-test `crates/env-tests/tests/26_mh_quic.rs`
 // Scenario 7 (`mc_participant_mh_status_total`, recorded in
@@ -88,9 +83,6 @@ import {
   type PromResultRow,
 } from './instanceCounters.js';
 import {
-  KEK_GENERATIONS_RETAINED,
-  KEK_UPDATES,
-  KEK_UPDATE_SOURCE,
   CONTENT_KIND_AUDIO,
   CONTENT_KIND_VIDEO,
   MEDIA_KIND_AUDIO,
@@ -114,58 +106,6 @@ import {
 
 const CONNECTED_SUM_PROMQL =
   'sum by (instance) (mc_participant_mh_status_total{state="connected"})';
-
-// Task-64 departure counter (browser-E2E gap (2), leave/teardown/rejoin).
-//
-// LABEL ANCHOR (@observability): `mc_participant_leaves_total` is incremented
-// exactly ONCE per `ParticipantLeft` broadcast at MC's single roster-removal
-// choke-point (`crates/mc-service/src/observability/metrics.rs:442`
-// `record_participant_leave`, called from `actors::meeting`
-// `remove_and_broadcast_left`). Its `reason` label is the bounded, enum-derived
-// set `voluntary | timeout | removed | meeting_ended` (`actors/messages.rs`
-// `LeaveReason::label()`, EXHAUSTIVE match — a new variant is a compile error).
-//
-// We aggregate over ALL reasons (NO label filter) on purpose: a Playwright
-// `context.close()` does not deterministically drive a clean WebTransport
-// CONNECTION_CLOSE, so the reason MC assigns can be `voluntary` (clean close →
-// ClientClosed → immediate) OR `timeout` (ambiguous loss → ConnectionLost →
-// grace expiry). Aggregating every reason is immune to that classification
-// variance while staying strictly monotonic. NOTE (per-instance honesty,
-// @observability): unlike the `{state=...}`/`{event_type=...}` selectors, this
-// query is UNFILTERED, so `sum by (instance)` collapses the counter's up-to-4
-// `reason` series WITHIN each pod into one per-pod total-across-reasons — that
-// per-pod total is exactly what the monotonic per-instance delta check wants.
-// So it drops into `pollUntilAnyInstanceAbove` unchanged. Per-participant
-// attribution is proven separately by the bus `participantLeft(participantId)`
-// event; this counter is the SERVER-SIDE proof MC actually recorded the leave
-// (a dead/unreachable MC cannot increment its own counter — same false-pass
-// killer as the join-failure helper above). The spec drives the demo's own
-// teardown (unmount → session.disconnect() → LeaveRequest) and PROVES MC
-// acknowledged it (`waitForLeaveAcknowledged`) before this wait, so the removal
-// has already happened and only the scrape remains.
-const LEAVES_SUM_PROMQL = 'sum by (instance) (mc_participant_leaves_total)';
-
-/**
- * Bounded MC join-failure `error_type` label values this suite asserts on.
- *
- * LABEL ANCHOR (@observability, task #19 Gate 1): values come from
- * `crates/mc-service/src/errors.rs:error_type_label()` (enum-variant-derived,
- * ADR-0011 bounded cardinality). `jwt_validation` is what BOTH join-time auth
- * rejections in `crates/mc-service/src/webtransport/connection.rs` record —
- * step 5 (token signature/expiry invalid) and step 6 (token `meeting_id`
- * binding mismatch, the path mc-token-rejection.spec.ts drives) both emit
- * `mc_session_join_failures_total{error_type="jwt_validation"}`. NB: MC's
- * `SessionBinding` error maps to a DIFFERENT label (`session_binding`) — if MC
- * ever reclassifies the step-6 mismatch onto it, this type (and the spec) must
- * follow; the spec then fails loudly rather than silently passing on the wrong
- * series. Typed as a literal union so a typo'd label is a compile error, not a
- * spec that can never pass (@code-reviewer, task #19 Gate 1).
- */
-export type McJoinFailureErrorType = 'jwt_validation';
-
-function joinFailureSumPromql(errorType: McJoinFailureErrorType): string {
-  return `sum by (instance) (mc_session_join_failures_total{error_type="${errorType}"})`;
-}
 
 interface PromQueryResponse {
   readonly status?: string;
@@ -236,13 +176,13 @@ interface PollOptions {
 async function pollUntilAnyInstanceAbove(
   promql: string,
   baseline: InstanceCounters,
-  { timeoutMs = 60_000, intervalMs = 2_000, minDelta }: PollOptions & { minDelta?: number },
+  { timeoutMs = 60_000, intervalMs = 2_000 }: PollOptions,
   timeoutMessage: (lastObserved: string, timeoutMs: number) => string,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const current = await promInstantByInstance(promql);
-    if (anyInstanceExceedsBaseline(baseline, current, minDelta)) {
+    if (anyInstanceExceedsBaseline(baseline, current)) {
       return;
     }
     if (Date.now() > deadline) {
@@ -276,73 +216,6 @@ export async function waitForMcConnectedStatusAbove(
       `${lastObserved}). The browser SDK either did not send MediaConnectionUpdate(state=CONNECTED) ` +
       `or MC did not record it (R-60 handler, story task #6). Compare the Rust driver: ` +
       `crates/env-tests/tests/26_mh_quic.rs Scenario 7.`,
-  );
-}
-
-/** Current per-instance `mc_participant_leaves_total` snapshot (all reasons — see anchor). */
-export async function mcParticipantLeavesByInstance(): Promise<InstanceCounters> {
-  return promInstantByInstance(LEAVES_SUM_PROMQL);
-}
-
-/**
- * Poll until MC's all-reasons participant-leave counter exceeds `baseline` — the
- * server-side proof that MC recorded a roster departure (gap (2)). Throws with
- * the last observed value on timeout.
- *
- * BUDGET: the caller has already proven the leave ACKNOWLEDGED by MC
- * (`waitForLeaveAcknowledged`: MC removed the participant at once — a deliberate
- * leave never enters the disconnect grace), so the ceiling covers only the
- * scrape SLA of the `mc-service` job plus margin: the same 60 s default as the
- * join-side helper (`pollUntilAnyInstanceAbove`). No grace term: a lost leave
- * already failed loudly in `waitForLeaveAcknowledged`.
- */
-export async function waitForMcParticipantLeavesAbove(
-  baseline: InstanceCounters,
-  options: PollOptions = {},
-): Promise<void> {
-  await pollUntilAnyInstanceAbove(
-    LEAVES_SUM_PROMQL,
-    baseline,
-    options,
-    (lastObserved, timeoutMs) =>
-      `mc_participant_leaves_total (all reasons) did not rise above baseline ` +
-      `${formatInstanceMap(baseline)} on any instance within ${timeoutMs}ms (last observed: ` +
-      `${lastObserved}). MC never recorded the participant departure — either the ParticipantLeft ` +
-      `broadcast did not fire (roster-removal choke-point crates/mc-service/src/actors/meeting.rs ` +
-      `remove_and_broadcast_left) or the scrape did not pick it up within the scrape-SLA ` +
-      `budget (the leave was acknowledged, so no grace path applies).`,
-  );
-}
-
-/** Current per-instance `mc_session_join_failures_total{error_type=<errorType>}` snapshot. */
-export async function mcSessionJoinFailureByInstance(
-  errorType: McJoinFailureErrorType,
-): Promise<InstanceCounters> {
-  return promInstantByInstance(joinFailureSumPromql(errorType));
-}
-
-/**
- * Poll until MC's join-failure counter for `errorType` rises past `baseline` on
- * some instance — the server-side proof MC actively rejected a join at its auth
- * gate (see the {@link McJoinFailureErrorType} label anchor). Throws with the
- * current per-instance map on timeout.
- */
-export async function waitForMcSessionJoinFailureAbove(
-  baseline: InstanceCounters,
-  errorType: McJoinFailureErrorType,
-  options: PollOptions = {},
-): Promise<void> {
-  await pollUntilAnyInstanceAbove(
-    joinFailureSumPromql(errorType),
-    baseline,
-    options,
-    (lastObserved, timeoutMs) =>
-      `mc_session_join_failures_total{error_type="${errorType}"} did not rise above ` +
-      `baseline ${formatInstanceMap(baseline)} on any instance within ${timeoutMs}ms (last ` +
-      `observed: ${lastObserved}). MC never recorded the expected join rejection — either the ` +
-      `join never reached MC's auth gate (a transport-level failure BEFORE the gate is a ` +
-      `different bug than the rejection this spec drives) or MC classified it under a different ` +
-      `error_type (crates/mc-service/src/errors.rs:error_type_label()).`,
   );
 }
 
@@ -504,19 +377,10 @@ const RECEIVED_AUDIO_SUM_PROMQL = `sum by (instance) (${RECEIVED_COUNTER}{media_
 const RECEIVED_VIDEO_SUM_PROMQL = `sum by (instance) (${RECEIVED_COUNTER}{media_kind="${MEDIA_KIND_VIDEO}", content_kind="${CONTENT_KIND_VIDEO}"})`;
 const SENT_VIDEO_SUM_PROMQL = `sum by (instance) (${SEND_COUNTER}{media_kind="${MEDIA_KIND_VIDEO}", content_kind="${CONTENT_KIND_VIDEO}"})`;
 const RECEIVED_KINDLESS_SUM_PROMQL = `sum by (instance) (${RECEIVED_COUNTER}{media_kind=""} or ${RECEIVED_COUNTER}{content_kind=""})`;
-const KEK_UPDATES_SUM_PROMQL = `sum by (instance) (${KEK_UPDATES}{source="${KEK_UPDATE_SOURCE}"})`;
-const KEK_RETAINED_SUM_PROMQL = `sum by (instance) (${KEK_GENERATIONS_RETAINED})`;
 
 /** Which client counter a read-back is about. */
 export type ClientCounter =
-  | 'sent'
-  | 'received'
-  | 'received_audio'
-  | 'received_video'
-  | 'sent_video'
-  | 'received_kindless'
-  | 'kek_update'
-  | 'kek_retained';
+  'sent' | 'received' | 'received_audio' | 'received_video' | 'sent_video' | 'received_kindless';
 
 const CLIENT_COUNTER_PROMQL: Record<ClientCounter, string> = {
   sent: SENT_SUM_PROMQL,
@@ -525,70 +389,7 @@ const CLIENT_COUNTER_PROMQL: Record<ClientCounter, string> = {
   received_video: RECEIVED_VIDEO_SUM_PROMQL,
   sent_video: SENT_VIDEO_SUM_PROMQL,
   received_kindless: RECEIVED_KINDLESS_SUM_PROMQL,
-  kek_update: KEK_UPDATES_SUM_PROMQL,
-  kek_retained: KEK_RETAINED_SUM_PROMQL,
 };
-
-/**
- * The collector accumulator's REJECTED datapoints, by cause — a diagnostic for a
- * client counter that fell short, never an assertion. `delta_to_cumulative`
- * counts every point it processes on `otelcol_deltatocumulative_datapoints`
- * (collector self-telemetry, `otel-collector-telemetry` job) and attaches
- * `error=<Go error type>` to the ones it DROPS (e.g. `delta.ErrOutOfOrder`,
- * `delta.ErrOlderStart`, `limit`). A drop there loses an increment PERMANENTLY,
- * so no poll budget recovers it. The name is matched with and without `_total`
- * because the suffix has moved between collector versions.
- */
-const ACCUMULATOR_DROPS_BY_CAUSE_PROMQL =
-  'sum by (error) ({__name__=~"otelcol_deltatocumulative_datapoints(_total)?",error!=""})';
-
-/** Accumulator drops, `error` cause -> count (empty = none ever). */
-export type AccumulatorDrops = ReadonlyMap<string, number>;
-
-/** Current accumulator-drop snapshot. Take it BEFORE the action under test. */
-export async function collectorAccumulatorDropsByCause(): Promise<AccumulatorDrops> {
-  const map = new Map<string, number>();
-  for (const row of await promInstantRows(ACCUMULATOR_DROPS_BY_CAUSE_PROMQL)) {
-    const raw = row.value?.[1];
-    const parsed = raw === undefined || raw.trim() === '' ? Number.NaN : Number(raw);
-    if (!Number.isFinite(parsed)) {
-      throw new Error(
-        `Prometheus returned a non-numeric sample "${String(raw)}" for ${ACCUMULATOR_DROPS_BY_CAUSE_PROMQL}`,
-      );
-    }
-    map.set(row.metric?.['error'] ?? '<no error label>', parsed);
-  }
-  return map;
-}
-
-/** "since baseline" rendering of accumulator drops, for a failure message. */
-async function describeAccumulatorDropsSince(baseline: AccumulatorDrops): Promise<string> {
-  let current: AccumulatorDrops;
-  try {
-    current = await collectorAccumulatorDropsByCause();
-  } catch (e) {
-    return `Collector accumulator-drop diagnostic could not be read: ${String(e)}`;
-  }
-  const rises = [...current.entries()]
-    .map(([cause, value]) => [cause, value - (baseline.get(cause) ?? 0)] as const)
-    .filter(([, delta]) => delta > 0)
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  if (rises.length === 0) {
-    return (
-      'Collector delta_to_cumulative dropped NO datapoints since the baseline, so the missing ' +
-      'increment never reached the accumulator: look upstream (the SDK export, GC proxy, the ' +
-      "collector's filters/memory_limiter via otelcol_processor_incoming/outgoing_items)."
-    );
-  }
-  return (
-    `Collector delta_to_cumulative DROPPED datapoints since the baseline: {${rises
-      .map(([cause, delta]) => `${cause}=+${delta}`)
-      .join(', ')}} (collector-wide, so a concurrent suite can contribute). A drop there loses ` +
-    'the increment permanently; ErrOutOfOrder means concurrent same-stream exports reached the ' +
-    'accumulator out of stamp order — check batch/client_metric_order is still immediately ' +
-    'before transform/client_metric_clock in infra/services/otel-collector/collector.yaml.'
-  );
-}
 
 /** Current per-instance snapshot of a client counter (empty = never exported yet). */
 export async function clientCounterByInstance(which: ClientCounter): Promise<InstanceCounters> {
@@ -596,42 +397,26 @@ export async function clientCounterByInstance(which: ClientCounter): Promise<Ins
 }
 
 /**
- * Poll until the client counter rose by at least `minDelta` (default: any rise)
- * past `baseline` on some instance. The query is by the EXACT exported name, so a
+ * Poll until the client counter rose past `baseline` on some instance. The query is by the EXACT exported name, so a
  * pipeline that lost the `_total` suffix returns empty and times out loudly here.
  */
 export async function waitForClientCounterAbove(
   which: ClientCounter,
   baseline: InstanceCounters,
   why: string,
-  options: PollOptions & {
-    minDelta?: number;
-    /**
-     * A {@link collectorAccumulatorDropsByCause} snapshot taken before the
-     * action under test. When given, a timeout names any accumulator drops
-     * since then, so a lost increment is distinguishable from a slow one.
-     */
-    accumulatorDropsBaseline?: AccumulatorDrops;
-  } = {},
+  options: PollOptions = {},
 ): Promise<void> {
-  try {
-    await pollUntilAnyInstanceAbove(
-      CLIENT_COUNTER_PROMQL[which],
-      baseline,
-      options,
-      (lastObserved, timeoutMs) =>
-        `${CLIENT_COUNTER_PROMQL[which]} did not rise ${
-          options.minDelta === undefined ? 'above' : `by >= ${options.minDelta} over`
-        } baseline ${formatInstanceMap(baseline)} within ${timeoutMs}ms (last observed: ` +
-        `${lastObserved}). ${why} If the vector is EMPTY, nothing with this exact name reached ` +
-        `Prometheus: check the SDK export (flushMetrics), GC's /api/v1/telemetry proxy, the ` +
-        `collector's Prometheus exporter (add_metric_suffixes) and its scrape job.`,
-    );
-  } catch (e) {
-    if (options.accumulatorDropsBaseline === undefined || !(e instanceof Error)) throw e;
-    e.message = `${e.message} ${await describeAccumulatorDropsSince(options.accumulatorDropsBaseline)}`;
-    throw e;
-  }
+  await pollUntilAnyInstanceAbove(
+    CLIENT_COUNTER_PROMQL[which],
+    baseline,
+    options,
+    (lastObserved, timeoutMs) =>
+      `${CLIENT_COUNTER_PROMQL[which]} did not rise above baseline ` +
+      `${formatInstanceMap(baseline)} within ${timeoutMs}ms (last observed: ` +
+      `${lastObserved}). ${why} If the vector is EMPTY, nothing with this exact name reached ` +
+      `Prometheus: check the SDK export (flushMetrics), GC's /api/v1/telemetry proxy, the ` +
+      `collector's Prometheus exporter (add_metric_suffixes) and its scrape job.`,
+  );
 }
 
 /**

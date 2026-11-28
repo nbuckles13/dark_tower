@@ -53,7 +53,19 @@ use env_tests::fixtures::resilience_legs::*;
 // MediaHandlerSet and StreamAssignments, frames on a named transport, and MH
 // counters pinned to the owned pod's IP. MC's declaration counters are
 // fleet-wide and are read only as "rose" (supporting evidence). The
-// per-meeting proof is the set the participant received.
+// per-meeting proof is the set the participant received. MC's OWNED
+// heartbeat verdicts, its detection-time observation, the loss metric and the
+// handler-level first declaration are NOT read here (process-wide counters,
+// not evidence about this meeting): detection is the set removal each
+// participant receives, and their emission is proven in-process, in
+// `crates/mc-service/tests/`:
+// - the OWNED verdict: `heartbeat_intake_integration.rs::verdicts_all_arms_in_one_test`;
+// - the detection-time observation:
+//   `handler_detection_integration.rs::a_silent_handler_is_declared_dead_by_the_deadline_arm_alone`;
+// - the loss metric (clients and prior-report ratio):
+//   `handler_loss_metric_integration.rs::k_of_n_loss_reports_are_counted_at_a_dead_declaration`;
+// - the handler-level first declaration:
+//   `handler_loss_metric_integration.rs::one_handler_declared_by_three_meetings_is_one_first_declaration`.
 
 /// R-1 (survivor arm AND replacement), R-4, R-6, R-39: kill the run-owned MH
 /// carrying a two-handler meeting's media. MC declares it dead
@@ -101,7 +113,6 @@ async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
     let mut slot = pool.up_scraped(&prom).await;
     let owned = slot.address.clone();
     let attempts = live_placement_attempts(&pool).await;
-    let owned_heartbeats_before = prom.instance_counter_map(MC_OWNED_HEARTBEATS).await;
 
     // PLACEMENT: a two-handler meeting holding the owned MH (precondition: a
     // survivor exists by construction).
@@ -145,52 +156,12 @@ async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
         );
     }
 
-    // MC answered OWNED heartbeats for the owned MH's meetings before the
-    // kill (fleet-wide counter: supporting evidence only).
-    rose(
-        &prom,
-        MC_OWNED_HEARTBEATS,
-        &owned_heartbeats_before,
-        "CRASH (owned-heartbeats-before-kill)",
-    )
-    .await;
-
     // Baselines: settled, after every pre-kill action.
     let declarations_before = settled_baseline(
         &prom,
         MC_DECLARATIONS_HT,
         BASELINE_SETTLE_BOUND,
         "the heartbeat_timeout declaration under test",
-    )
-    .await;
-    let detections_before = settled_baseline(
-        &prom,
-        MC_DETECTION_COUNT_HT,
-        BASELINE_SETTLE_BOUND,
-        "the heartbeat_timeout detection observation under test",
-    )
-    .await;
-    // Story 4 MC-E: the loss metric's observation and the handler-level
-    // first declaration (fleet-wide: rises only, never absolute values).
-    let loss_clients_before = settled_baseline(
-        &prom,
-        MC_LOSS_CLIENTS,
-        BASELINE_SETTLE_BOUND,
-        "the loss-metric clients under test",
-    )
-    .await;
-    let loss_ratio_before = settled_baseline(
-        &prom,
-        MC_LOSS_RATIO_COUNT,
-        BASELINE_SETTLE_BOUND,
-        "the loss-metric observation under test",
-    )
-    .await;
-    let first_declarations_before = settled_baseline(
-        &prom,
-        MC_FIRST_DECLARATIONS_HT,
-        BASELINE_SETTLE_BOUND,
-        "the first declaration under test",
     )
     .await;
     let gc_pods = live_gc_pods().await;
@@ -288,7 +259,7 @@ async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
     )
     .await;
 
-    // MC counted the declaration and its detection time (fleet-wide: rose).
+    // MC counted the declaration (fleet-wide: rose).
     rose(
         &prom,
         MC_DECLARATIONS_HT,
@@ -296,39 +267,6 @@ async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
         "CRASH (declaration-counted)",
     )
     .await;
-    rose(
-        &prom,
-        MC_DETECTION_COUNT_HT,
-        &detections_before,
-        "CRASH (detection-observed)",
-    )
-    .await;
-    // Story 4 MC-E (R-33): the required loss metric observed the declaration
-    // — the clients SUM (non-empty denominator: A and B were MH-connected to
-    // the killed handler) and the ratio count — and the handler-level first
-    // declaration counted.
-    rose(
-        &prom,
-        MC_LOSS_CLIENTS,
-        &loss_clients_before,
-        "CRASH (loss-metric clients counted)",
-    )
-    .await;
-    rose(
-        &prom,
-        MC_LOSS_RATIO_COUNT,
-        &loss_ratio_before,
-        "CRASH (loss-metric ratio observed)",
-    )
-    .await;
-    rose(
-        &prom,
-        MC_FIRST_DECLARATIONS_HT,
-        &first_declarations_before,
-        "CRASH (first declaration counted)",
-    )
-    .await;
-
     // GC: the in-place restart re-registered the SAME endpoints, so exactly
     // one superseded{match=both} across the replicas, and nothing reported
     // load as an unknown handler.
@@ -488,7 +426,6 @@ async fn zombie_leg(pool: Arc<MhPool>, prom_url: &str) {
     )
     .await;
     let attempts = live_placement_attempts(&pool).await;
-    let owned_heartbeats_before = prom.instance_counter_map(MC_OWNED_HEARTBEATS).await;
 
     let (mut z, meeting) =
         place_on_owned(&auth, &gc, "MC-B2 zombie", 1, "Z", &owned, None, attempts).await;
@@ -507,14 +444,6 @@ async fn zombie_leg(pool: Arc<MhPool>, prom_url: &str) {
         "40/zombie: meeting placed on run-owned slot {} ({owned}) after {} of {attempts} attempts",
         slot.slot, meeting.attempts
     );
-    rose(
-        &prom,
-        MC_OWNED_HEARTBEATS,
-        &owned_heartbeats_before,
-        "ZOMBIE (owned-heartbeats-before-freeze)",
-    )
-    .await;
-
     // Baselines: MH's per-pod releases (the process survives the freeze, so
     // its counters do not reset) and MC's declarations.
     let released_before =

@@ -615,8 +615,7 @@ export async function waitForParticipantJoined(
  * side). Own diagnostic (NOT a bare event-string swap of `waitForParticipantJoined`):
  * a LEFT that never arrives means a different thing than a JOINED that never
  * arrives — the peer's teardown did not propagate, or exceeded MC's grace/idle
- * worst case (see mcMetrics.ts `waitForMcParticipantLeavesAbove` for the config
- * SSoT). The default budget covers MC's broadcast worst case
+ * worst case. The default budget covers MC's broadcast worst case
  * (idle_timeout + grace_period + grace-check ≈ 45s, no Prometheus scrape hop) —
  * the spec drives a clean close so it resolves in ~1 tick in practice.
  */

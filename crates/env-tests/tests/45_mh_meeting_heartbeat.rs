@@ -13,11 +13,9 @@
 //!   meeting id (cause `MEETING_ENDED`, so the cause check passes and the
 //!   ownership check is what answers) is refused exactly `FAILED_PRECONDITION`
 //!   — an unknown meeting would be acknowledged instead. MC answered OWNED and
-//!   MH released nothing.
-//! - Secondary only: no `mh_media_handler_releases_total` series of a holder
-//!   rose while the meeting was owned. Suites share pods and others may release
-//!   meetings, so this is read as "did not rise for any trigger with clients",
-//!   never as the per-entity proof.
+//!   MH released nothing: that answer for THIS meeting id is the whole
+//!   "no release" proof (no release counter is read — it is process-wide, so
+//!   it is not evidence about this meeting).
 //!
 //! The zombie leg (a declared-dead handler answered RELEASED) belongs to MC-B2.
 //!
@@ -38,7 +36,7 @@ use env_tests::cluster::ClusterConnection;
 use env_tests::fixtures::gc_client::GcClient;
 use env_tests::fixtures::metrics::{
     instance_for_pod_ip, mc_heartbeat_interval, poll_until_pinned_instance,
-    service_job_scrape_settle, settled_baseline, BASELINE_SETTLE_BOUND, PINNED_METRIC_BOUND,
+    service_job_scrape_settle, PINNED_METRIC_BOUND,
 };
 use env_tests::fixtures::mh_address::{live_mh_addresses_by_pod, pods_serving};
 use env_tests::fixtures::mh_grpc::{self, authed};
@@ -48,7 +46,6 @@ use proto_gen::dark_tower::internal::v1::{EndMeetingRequest, ReleaseCause};
 use tonic::Code;
 
 const SUCCESS_PROMQL: &str = "sum by (instance) (mh_mc_heartbeats_total{outcome=\"success\"})";
-const RELEASES_PROMQL: &str = "sum by (instance) (mh_media_handler_releases_total)";
 
 async fn cluster() -> ClusterConnection {
     let cluster = ClusterConnection::new()
@@ -66,18 +63,10 @@ async fn every_holder_heartbeats_the_real_mc_and_keeps_the_owned_meeting() {
     let interval = mc_heartbeat_interval(&prom).await;
     let scrape = service_job_scrape_settle(&prom).await;
 
-    // Baselines first. The success counter moves every interval on any pod
+    // Baseline first. The success counter moves every interval on any pod
     // holding ANY live meeting, so it never "settles": one read, and the rise
-    // below is supporting evidence only (the per-entity proof is step 2). The
-    // release counter is settled, because "did not rise" needs a stable base.
+    // below is supporting evidence only (the per-entity proof is step 2).
     let success_before = prom.instance_counter_map(SUCCESS_PROMQL).await;
-    let releases_before = settled_baseline(
-        &prom,
-        RELEASES_PROMQL,
-        BASELINE_SETTLE_BOUND,
-        "the release count under test",
-    )
-    .await;
 
     let auth = AuthClient::new(&cluster.ac_base_url);
     let gc = GcClient::new(&cluster.gc_base_url);
@@ -139,26 +128,6 @@ async fn every_holder_heartbeats_the_real_mc_and_keeps_the_owned_meeting() {
             Code::FailedPrecondition,
             "HELD on {}: FAILED_PRECONDITION means the meeting is still registered (an \
              unknown meeting is acknowledged); a released meeting would answer OK",
-            h.name
-        );
-    }
-
-    // (3) Secondary: no holder's release counter rose while the meeting was
-    // owned (other suites may release on shared pods; this is not the proof).
-    let releases_now = settled_baseline(
-        &prom,
-        RELEASES_PROMQL,
-        BASELINE_SETTLE_BOUND,
-        "the release count under test",
-    )
-    .await;
-    for h in &holders {
-        let before = instance_for_pod_ip(&releases_before, &h.pod_ip).map_or(0.0, |(_, v)| v);
-        let now = instance_for_pod_ip(&releases_now, &h.pod_ip).map_or(0.0, |(_, v)| v);
-        assert!(
-            now <= before,
-            "RELEASES on {}: mh_media_handler_releases_total rose ({before} -> {now}) while the \
-             meeting was owned. Check the MH log for 'Meeting released' and its release_kind",
             h.name
         );
     }

@@ -12,7 +12,7 @@
 //! fixture-only `GroupStartSource::Periodic`, never a production keyframe
 //! interval) and is read by T-A's `VideoSubscriber`; audio from
 //! `fixtures/media.rs`. Every phase runs on BOTH pods (A publishes on each of
-//! its two connections), so the pinned counters rise on each pod.
+//! its two connections).
 //!
 //! Phases, run SEQUENTIALLY inside ONE test fn:
 //!
@@ -22,9 +22,8 @@
 //! (c) SERVER VIDEO MUTE: A's video DROP_AT_INGRESS, the patched publisher
 //!     keeps sending — no video reaches any receiver while A's audio forwards;
 //! (d) TRANSPORT MISMATCH: A labels its uni streams with the AUDIO (DATAGRAM)
-//!     send id — every stream is refused (`transport_mismatch`), nothing lands;
-//! (e) PAUSED: A's video PAUSED (client mute) still forwards, counted as
-//!     paused-source arrivals;
+//!     send id — MH stops A's own streams (STOP_SENDING) and nothing lands;
+//! (e) PAUSED: A's video PAUSED (client mute) still forwards;
 //! (f) BACKLOG: B's readers are HELD; MH resets B's group past its backlog cap
 //!     (`subscriber_backlog`) and B resumes at a LATER group once released,
 //!     while C receives every group, contiguous, finished, never reset — and
@@ -34,11 +33,22 @@
 //!
 //! PRIMARY is per entity: what B's and C's OWN connections receive — each
 //! downlink stream's frames (slot, key-id sender, group start, GoP) and how it
-//! ended (FIN / RESET). A video absence (c, d) is concluded only AFTER the
-//! pinned drop counter on each pod has risen by at least the frames/streams A
-//! sent there, which proves every one was ingested and dropped — never on a
-//! timeout. SECONDARY is the pinned pod counter past its settled baseline (a
-//! lower bound). The story-2 audio suites are untouched by this file.
+//! ended (FIN / RESET) — and, in (d), what A's OWN publishers observe (MH
+//! stopping their streams). Phases (d) and (e) read NO counter: a drop or
+//! arrival counter is process-wide, so it is not evidence about this meeting.
+//! So the (d) absence at B and C is ordered by traffic, never by a counter or
+//! a quiet interval: every mislabelled group stream A opened was STOPPED by MH
+//! (one `StreamStoppedByPeer` per group start, on each publisher), and only
+//! then does A send a correctly-labelled CONTROL run on the same connections.
+//! Each receiver must end exactly the control's streams — its groups, its
+//! frame count — with nothing else reported before the last of them. What MH
+//! COUNTED in (d) and (e) (`transport_mismatch` per stream, paused-source
+//! arrivals) is proven in-process:
+//! `crates/mh-service/tests/media_stream_forward_integration.rs::stream_path_attribution_rows`
+//! and
+//! `media_attribution_integration.rs::a_paused_stream_forwards_and_is_counted_as_a_paused_arrival`.
+//! Phases (c) and (f) still order on a pinned pod counter (pending their own
+//! conversion). The story-2 audio suites are untouched by this file.
 //!
 //! No wall-clock pass condition anywhere: every bound below is a FAILURE
 //! bound or a send cadence.
@@ -57,9 +67,7 @@ use env_tests::fixtures::injection::{
     self, assert_mc_programmed_a_carrying_pod, injectable_handlers, install_all, Injection,
 };
 use env_tests::fixtures::media::{audio_datagram, AUDIO_SEND_ID, VIDEO_SEND_ID};
-use env_tests::fixtures::metrics::{
-    gauge_by_pods, group_reset_promql, paused_promql, reason_promql,
-};
+use env_tests::fixtures::metrics::{gauge_by_pods, group_reset_promql, reason_promql};
 use env_tests::fixtures::mh_grpc::{self, ReleaseOnDrop};
 use env_tests::fixtures::participant::{self, open_sessions, AUDIO};
 use env_tests::fixtures::video::{
@@ -83,11 +91,14 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(20);
 const GROUP_INTERVAL: Duration = Duration::from_millis(400);
 /// Ticks per publishing phase: five groups.
 const PHASE_TICKS: u32 = 100;
+/// Ticks of the (d) control run: two groups.
+const CONTROL_TICKS: u32 = 40;
 /// Failure bounds only — never pass conditions.
 const PHASE_DEADLINE: Duration = Duration::from_secs(60);
 /// How long a subscriber's event channel must stay empty for a drain to end.
-/// A drain BOUND, never a pass condition: every absence below is ordered by a
-/// pinned counter first.
+/// A drain BOUND, never a pass condition: the (c) absence is ordered by a
+/// pinned counter first, and (d) concludes no absence from a drain at all (its
+/// bound is the control run every receiver must end).
 const QUIET: Duration = Duration::from_millis(500);
 /// The most one [`drain`] call reads before returning to its caller's
 /// deadline check (a drain bound, never a pass condition).
@@ -206,6 +217,109 @@ async fn publish(
         out.push(t.await.expect("a publisher task panicked"));
     }
     out
+}
+
+/// How many group starts and MH stops a publisher logged.
+fn groups_and_stops(publisher: &VideoPublisher<wtransport::Connection>) -> (usize, usize) {
+    let count =
+        |want: fn(&PublisherEvent) -> bool| publisher.events().iter().filter(|e| want(e)).count();
+    (
+        count(|e| matches!(e, PublisherEvent::GroupStart { .. })),
+        count(|e| matches!(e, PublisherEvent::StreamStoppedByPeer)),
+    )
+}
+
+/// Phase (d)'s publishers: one per A connection, every uni stream labelled
+/// with the DATAGRAM audio id, each driven until MH has stopped EVERY group
+/// stream it opened (the deadline is a FAILURE). Returns the fewest groups any
+/// of them started. One connection after the other: each pod's refusals are
+/// its own.
+async fn publish_mislabelled_until_all_stopped(a: u32, conns: &[wtransport::Connection]) -> usize {
+    let mut fewest = usize::MAX;
+    for (pod, conn) in conns.iter().enumerate() {
+        let mut publisher = VideoPublisher::new(
+            conn.clone(),
+            VideoPublisherConfig {
+                label: UplinkLabel::Override(AUDIO_SEND_ID),
+                transport: VideoTransport::StreamPerGroup,
+                group_start: GroupStartSource::Periodic(GROUP_INTERVAL),
+                frame_interval: FRAME_INTERVAL,
+                ..VideoPublisherConfig::new(a)
+            },
+        );
+        publisher.run(&mut NoRequests, PHASE_TICKS).await;
+        // Never `finish`ed: a stopped stream is already gone, and a publisher
+        // with no stream would open an undecided one on its next frame.
+        // `send_frame` alone never decides a group start (only `run` polls the
+        // cadence), so the group count is fixed from here: these ticks only
+        // open a group that was decided but not yet sent, and write to the
+        // last stream until MH's STOP_SENDING for it is observed.
+        let deadline = Instant::now() + PHASE_DEADLINE;
+        loop {
+            publisher.send_frame().await;
+            let (groups, stops) = groups_and_stops(&publisher);
+            assert!(
+                stops <= groups,
+                "VIDEO (d): pod {pod}: {stops} stops for {groups} group streams"
+            );
+            if stops == groups {
+                fewest = fewest.min(groups);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "VIDEO (d): pod {pod}: MH must STOP_SENDING EVERY uni stream labelled with the \
+                 DATAGRAM audio id — it stopped {stops} of the {groups} A opened within \
+                 {PHASE_DEADLINE:?}"
+            );
+            tokio::time::sleep(FRAME_INTERVAL).await;
+        }
+    }
+    fewest
+}
+
+/// Phase (d)'s traffic bound. `seen` is EVERYTHING `who` reported since the
+/// phase began, through the control run's last stream end: it must be the
+/// control run and nothing else. A mislabelled stream MH forwarded (to any
+/// slot) would be an extra stream index, or extra frames, ahead of that end.
+fn assert_only_the_control_run(
+    who: &str,
+    seen: &[SubscriberEvent],
+    control: &VideoPublisher<wtransport::Connection>,
+    a: u32,
+    slot: u32,
+) {
+    let (groups, stops) = groups_and_stops(control);
+    assert_eq!(
+        stops, 0,
+        "VIDEO (d): MH stopped a correctly-labelled control stream"
+    );
+    let mut indices = BTreeSet::new();
+    let mut frames = 0_u32;
+    for event in seen {
+        match event {
+            SubscriberEvent::Frame { stream, .. } => {
+                indices.insert(*stream);
+                frames += 1;
+            }
+            SubscriberEvent::StreamEnded { stream, .. } => {
+                indices.insert(*stream);
+            }
+            other => panic!("VIDEO (d): {who}: unexpected subscriber event {other:?}"),
+        }
+    }
+    let streams = ended(seen);
+    assert_clean_streams("VIDEO (d) CONTROL", who, &streams, a, slot);
+    assert!(
+        streams.iter().all(|s| s.end == StreamEnd::Finished),
+        "VIDEO (d): {who}: every control group ends on a FIN"
+    );
+    assert_eq!(
+        (indices.len(), streams.len(), frames),
+        (groups, groups, CONTROL_TICKS),
+        "VIDEO (d): {who} must have received exactly the control run (streams seen, streams \
+         ended, frames) — anything more is a wrong-transport stream that was delivered"
+    );
 }
 
 /// A's audio, paced, on every A connection; returns the last sequence.
@@ -523,7 +637,6 @@ async fn test_stream_per_group_video_forwarding() {
 
     eprintln!("[38] phase (d) MISMATCH: start");
     // (d) TRANSPORT MISMATCH: uni streams labelled with the DATAGRAM audio id.
-    let mismatch_base = injection::baselines(&prom, &reason_promql("transport_mismatch")).await;
     install_all(
         &mut injections,
         3,
@@ -531,60 +644,32 @@ async fn test_stream_per_group_video_forwarding() {
         sources(SourceDisposition::Forward),
     )
     .await;
-    let publishers = publish(
-        a,
-        &a_conns,
-        |c| VideoPublisherConfig {
-            label: UplinkLabel::Override(AUDIO_SEND_ID),
-            transport: VideoTransport::StreamPerGroup,
-            ..c
-        },
-        PHASE_TICKS,
-    )
-    .await;
-    // Per entity: each publisher saw MH stop its wrong-transport streams.
-    for p in &publishers {
-        assert!(
-            p.events()
-                .iter()
-                .any(|e| matches!(e, PublisherEvent::StreamStoppedByPeer)),
-            "VIDEO (d): MH must STOP_SENDING a uni stream labelled with the DATAGRAM audio id"
-        );
-    }
-    // One refusal per stream: at least one per group start the publisher made.
-    let groups = publishers
-        .iter()
-        .map(|p| {
-            p.events()
-                .iter()
-                .filter(|e| matches!(e, PublisherEvent::GroupStart { .. }))
-                .count()
-        })
-        .min()
-        .unwrap_or(0);
-    let groups = u32::try_from(groups).expect("a handful of groups").max(1);
-    injection::assert_rise(
-        &prom,
-        &handlers,
-        &reason_promql("transport_mismatch"),
-        &mismatch_base,
-        groups,
-        "VIDEO (d) TRANSPORT_MISMATCH",
-    )
-    .await;
-    for sub in b_subs.iter_mut().chain(c_subs.iter_mut()) {
-        assert!(
-            !drain(sub)
-                .await
-                .iter()
-                .any(|e| matches!(e, SubscriberEvent::Frame { .. })),
-            "VIDEO (d): a wrong-transport stream was delivered"
-        );
+    // Per entity: MH stopped EVERY wrong-transport stream each publisher
+    // opened, so each was refused before the control run below is sent.
+    let mislabelled = publish_mislabelled_until_all_stopped(a, &a_conns).await;
+    assert!(
+        mislabelled > 0,
+        "VIDEO (d): positive control — A opened a mislabelled stream on every pod (an absence \
+         with nothing sent would prove nothing)"
+    );
+    // The bound is traffic, not time: a correctly-labelled run sent AFTER the
+    // last stop, on the same connections, which every receiver must end — and
+    // which must be all it has reported since the phase began.
+    let control = publish(a, &a_conns, |c| c, CONTROL_TICKS).await;
+    for (who, subs, slot_id) in [
+        ("B", &mut b_subs, B_VIDEO_SLOT),
+        ("C", &mut c_subs, C_VIDEO_SLOT),
+    ] {
+        for (sub, control) in subs.iter_mut().zip(&control) {
+            let (groups, _) = groups_and_stops(control);
+            let mut seen = Vec::new();
+            until_streams("VIDEO (d) CONTROL", who, sub, &mut seen, groups).await;
+            assert_only_the_control_run(who, &seen, control, a, slot_id);
+        }
     }
 
     eprintln!("[38] phase (e) PAUSED: start");
-    // (e) PAUSED: client-muted video still forwards, counted as arrivals.
-    let paused_base = injection::baselines(&prom, &paused_promql()).await;
+    // (e) PAUSED: client-muted video still forwards.
     install_all(
         &mut injections,
         4,
@@ -603,15 +688,6 @@ async fn test_stream_per_group_video_forwarding() {
             assert_clean_streams("VIDEO (e) PAUSED", who, &ended(&seen), a, slot_id);
         }
     }
-    injection::assert_rise(
-        &prom,
-        &handlers,
-        &paused_promql(),
-        &paused_base,
-        PHASE_TICKS,
-        "VIDEO (e) PAUSED ARRIVALS",
-    )
-    .await;
 
     eprintln!("[38] phase (f) BACKLOG: start");
     // (f) BACKLOG: B HELD; C normal.

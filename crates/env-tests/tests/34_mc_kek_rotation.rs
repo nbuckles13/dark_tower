@@ -4,8 +4,9 @@
 //!
 //! Two real users join one meeting through GC and MC's real WebTransport path.
 //! B leaves with a clean close. A must then receive a `MeetingKekUpdate` at the
-//! NEXT generation carrying W — and the rotation must be visible on MC's own
-//! counters in Prometheus.
+//! NEXT generation carrying W. That frame, on A's own session, is the whole
+//! proof: no KEK counter is read (they are process-wide, so a rise is not
+//! evidence about this meeting).
 //!
 //! # No assertion is made on wall-clock W
 //!
@@ -18,15 +19,8 @@
 //! # The frame is the positive control, and its absence is a HARD failure
 //!
 //! Waiting past the deadline without a `MeetingKekUpdate` panics. It never
-//! falls through to a skipped or softened assertion: the counters below are
-//! read only after the frame has arrived.
-//!
-//! # Counters on a shared cluster
-//!
-//! Other suites may rotate KEKs concurrently, so the counters are asserted as
-//! "some instance rose above its OWN settled baseline", never as an exact
-//! delta. The frame at the right generation is what attributes the rotation to
-//! THIS meeting; the counters prove it was recorded.
+//! falls through to a skipped or softened assertion. The frame at the right
+//! generation is what attributes the rotation to THIS meeting.
 //!
 //! # Story 3 MC-A: rotation with video flowing
 //!
@@ -48,10 +42,7 @@
 use env_tests::cluster::ClusterConnection;
 use env_tests::fixtures::gc_client::{CreateMeetingRequest, GcClient, JoinMeetingResponse};
 use env_tests::fixtures::mc_session::{self, McSession};
-use env_tests::fixtures::metrics::{
-    format_instance_map, gauge_by_instance_present, poll_until_any_instance_above,
-    settled_baseline, PrometheusClient,
-};
+use env_tests::fixtures::metrics::{gauge_by_instance_present, PrometheusClient};
 use env_tests::fixtures::AuthClient;
 use proto_gen::dark_tower::signaling::v1::{server_message, JoinResponse, MeetingKekUpdate};
 use std::time::{Duration, Instant};
@@ -67,21 +58,6 @@ const GAUGE_SCRAPE_BOUND: Duration = Duration::from_secs(60);
 /// Per-read bound while waiting for frames; each read that times out is quiet,
 /// not a failure, until the overall deadline.
 const READ_BOUND: Duration = Duration::from_secs(5);
-
-/// Counter stability budget. The SETTLE is not a local constant: both KEK
-/// counters are MC series, scraped by the `mc-service` job, so the wait uses
-/// `SERVICE_JOB_SCRAPE_SETTLE` through `service_job_scrape_settle` (one scrape
-/// interval of that job plus margin, checked against the LIVE config — a settle
-/// inside one scrape would make the baseline vacuous). The budget is a
-/// failure-only ceiling: several non-equal rounds of that settle plus a
-/// cluster-load allowance; it is not scaled with the interval, because a faster
-/// scrape does not make a loaded cluster converge sooner.
-const COUNTER_BUDGET: Duration = Duration::from_secs(90);
-
-const ROTATIONS_PROMQL: &str =
-    "sum by(instance) (mc_meeting_kek_generated_total{trigger=\"participant_left\"})";
-const DELIVERED_PROMQL: &str =
-    "sum by(instance) (mc_meeting_kek_pushes_total{outcome=\"delivered\"})";
 
 async fn cluster() -> ClusterConnection {
     let cluster = ClusterConnection::new()
@@ -152,23 +128,6 @@ async fn a_departure_rotates_the_meeting_kek_for_the_remaining_member() {
     let auth = AuthClient::new(&cluster.ac_base_url);
     let gc = GcClient::new(&cluster.gc_base_url);
 
-    // Baselines FIRST, settled, so a later rise is attributable to this run's
-    // action rather than to a pre-existing instance missing from a single read.
-    let rotations_before = settled_baseline(
-        &prom,
-        ROTATIONS_PROMQL,
-        COUNTER_BUDGET,
-        "the KEK-rotation assertion under test",
-    )
-    .await;
-    let delivered_before = settled_baseline(
-        &prom,
-        DELIVERED_PROMQL,
-        COUNTER_BUDGET,
-        "the KEK-rotation assertion under test",
-    )
-    .await;
-
     let mut users = Vec::new();
     for label in ["kek-a", "kek-b"] {
         users.push(
@@ -238,39 +197,6 @@ async fn a_departure_rotates_the_meeting_kek_for_the_remaining_member() {
         w,
         "W rides every MeetingKekUpdate, from the value the timer enforces"
     );
-
-    poll_until_any_instance_above(
-        &prom,
-        ROTATIONS_PROMQL,
-        &rotations_before,
-        COUNTER_BUDGET,
-        Duration::from_secs(5),
-        |current| {
-            format!(
-                "the rotation A observed was never recorded: {ROTATIONS_PROMQL} rose on no \
-                 instance (baseline {}, now {})",
-                format_instance_map(&rotations_before),
-                format_instance_map(current),
-            )
-        },
-    )
-    .await;
-    poll_until_any_instance_above(
-        &prom,
-        DELIVERED_PROMQL,
-        &delivered_before,
-        COUNTER_BUDGET,
-        Duration::from_secs(5),
-        |current| {
-            format!(
-                "the push A received was never recorded: {DELIVERED_PROMQL} rose on no instance \
-                 (baseline {}, now {})",
-                format_instance_map(&delivered_before),
-                format_instance_map(current),
-            )
-        },
-    )
-    .await;
 
     env_tests::fixtures::mc_session::leave(a.connection());
 }
