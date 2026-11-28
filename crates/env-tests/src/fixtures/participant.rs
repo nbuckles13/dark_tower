@@ -325,6 +325,44 @@ impl Participant {
         }
     }
 
+    /// Read signalling for the WHOLE `window` and require that MC sends this
+    /// participant no set with a DIFFERENT membership in it (refs and urls; a
+    /// re-send of the same members, e.g. with fresh tokens, is not a change):
+    /// the set this participant itself was given still stands when the window
+    /// ends. MC pushes a set on every membership change, and a replacement
+    /// always has a new ref, so "unchanged" is "no handler of this meeting
+    /// was removed or replaced in the window". The window is the property (a
+    /// deadline that must pass), not a settle delay.
+    ///
+    /// # Panics
+    /// The membership changed in the window, naming refs and urls only.
+    pub async fn hold_handler_set(&mut self, phase: &str, window: Duration) {
+        let members = |sets: &HandlerSets| sets.current().map(|v| (v.refs(), v.urls()));
+        let before = members(&self.sets);
+        let deadline = Instant::now() + window;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if let Some(m) = self
+                .session
+                .try_read(remaining)
+                .await
+                .and_then(|m| m.message)
+            {
+                self.absorb(phase, m);
+            }
+            assert!(
+                members(&self.sets) == before,
+                "{phase}: MC changed {}'s MediaHandlerSet membership inside the {window:?} window \
+                 it had to hold for: was {before:?}, now {:?}",
+                self.label,
+                members(&self.sets)
+            );
+        }
+    }
+
     /// Read signalling until MC announced `participant_id` LEFT, within
     /// `bound` (the view, directive and sets are kept current meanwhile).
     ///

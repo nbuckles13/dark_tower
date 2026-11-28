@@ -16,26 +16,48 @@
 //!
 //! # Evidence
 //!
-//! - **Per-MH.** MH sets `/ready` only after `register()` returns Ok
+//! Everything is about the ONE MH this test owns: its `mh.sh up` answer and
+//! GC's own log lines scoped to the handler id that MH registered with (read
+//! from the pod's startup line; `fixtures::loki::HandlerScope`, each line
+//! pinned to its emitter in `crates/gc-service/src/grpc/mh_service.rs`). No
+//! Prometheus counter is read: `gc_mh_registrations_total` is process-wide, so
+//! its value says nothing about THIS registration.
+//!
+//! - **Accepted, per MH.** MH sets `/ready` only after `register()` returns Ok
 //!   (`crates/mh-service/src/grpc/gc_task.rs`, `run`), and `up` returns only
 //!   when the Deployment is Available (contract §5). So a returned `up` means
-//!   a current-generation GC ACCEPTED that MH's endpoints. A rejected MH retries
-//!   forever and never goes Ready. `up` then fails with
-//!   `not-available-timeout`, and this test names the GC reject counters in
-//!   its failure.
-//! - **Counter.** Across the live GC replicas, the delta of
-//!   `gc_mh_registrations_total{outcome=~"ok|superseded"}` is exactly 1. The
-//!   sum across replicas is correct for a counter EVENT: each registration
-//!   lands on exactly one replica. `superseded` is accepted because the slot
-//!   may still hold a previous occupant's row (sequential reuse, ADR-0039 §7
-//!   arms 2a/2b). The baseline is settled across a scrape.
-//! - **No rejects.** On EVERY live replica,
-//!   `gc_mh_registrations_total{outcome="invalid_endpoint"}` and
-//!   `{outcome="address_conflict"}` are present (zero-initialised at GC start,
-//!   which is the presence control) and 0, before and after.
-//! - **Replica set stable.** Counters reset when a GC pod restarts, so the
-//!   serving GC pod set must be identical before and after
-//!   (`gc-replica-set-changed`).
+//!   a current-generation GC ACCEPTED that MH's endpoints. A rejected MH
+//!   retries forever and never goes Ready: `up` then fails with
+//!   `not-available-timeout`, and this test's failure says where GC logs the
+//!   reason.
+//! - **Accepted exactly once, by GC's own record.** GC logged exactly ONE
+//!   accepted registration for this handler id: `MH registered successfully`,
+//!   or `MH registered, superseding prior registry row(s)` — the slot may
+//!   still hold a previous occupant's row (sequential reuse, ADR-0039 §7 arms
+//!   2a/2b). The registration happened before `up` returned, so only log
+//!   ingestion is awaited.
+//! - **Never rejected.** GC logged NO rejection (`invalid endpoint`, `outside
+//!   its zone allowlist`, `held by a fresh serving MH`, `endpoints are fixed`)
+//!   for this handler id.
+//!
+//! **The control for both absences** ("exactly one", "none"). A retry of the
+//! registration can land on ANOTHER GC replica, and each replica logs to its
+//! own file, so the first accepted line arriving says nothing about what a
+//! second replica wrote. Both are therefore read only after
+//! `gc_fleet::GcLogControl::ingested`: every serving GC replica wrote a marker
+//! line AFTER `up` returned, and each marker was awaited in that replica's own
+//! Loki stream — so every line any of them wrote during the registration is
+//! ingested. Limits (that fixture's doc): the claims hold up to the control
+//! (a later re-registration is not this test's subject), the replica set must
+//! be the one recorded before `up` (`gc-pods-changed` otherwise), and "in
+//! order per pod" is promtail's file-tailing behaviour.
+//!
+//! Narrowed on purpose: the former "every GC replica counts zero
+//! `invalid_endpoint` / `address_conflict`, before and after" was a claim
+//! about the whole fleet's history, read from process-wide counters. This
+//! test now claims only that ITS registration was accepted once and never
+//! rejected. That each rejection is counted under its outcome is proven at
+//! the component tier (`crates/gc-service/tests/mh_registration_tests.rs`).
 //!
 //! # Cleanup
 //!
@@ -52,11 +74,12 @@
 //!
 //! # Reason tokens
 //!
-//! `mh-no-free-slot` (PRECONDITION: B+1 > K), `gc-registration-presence`,
-//! `gc-registration-rejects`, `mh-not-registered` (`up` timed out),
-//! `gc-registration-not-counted`, `gc-registration-count`,
-//! `gc-replica-set-changed`, `removed-mh-still-selectable`, `mh-sh-up` (any other `up` failure, verbatim),
-//! `mh-teardown-failed`.
+//! `mh-no-free-slot` (PRECONDITION: B+1 > K), `mh-not-registered` (`up` timed
+//! out), `gc-registration-not-logged`, `gc-pods-changed`,
+//! `gc-log-control-not-ingested`, `gc-registration-count`,
+//! `gc-registration-rejects`, `removed-mh-still-selectable`, `mh-sh-up` (any
+//! other `up` failure, verbatim), `mh-teardown-failed`,
+//! `PRECONDITION-loki-unavailable`.
 //!
 //! OWN TEST BINARY, ONE test fn: it changes the MH pool, and cargo runs test
 //! binaries one at a time, so no other suite sees the extra MH.
@@ -66,27 +89,21 @@
 #![cfg(feature = "flows")]
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use env_tests::cluster::ClusterConnection;
 use env_tests::eventual::ConsistencyCategory;
-use env_tests::fixtures::deployment_config::LivePod;
-use env_tests::fixtures::gc_fleet::live_gc_pods;
-use env_tests::fixtures::metrics::{
-    format_instance_map, poll_until_pinned_instance, settled_baseline, BASELINE_SETTLE_BOUND,
-    PINNED_METRIC_BOUND,
+use env_tests::fixtures::gc_fleet::GcLogControl;
+use env_tests::fixtures::loki::{
+    require_loki, since_now_ns, Entry, HandlerScope, GC_MH_REGISTERED, GC_MH_REJECTIONS,
+    GC_MH_SUPERSEDED,
 };
+use env_tests::fixtures::mh_address::live_handler_id;
 use env_tests::fixtures::mh_pool::{MhPool, REASON_NOT_AVAILABLE, REASON_NO_FREE_SLOT};
-use env_tests::fixtures::PrometheusClient;
 use serial_test::serial;
 
-const ACCEPTED_PROMQL: &str =
-    r#"sum by (instance) (gc_mh_registrations_total{outcome=~"ok|superseded"})"#;
-const INVALID_PROMQL: &str =
-    r#"sum by (instance) (gc_mh_registrations_total{outcome="invalid_endpoint"})"#;
-const CONFLICT_PROMQL: &str =
-    r#"sum by (instance) (gc_mh_registrations_total{outcome="address_conflict"})"#;
-
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How often the accepted line is re-read while it is being ingested.
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// `#[serial]`: this binary mutates the MH pool (`crate::resilience_hygiene`
 /// requires every test in a pool-mutating binary to be serialized).
@@ -96,42 +113,19 @@ async fn test_new_mh_on_a_real_slot_registers_with_no_gc_reject() {
     // The shared leg scaffold: baseline before, the body in its own task, the
     // asserted owner teardown + GC settle on EVERY path (so a removed MH is
     // never handed to the next suite's meetings), baseline after.
-    MhPool::run_leg(|owner, prom_url| async move { body(&prom_url, owner).await }).await;
+    MhPool::run_leg(|owner, _prom_url| async move { body(owner).await }).await;
 }
 
-async fn body(prom_url: &str, owner: Arc<MhPool>) {
-    let prom = PrometheusClient::new(prom_url);
-
-    let gc = live_gc_pods().await;
-    assert!(
-        !gc.serving.is_empty(),
-        "PRECONDITION: zero serving GC pods (live_gc_pods should have refused this)"
-    );
-    let gc_before = gc.names();
-
-    // Presence + zero rejects BEFORE: a non-zero reject count from before this
-    // test is already a failure of the deployed rule ("the cluster shows zero").
-    for pod in &gc.serving {
-        for (promql, outcome) in [
-            (INVALID_PROMQL, "invalid_endpoint"),
-            (CONFLICT_PROMQL, "address_conflict"),
-            (ACCEPTED_PROMQL, "ok|superseded"),
-        ] {
-            let v = present_on(&prom, promql, pod, outcome).await;
-            if outcome != "ok|superseded" {
-                assert_no_rejects(v, pod, outcome, "before this test's MH");
-            }
-        }
-    }
-
-    let baseline = settled_baseline(
-        &prom,
-        ACCEPTED_PROMQL,
-        BASELINE_SETTLE_BOUND,
-        "the RegisterMH rule under test",
-    )
-    .await;
-    let accepted_before = sum_over(&baseline, &gc.serving, ACCEPTED_PROMQL);
+async fn body(owner: Arc<MhPool>) {
+    let cluster = ClusterConnection::new()
+        .await
+        .expect("Failed to connect to cluster - ensure port-forwards are running");
+    // The evidence is GC's log lines: fail now without Loki.
+    let loki = require_loki(&cluster).await;
+    // Before `up`: the registration under test is logged after this, by the
+    // GC replicas serving now.
+    let since_ns = since_now_ns();
+    let gc_control = GcLogControl::begin().await;
 
     // `up` blocks for mh.sh's own derived bound (no test-side timeout); keep
     // it off the runtime thread.
@@ -145,135 +139,83 @@ async fn body(prom_url: &str, owner: Arc<MhPool>) {
             "PRECONDITION (mh-no-free-slot): no free MH slot for this test's MH: {r}. It needs \
              baseline B + 1 <= K slots; check `mh.sh list` for leaked run-owned MHs."
         ),
-        Err(r) if r.reason == REASON_NOT_AVAILABLE => {
-            let invalid = sum_over(
-                &prom.instance_counter_map(INVALID_PROMQL).await,
-                &gc.serving,
-                INVALID_PROMQL,
-            );
-            let conflict = sum_over(
-                &prom.instance_counter_map(CONFLICT_PROMQL).await,
-                &gc.serving,
-                CONFLICT_PROMQL,
-            );
-            // Both counts were asserted 0 before `up`, so each value IS its delta.
-            let cause = if invalid > 0.0 || conflict > 0.0 {
-                format!(
-                    "gc invalid_endpoint +{invalid} (non-zero: the rendered allowlist does not \
-                     admit this slot's address), address_conflict +{conflict} (non-zero: a fresh \
-                     live row holds one of this MH's endpoints)"
-                )
-            } else {
-                "no GC reject observed (the MH did not become Ready for another reason: check \
-                 its logs)"
-                    .to_string()
-            };
-            panic!(
-                "R25 (mh-not-registered): {REASON_NOT_AVAILABLE} on slot {:?}; {cause}. {r}",
-                r.slot
-            );
-        }
+        Err(r) if r.reason == REASON_NOT_AVAILABLE => panic!(
+            "R25 (mh-not-registered): {REASON_NOT_AVAILABLE} on slot {:?}: the MH never went \
+             Ready, i.e. GC never accepted its registration. If GC REJECTED it, GC logged why \
+             with the handler id (LogQL `{{app=\"gc-service\"}} |= \"MH registration \
+             rejected\"`: `invalid endpoint` / `outside its zone allowlist` = the rendered \
+             allowlist does not admit this slot's address; `held by a fresh serving MH` = a \
+             fresh live row holds one of this MH's endpoints); otherwise check the MH pod's own \
+             logs. {r}",
+            r.slot
+        ),
         Err(r) => panic!("PRECONDITION (mh-sh-up): mh.sh up failed: {r}"),
     };
+    // The id THIS MH registered with: the scope of every read below.
+    let handler_id = live_handler_id(&entry.pod).await;
     eprintln!(
-        "44: run-owned MH up on slot {} ({}, pod {:?})",
+        "44: run-owned MH up on slot {} ({}, pod {:?}, handler {handler_id})",
         entry.slot, entry.address, entry.pod
     );
+    let mine = HandlerScope::of(&cluster, &loki, &handler_id, since_ns);
 
     // The accepted registration happened before `up` returned; wait only for
-    // the scrape.
-    let deadline = Instant::now() + PINNED_METRIC_BOUND;
-    let (accepted_after, last_map) = loop {
-        let map = prom.instance_counter_map(ACCEPTED_PROMQL).await;
-        let now = sum_over(&map, &gc.serving, ACCEPTED_PROMQL);
-        if now - accepted_before >= 1.0 || Instant::now() > deadline {
-            break (now, map);
-        }
-        tokio::time::sleep(POLL_INTERVAL).await;
+    // its ingestion. A plain registration and a supersede are two lines, so
+    // both are read on every poll.
+    let ingest = ConsistencyCategory::LogAggregation.timeout();
+    let deadline = std::time::Instant::now() + ingest;
+    let read_accepted = || async {
+        [
+            mine.entries(GC_MH_REGISTERED).await,
+            mine.entries(GC_MH_SUPERSEDED).await,
+        ]
+        .concat()
     };
-
-    // Counters reset when a GC pod restarts, so a changed replica set voids every
-    // delta above. Check it before judging them.
-    let gc_after = live_gc_pods().await.names();
-    assert_eq!(
-        gc_before, gc_after,
-        "R25 (gc-replica-set-changed): the serving GC pod set changed during the test, so the \
-         per-replica counters may have reset"
-    );
-
-    let delta = accepted_after - accepted_before;
-    assert!(
-        delta >= 1.0,
-        "R25 (gc-registration-not-counted): the MH on slot {} went Ready (GC accepted it), but \
-         no live GC replica counted ok|superseded within {PINNED_METRIC_BOUND:?}: before \
-         {accepted_before}, after {accepted_after}; instances {}",
-        entry.slot,
-        format_instance_map(&last_map)
-    );
-    #[expect(
-        clippy::float_cmp,
-        reason = "counter sums of small integers are exact in f64"
-    )]
-    let exactly_one = delta == 1.0;
-    assert!(
-        exactly_one,
-        "R25 (gc-registration-count): one MH start must be counted exactly once across GC \
-         replicas, got +{delta} (before {accepted_before}, after {accepted_after}; instances {})",
-        format_instance_map(&last_map)
-    );
-
-    // No rejects AFTER, on every replica. The same scrape that carried the
-    // accepted delta carries these counters.
-    for pod in &gc.serving {
-        for (promql, outcome) in [
-            (INVALID_PROMQL, "invalid_endpoint"),
-            (CONFLICT_PROMQL, "address_conflict"),
-        ] {
-            let v = present_on(&prom, promql, pod, outcome).await;
-            assert_no_rejects(v, pod, outcome, "after this test's MH registered");
+    loop {
+        if !read_accepted().await.is_empty() {
+            break;
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "R25 (gc-registration-not-logged): the MH on slot {} went Ready (GC accepted it), \
+             but GC logged no accepted registration for handler {handler_id} within {ingest:?} \
+             (LogQL `{}` / `{}`). If a line was reworded, update its LogLine const in \
+             crates/env-tests/src/fixtures/loki.rs",
+            entry.slot,
+            mine.key.logql(GC_MH_REGISTERED),
+            mine.key.logql(GC_MH_SUPERSEDED)
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
-}
-
-/// The pinned value of `promql` on `pod`, waiting only for the series to be
-/// scraped. GC zero-initialises every outcome at start, so ABSENCE is a
-/// presence failure (scrape, or the series is not registered), never a zero.
-async fn present_on(prom: &PrometheusClient, promql: &str, pod: &LivePod, outcome: &str) -> f64 {
-    poll_until_pinned_instance(
-        prom,
-        promql,
-        &pod.ip,
-        ConsistencyCategory::MetricsScrape.timeout(),
-        POLL_INTERVAL,
-        &format!(
-            "R25 (gc-registration-presence) pod {}: gc_mh_registrations_total{{outcome={outcome}}} \
-             is zero-initialised at GC start, so absence is a scrape/startup or registration \
-             problem, NOT a reject count",
-            pod.name
-        ),
-        "present",
-        |_| true,
-    )
-    .await
-}
-
-fn assert_no_rejects(value: f64, pod: &LivePod, outcome: &str, when: &str) {
-    assert!(
-        value == 0.0,
-        "R25 (gc-registration-rejects): GC pod {} counts {outcome}={value} {when}. The rendered \
-         Kind allowlists or the live address pool disagree with GC's RegisterMH rule (see GC's \
-         `gc.grpc.mh_service` warn lines for the field and component)",
-        pod.name
+    // THE CONTROL for both absence reads below: every serving GC replica's
+    // stream is ingested past this moment (module doc), so a second
+    // acceptance or a rejection logged by ANY replica is in Loki now.
+    gc_control.ingested("R25", &cluster, &loki).await;
+    let accepted: Vec<Entry> = read_accepted().await;
+    let fields = |es: &[Entry]| -> Vec<String> {
+        es.iter()
+            .map(|e| e.json.get("fields").unwrap_or(&e.json).to_string())
+            .collect()
+    };
+    assert_eq!(
+        accepted.len(),
+        1,
+        "R25 (gc-registration-count): one MH start must be accepted exactly once by GC, got \
+         {} accepted registration(s) for handler {handler_id}: {:?}",
+        accepted.len(),
+        fields(&accepted)
     );
-}
 
-/// Σ over the LIVE GC pods of each one's pinned value (the hoisted
-/// [`env_tests::fixtures::metrics::sum_over_pods`]). A live pod with no series
-/// is a presence failure (already checked), never a zero.
-fn sum_over(
-    map: &env_tests::fixtures::metrics::InstanceCounters,
-    pods: &[LivePod],
-    promql: &str,
-) -> f64 {
-    env_tests::fixtures::metrics::sum_over_pods(map, pods, promql, "R25 (gc-registration-presence)")
+    // No rejection of THIS handler by any replica (same control).
+    for line in GC_MH_REJECTIONS {
+        let rejected = mine.entries(line).await;
+        assert!(
+            rejected.is_empty(),
+            "R25 (gc-registration-rejects): GC rejected this test's MH ({handler_id}) before \
+             accepting it — `{}`: {:?}. The rendered Kind allowlists or the live address pool \
+             disagree with GC's RegisterMH rule",
+            line.message,
+            fields(&rejected)
+        );
+    }
 }

@@ -1187,32 +1187,6 @@ pub async fn mc_heartbeat_interval(prom: &PrometheusClient) -> Duration {
     heartbeat_interval_of(mc_heartbeat_deadline(prom).await)
 }
 
-/// PURE: Σ over `pods` of each one's pinned value in `map` (a counter EVENT
-/// summed across replicas: each event lands on exactly one). A pod with no
-/// series is a PRESENCE failure, never a zero, so a missing replica cannot
-/// shrink a delta. Hoisted from `tests/44_gc_mh_registration.rs` when the
-/// MC-B2 crash leg (`tests/40_resilience_handler_loss.rs`) became its second consumer.
-///
-/// # Panics
-/// A pod in `pods` has no series in `map`; `context` leads the message.
-#[must_use]
-pub fn sum_over_pods(map: &InstanceCounters, pods: &[LivePod], promql: &str, context: &str) -> f64 {
-    pods.iter()
-        .map(|p| {
-            instance_for_pod_ip(map, &p.ip)
-                .map(|(_, v)| v)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "{context}: `{promql}` has no series for pod {} ({}); instances {}",
-                        p.name,
-                        p.ip,
-                        format_instance_map(map)
-                    )
-                })
-        })
-        .sum()
-}
-
 /// PURE: MC's heartbeat interval for deadline `n`: floor(N/3) in ms, minimum
 /// 1 ms (`HeartbeatTiming`; restated, see [`mc_heartbeat_interval`]).
 #[must_use]

@@ -87,7 +87,7 @@ crates/env-tests/
     ├── 41_gate_zero_hostport_policy.rs # Gate zero: MH policy on the UDP hostPort DNAT path (own binary)
     ├── 42_mh_address_invariant.rs # R-28: every live MH pod advertises its own unique slot address (needs DT_MH_SH)
     ├── 43_mh_slot_publish_udp.rs  # R-27: host-published UDP reaches each serving slot's own MH (own binary)
-    ├── 44_gc_mh_registration.rs   # R-25: a run-owned MH on a real slot registers ok|superseded, zero GC rejects (own binary, #[serial], needs DT_MH_SH)
+    ├── 44_gc_mh_registration.rs   # R-25: GC accepts a run-owned MH on a real slot exactly once and never rejects it (GC's log lines for that handler id; own binary, #[serial], needs DT_MH_SH and Loki)
     └── 90_runbook.rs          # P2 runbook validation (stubs)
 ```
 
@@ -113,8 +113,8 @@ which `up`s an MH) carries a bare `#[serial]`; `resilience_hygiene` checks this
 at Layer 4, deriving the pool-mutating API from mh_pool.rs.
 Concurrent runs on one cluster fail with `foreign-mh-activity`. A leaked run's
 MHs are reclaimed with `DT_CLUSTER_NAME=<c> $DT_MH_SH drain --all --owner <run>`.
-No leg reads a fleet-wide MC counter; see the meeting-end rule under the
-evidence rule below.
+No leg waits on or asserts on a Prometheus counter (pinned to a pod or not);
+see the evidence rule and the meeting-end rule below.
 
 ## Pre-Seeded Test Credentials
 
@@ -129,8 +129,8 @@ The kind cluster has these credentials seeded for testing:
 ## Observability Stack
 
 - **Prometheus**: Required (lightweight ~200MB, essential for health monitoring)
-- **Loki**: Optional with auto-skip and warning (~600MB with Promtail)
-  - Tests that require Loki will print a warning and skip if unavailable
+- **Loki**: Required by every test whose evidence is log lines (~600MB with Promtail)
+  - Such a test calls `loki::require_loki` first and FAILS with `PRECONDITION-loki-unavailable` when Loki is down; it never skips
   - CI runs with `--features all` to ensure full validation
 
 ## Design
@@ -174,8 +174,9 @@ client-creation API yet.
 Suites run in parallel against shared pods, so:
 
 - **Drive the public APIs** (GC/MC signalling, WebTransport clients, the browser). Call an internal API directly only to *observe* an effect the public surface cannot show, or to reach a case no public path can (for example an `EndMeeting` from the wrong owner).
-- **Assert per-entity evidence** a concurrent suite cannot disturb: an RPC reply about your own meeting, frames on your own connection, your own client's counters, a generation or ownership check on your own meeting id.
-- **Never assert the value of a shared pod-level gauge** (`mh_media_egress_edges`, `mh_media_registered_meetings`, ...): other suites move it. A config-published gauge (a limit, ceiling or threshold) is fine, and so is a presence check. A counter rising past your own baseline is weak evidence (another suite can cause the rise), so never the only proof. Exact gauge accounting belongs in the owning service's in-process tests, where nothing else runs.
+- **Assert per-entity evidence** a concurrent suite cannot disturb: an RPC reply about your own meeting, a close code or frames on your own connection, the handler sets and stream assignments your own participant received, a generation or ownership check on your own meeting id (`mh_grpc::holding`), and a service's own LOG LINES scoped to your own meeting id or to the handler id of your own run-owned MH (`fixtures/loki.rs`: `MeetingScope`, `HandlerScope`).
+- **Never wait on or assert on a Prometheus counter.** A counter is process-wide: it rises for any suite's traffic, so it is not evidence about your meeting or your handler. Pinning it to one pod does not change that, not even a run-owned MH pod (GC may place another meeting on it). The same goes for the value of a shared pod-level gauge (`mh_media_egress_edges`, `mh_media_registered_meetings`, ...). What a metric read may be: a config-published gauge (a limit, ceiling, deadline or threshold) and a presence or label-shape check. That an event is COUNTED, under which labels, belongs in the owning service's in-process tests, where nothing else runs; cite that test where an env-test stops short of the claim. (Conversion in progress: the counter reads still in 26, 28, 30, 31, 36-39 and 43 are being removed; add no new one.)
+- **A log line is evidence only through `fixtures/loki.rs`**: every line a test matches is a `LogLine` const pinned to its emitter (message, target and the fields read) by a hermetic test, so a reword fails Layer 4. Ingestion lags: wait with the scope's bounded `await_entry`, never a sleep, and read an ABSENCE ("none", "exactly one") only after a later line of the same scenario has arrived (module doc).
 - **Do not depend on shared capacity you do not need**: register a zero-edge policy when edges are irrelevant to what the test proves.
 
 `tests/29_mh_meeting_teardown.rs` is the worked example.

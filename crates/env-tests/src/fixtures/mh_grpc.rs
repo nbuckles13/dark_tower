@@ -106,13 +106,30 @@ const MC_SCOPE: &str = "service.write.mh";
 ///
 /// PRECONDITION, when AC refuses the deployed credentials.
 pub async fn mc_service_token(ac_base_url: &str) -> String {
+    mc_token(ac_base_url, MC_SCOPE).await
+}
+
+/// The scope GC's gRPC gate requires
+/// (`crates/gc-service/src/grpc/auth_layer.rs`, `REQUIRED_SCOPE`).
+const GC_SCOPE: &str = "service.write.gc";
+
+/// [`mc_service_token`]'s twin narrowed to [`GC_SCOPE`]: what GC's gRPC gate
+/// admits, for the per-pod log control ([`gc_unknown_path_probe`]) only.
+///
+/// # Panics
+/// PRECONDITION, when AC refuses the deployed credentials.
+pub async fn mc_gc_token(ac_base_url: &str) -> String {
+    mc_token(ac_base_url, GC_SCOPE).await
+}
+
+async fn mc_token(ac_base_url: &str, scope: &str) -> String {
     let client_id = deployment_env_value(MC_DEPLOYMENT, MC_CLIENT_ID_ENV);
     let client_secret = secret_key(MC_SECRET, MC_SECRET_KEY);
     AuthClient::new(ac_base_url)
         .issue_token(TokenRequest::client_credentials(
             &client_id,
             client_secret,
-            MC_SCOPE,
+            scope,
         ))
         .await
         .unwrap_or_else(|e| {
@@ -148,10 +165,18 @@ const TAIL_LINES: usize = 20;
 /// # Errors
 /// The line is not exactly that shape.
 pub fn parse_forwarding_line(line: &str) -> Result<u16, String> {
+    parse_forwarding_line_to(line, MH_GRPC_PORT)
+}
+
+/// PURE: [`parse_forwarding_line`] for a forward to `remote_port`.
+///
+/// # Errors
+/// The line is not exactly that shape.
+pub fn parse_forwarding_line_to(line: &str, remote_port: u16) -> Result<u16, String> {
     let malformed = || {
         format!(
             "mh-forward-malformed-line: expected `Forwarding from 127.0.0.1:<port> -> \
-             {MH_GRPC_PORT}`, got {line:?}"
+             {remote_port}`, got {line:?}"
         )
     };
     let rest = line
@@ -159,7 +184,7 @@ pub fn parse_forwarding_line(line: &str) -> Result<u16, String> {
         .strip_prefix("Forwarding from 127.0.0.1:")
         .ok_or_else(malformed)?;
     let (port, remote) = rest.split_once(" -> ").ok_or_else(malformed)?;
-    if remote != MH_GRPC_PORT.to_string() {
+    if remote != remote_port.to_string() {
         return Err(malformed());
     }
     match port.parse::<u16>() {
@@ -209,7 +234,7 @@ fn drain(
 
 /// The kubectl argv for one forward: namespace pinned, loopback only, local
 /// port 0 (kubectl picks it; see the module doc's port-map constraint).
-fn kubectl_forward_args(pod: &str) -> Vec<String> {
+fn kubectl_forward_args(pod: &str, remote_port: u16) -> Vec<String> {
     vec![
         "-n".to_string(),
         NAMESPACE.to_string(),
@@ -217,11 +242,12 @@ fn kubectl_forward_args(pod: &str) -> Vec<String> {
         "--address".to_string(),
         "127.0.0.1".to_string(),
         format!("pod/{pod}"),
-        format!(":{MH_GRPC_PORT}"),
+        format!(":{remote_port}"),
     ]
 }
 
-/// One fixture-owned `kubectl port-forward` to an MH pod's gRPC port. Stopped
+/// One fixture-owned `kubectl port-forward` to ONE pod's gRPC port (an MH's;
+/// a GC pod's for [`gc_unknown_path_probe`]). Stopped
 /// (kill, then wait — no zombie) on `Drop`. Never held in a static: statics are
 /// never dropped.
 struct PortForward {
@@ -246,13 +272,33 @@ impl PortForward {
     /// [`FORWARD_LINE_BOUND`], or EOF), `mh-forward-malformed-line`,
     /// `mh-forward-exited`, `mh-forward-not-accepting`.
     fn start(pod: &str) -> (Self, u16) {
-        Self::start_program(OsStr::new("kubectl"), &kubectl_forward_args(pod), pod)
+        Self::start_to(pod, MH_GRPC_PORT)
+    }
+
+    /// [`Self::start`] for `remote_port` of `pod`.
+    fn start_to(pod: &str, remote_port: u16) -> (Self, u16) {
+        Self::start_program_to(
+            OsStr::new("kubectl"),
+            &kubectl_forward_args(pod, remote_port),
+            pod,
+            remote_port,
+        )
     }
 
     /// [`Self::start`] with the executed program as a parameter — the hermetic
     /// seam for this module's own lifecycle tests (not a config key: production
     /// always passes `kubectl`).
+    #[cfg(test)]
     fn start_program(program: &OsStr, args: &[String], pod: &str) -> (Self, u16) {
+        Self::start_program_to(program, args, pod, MH_GRPC_PORT)
+    }
+
+    fn start_program_to(
+        program: &OsStr,
+        args: &[String],
+        pod: &str,
+        remote_port: u16,
+    ) -> (Self, u16) {
         let started = Instant::now();
         let mut child = Command::new(program)
             .args(args)
@@ -297,7 +343,7 @@ impl PortForward {
                 ),
             ),
         };
-        let port = match parse_forwarding_line(&line) {
+        let port = match parse_forwarding_line_to(&line, remote_port) {
             Ok(port) => port,
             Err(e) => forward.fail(
                 cap,
@@ -481,6 +527,125 @@ pub async fn connect(handler: &Handler) -> MediaHandlerServiceClient<Channel> {
             )
         });
     MediaHandlerServiceClient::new(channel)
+}
+
+/// What one handler answers about one meeting ([`holding`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holding {
+    /// The meeting is registered there (for another MC than the probe's).
+    Held,
+    /// The handler holds no such meeting.
+    NotHeld,
+}
+
+/// The `mc_id` [`holding`] probes with for a meeting owned by `owner_mc`: an
+/// id that is never the owner's, so the probe can never release anything.
+/// MH logs it as `caller_mc_id`
+/// ([`crate::fixtures::loki::MH_END_MEETING_NOT_HELD`]).
+#[must_use]
+pub fn not_the_owner(owner_mc: &str) -> String {
+    format!("{owner_mc}-not-the-owner")
+}
+
+/// THE per-meeting "does this handler hold this meeting?" probe: an
+/// `EndMeeting` for `meeting_id` from [`not_the_owner`] with cause
+/// `MEETING_ENDED` (so the cause check passes and the ownership check is what
+/// answers). MH refuses it `FAILED_PRECONDITION` while the meeting is
+/// registered — releasing nothing — and acknowledges it as a no-op when it
+/// holds no such meeting (`crates/mh-service/src/session/mod.rs`,
+/// `handle_end_meeting`). Evidence about THIS meeting on THIS handler; no
+/// gauge or counter is read. Hoisted from `tests/45_mh_meeting_heartbeat.rs`
+/// when the zombie leg (`tests/40_resilience_handler_loss.rs`) became its
+/// second consumer.
+///
+/// # Panics
+/// Any other status, or an un-acknowledged OK (the token is never printed).
+pub async fn holding(token: &str, handler: &Handler, meeting_id: &str, owner_mc: &str) -> Holding {
+    let answer = connect(handler)
+        .await
+        .end_meeting(authed(
+            token,
+            EndMeetingRequest {
+                meeting_id: meeting_id.to_string(),
+                mc_id: not_the_owner(owner_mc),
+                cause: ReleaseCause::MeetingEnded as i32,
+            },
+        ))
+        .await;
+    match answer {
+        Err(status) if status.code() == tonic::Code::FailedPrecondition => Holding::Held,
+        Ok(ack) => {
+            assert!(
+                ack.into_inner().acknowledged,
+                "HOLDING probe on {}: an OK EndMeeting must be acknowledged",
+                handler.name
+            );
+            Holding::NotHeld
+        }
+        Err(status) => panic!(
+            "HOLDING probe on {}: a wrong-owner EndMeeting answers FAILED_PRECONDITION (held) or \
+             OK (not held), got {:?}",
+            handler.name,
+            status.code()
+        ),
+    }
+}
+
+/// THE per-pod GC log-control probe: one authenticated gRPC call to the GC pod
+/// `pod` (through a forward to its `grpc_port`, owned for the call) on `path`,
+/// a path no GC service serves. GC's auth layer validates the token, finds no
+/// service for the path, logs
+/// [`crate::fixtures::loki::GC_UNKNOWN_GRPC_PATH`] with that `path` ON THAT
+/// POD and answers PERMISSION_DENIED — before any handler: nothing is read or
+/// written and no counter moves. The line is the pod's own "written after
+/// this moment" marker (`gc_fleet::GcLogControl`).
+///
+/// # Panics
+/// PRECONDITION from the forward or the connect; any answer other than
+/// PERMISSION_DENIED (the token is never printed).
+pub async fn gc_unknown_path_probe(pod: &str, grpc_port: u16, token: &str, path: &str) {
+    let name = pod.to_string();
+    let (forward, local) =
+        crate::fixtures::kube::blocking(move || PortForward::start_to(&name, grpc_port)).await;
+    let url = format!("http://127.0.0.1:{local}");
+    let channel = Endpoint::from_shared(url.clone())
+        .expect("the forward URL parses")
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .connect()
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "PRECONDITION (gc-log-control-connect): cannot connect to GC pod {pod}'s gRPC \
+                 through this test's forward at {url} ({e})"
+            )
+        });
+    let mut grpc = tonic::client::Grpc::new(channel);
+    grpc.ready().await.unwrap_or_else(|e| {
+        panic!("PRECONDITION (gc-log-control-connect): GC pod {pod}'s channel is not ready: {e}")
+    });
+    let answer: Result<tonic::Response<()>, tonic::Status> = grpc
+        .unary(
+            authed(token, ()),
+            path.parse()
+                .unwrap_or_else(|e| panic!("gc-log-control: {path:?} is not a gRPC path: {e}")),
+            tonic_prost::ProstCodec::<(), ()>::default(),
+        )
+        .await;
+    match answer {
+        Err(status) if status.code() == tonic::Code::PermissionDenied => {}
+        Err(status) => panic!(
+            "PRECONDITION (gc-log-control-probe): GC pod {pod} must refuse an authenticated call \
+             on the unserved path {path} as PERMISSION_DENIED (and log it), got {:?}. \
+             UNAUTHENTICATED = AC's token for MC's deployed credentials does not carry \
+             {GC_SCOPE}, or GC could not validate it",
+            status.code()
+        ),
+        Ok(_) => panic!(
+            "PRECONDITION (gc-log-control-probe): GC pod {pod} ANSWERED the unserved path {path}"
+        ),
+    }
+    drop(forward);
 }
 
 /// An MC gRPC endpoint that never ANSWERS. Syntactically valid so it passes

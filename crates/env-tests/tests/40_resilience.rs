@@ -27,8 +27,10 @@
 //! `foreign-mh-activity` (`MhPool::assert_baseline`, before and after every
 //! leg), never pass falsely.
 //!
-//! No leg reads a fleet-wide MC counter (operator ruling: env-tests never
-//! couple through shared counters). A meeting that could be handed a leg's
+//! No leg waits on or asserts on a Prometheus counter, pinned to a pod or not
+//! (operator ruling: a counter is process-wide, so it is not evidence about a
+//! leg's meeting or handler; the legs read MC/GC/MH log lines scoped to their
+//! own meeting id or handler id instead, `fixtures::loki`). A meeting that could be handed a leg's
 //! run-owned MH as a replacement is one whose MHs were released behind MC's
 //! back; the suites that do that (the injection suites 26/37/38/39) prove
 //! their OWN meeting ended before returning (`fixtures::meeting_end`), and the
