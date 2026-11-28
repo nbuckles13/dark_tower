@@ -498,9 +498,9 @@ pub async fn eventually_returns_series(prom: &PrometheusClient, promql: &str) ->
     .is_ok()
 }
 
-/// The ONE Rust counter-delta poll loop (mirrors the TS
-/// `pollUntilAnyInstanceAbove` — the two families must not re-encode the poll
-/// idiom by hand, which is the drift vector this task exists to remove). Reads
+/// The ONE Rust counter-delta poll loop (its TS twin,
+/// `pollUntilAnyInstanceAbove`, was deleted with the browser suite's counter
+/// waits on 2026-11-28; this one goes when its last callers do). Reads
 /// `promql` as a per-instance snapshot (fail-loud on query error), and returns
 /// once SOME currently-present instance exceeds its OWN baseline (see
 /// [`any_instance_exceeds_baseline`]); on timeout, panics with

@@ -152,7 +152,7 @@ async fn body(owner: Arc<MhPool>) {
         Err(r) => panic!("PRECONDITION (mh-sh-up): mh.sh up failed: {r}"),
     };
     // The id THIS MH registered with: the scope of every read below.
-    let handler_id = live_handler_id(&entry.pod).await;
+    let handler_id = live_handler_id(&cluster, &entry.pod).await;
     eprintln!(
         "44: run-owned MH up on slot {} ({}, pod {:?}, handler {handler_id})",
         entry.slot, entry.address, entry.pod

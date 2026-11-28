@@ -18,6 +18,7 @@ import { expect, test } from 'vitest';
 
 import {
   anyInstanceExceedsBaseline,
+  recordScrapes,
   resultsToInstanceMap,
   type PromResultRow,
 } from '../e2e/instanceCounters.js';
@@ -99,4 +100,29 @@ test('an empty result is an empty map (legitimately zero, distinct from an error
   expect(map.size).toBe(0);
   // Empty baseline vs empty current does not pass.
   expect(anyInstanceExceedsBaseline(map, map)).toBe(false);
+});
+
+test('recordScrapes counts distinct samples after the mark, per instance, fewest wins', () => {
+  const seen = new Map<string, Set<number>>();
+  const at = (pairs: ReadonlyArray<readonly [string, number]>) => new Map(pairs);
+  const since = 100_000; // ms
+  // A sample AT or before the mark is not after it.
+  expect(recordScrapes(seen, at([['c:8889', 100]]), since)).toBe(0);
+  expect(recordScrapes(seen, at([['c:8889', 100.5]]), since)).toBe(1);
+  // The same sample read again is still one scrape.
+  expect(recordScrapes(seen, at([['c:8889', 100.5]]), since)).toBe(1);
+  expect(recordScrapes(seen, at([['c:8889', 110.5]]), since)).toBe(2);
+  // A second instance holds the result back until it has as many.
+  expect(
+    recordScrapes(
+      seen,
+      at([
+        ['c:8889', 120.5],
+        ['d:8889', 120.6],
+      ]),
+      since,
+    ),
+  ).toBe(1);
+  // No up instance is "not scraped", never "scraped enough".
+  expect(recordScrapes(seen, at([]), since)).toBe(0);
 });

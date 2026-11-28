@@ -80,10 +80,9 @@ pub async fn pinned(prom: &PrometheusClient, promql: &str, pod_ip: &str, phase: 
 /// The handler id of the member THIS meeting's participants see as
 /// `handler_ref`, from MC's own line for the meeting
 /// ([`MC_HANDLER_REGISTERED`]: the member went Active under that ref). THE
-/// way a leg learns the id of a handler it does not own (a BASELINE MH): a
-/// per-meeting source held in Loki, so it does not depend on the pod's
-/// startup line surviving kubelet's log rotation on a long-lived pod
-/// (ADR-0038), as `mh_address::live_handler_id` does. MC registers a meeting
+/// way a leg learns the id of the handler behind a ref of ITS meeting (e.g.
+/// a BASELINE MH it does not own): per-meeting evidence, where
+/// `mh_address::live_handler_id` answers per POD. MC registers a meeting
 /// on a handler before any set names it, so for a ref a participant already
 /// holds the line is written: only ingestion is awaited.
 ///

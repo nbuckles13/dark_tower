@@ -1315,7 +1315,7 @@ impl MhPool {
             // the baseline short, so the address invariant (whose positive
             // control requires >= B serving MHs) runs here, after the restore,
             // and also covers the restored MH's address.
-            crate::fixtures::mh_address::assert_addresses_unique().await;
+            crate::fixtures::mh_address::assert_addresses_unique(&cluster).await;
         }
     }
 

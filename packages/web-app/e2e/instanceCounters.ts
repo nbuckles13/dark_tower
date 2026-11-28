@@ -170,3 +170,26 @@ export function instanceForPodIp(map: InstanceCounters, podIp: string): number |
   }
   return hits[0]?.[1];
 }
+
+/**
+ * PURE: fold one `timestamp(up == 1)` snapshot (`sampledAt`: instance -> sample
+ * time, unix SECONDS) into `seen` — the distinct sample times AFTER `sinceMs`
+ * each instance has shown so far — and return how many such samples EVERY
+ * instance of this snapshot has (0 for an empty snapshot: no up instance is
+ * "not scraped", never "scraped enough"). An instance that left the snapshot
+ * (a rolled pod) no longer counts; a new one starts from its own first sample.
+ */
+export function recordScrapes(
+  seen: Map<string, Set<number>>,
+  sampledAt: InstanceCounters,
+  sinceMs: number,
+): number {
+  let fewest: number | undefined;
+  for (const [instance, at] of sampledAt) {
+    const mine = seen.get(instance) ?? new Set<number>();
+    if (at * 1000 > sinceMs) mine.add(at);
+    seen.set(instance, mine);
+    fewest = fewest === undefined ? mine.size : Math.min(fewest, mine.size);
+  }
+  return fewest ?? 0;
+}

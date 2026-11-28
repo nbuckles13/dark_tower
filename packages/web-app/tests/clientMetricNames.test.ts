@@ -39,6 +39,8 @@ import {
   CONTENT_KIND_VIDEO,
   MEDIA_KIND_AUDIO,
   MEDIA_KIND_VIDEO,
+  CLIENT_RUN_LABEL,
+  runOrgIdOf,
 } from '../e2e/clientMetricNames.js';
 
 const REPO = resolve(__dirname, '../../..');
@@ -301,5 +303,73 @@ describe('client-alerts.yaml selectors <-> SDK vocabulary (story 3 OBS-B)', () =
       missing,
       `emitter-drift: selected by a client rule but not registered in ${EMITTER}`,
     ).toEqual([]);
+  });
+});
+
+describe('the run marker on client series (CLIENT_RUN_LABEL, runOrgIdOf)', () => {
+  const ORG = '4b1e9f2a-0c7d-4e8b-9a35-6f0d2c1b7e44';
+  /** An unsigned JWT-shaped string carrying `claims` (fixture only: never a credential). */
+  const jwtWith = (claims: object): string =>
+    ['e30', Buffer.from(JSON.stringify(claims)).toString('base64url'), 'sig'].join('.');
+
+  it('is the label GC stamps from the claim and the collector keeps', () => {
+    const gc = readFileSync(
+      resolve(REPO, 'crates/gc-service/src/services/telemetry_filter.rs'),
+      'utf8',
+    );
+    expect(
+      gc.includes(`const ORG_ID_KEY: &str = "${CLIENT_RUN_LABEL}";`) &&
+        gc.includes('fn stamp_org_id('),
+      `run-marker-drift: GC's telemetry filter no longer stamps \`${CLIENT_RUN_LABEL}\``,
+    ).toBe(true);
+    const handler = readFileSync(
+      resolve(REPO, 'crates/gc-service/src/handlers/telemetry.rs'),
+      'utf8',
+    );
+    expect(
+      handler.includes(`filter_metrics(&mut req, &user_claims.${CLIENT_RUN_LABEL})`),
+      'run-marker-drift: GC no longer stamps metrics from the authenticated org claim',
+    ).toBe(true);
+    const collector = readFileSync(
+      resolve(REPO, 'infra/services/otel-collector/collector.yaml'),
+      'utf8',
+    );
+    const keep = collector
+      .split('\n')
+      .filter((l) => l.trim().startsWith('- keep_keys(attributes,'));
+    expect(keep.length, 'run-marker-drift: no keep_keys statement found in collector.yaml').toBe(1);
+    expect(
+      keep[0]!.includes(`"${CLIENT_RUN_LABEL}"`),
+      `run-marker-drift: the collector's keep_keys drops \`${CLIENT_RUN_LABEL}\``,
+    ).toBe(true);
+  });
+
+  it('reads the one org the tokens were issued in', () => {
+    expect(runOrgIdOf([jwtWith({ org_id: ORG, sub: 'a' }), jwtWith({ org_id: ORG })])).toBe(ORG);
+  });
+
+  it('refuses no token, a missing or malformed claim, and two orgs — never printing a token', () => {
+    expect(() => runOrgIdOf([])).toThrow(/run-org-unknown/);
+    for (const bad of [
+      jwtWith({ sub: 'a' }),
+      jwtWith({ org_id: 7 }),
+      // Not a canonical UUID: would not be safe inside a PromQL string.
+      jwtWith({ org_id: `${ORG}"} or up{x="` }),
+      jwtWith({ org_id: ORG.toUpperCase() }),
+      'not-a-jwt',
+      'a.%%%.c',
+    ]) {
+      let message = '';
+      try {
+        runOrgIdOf([jwtWith({ org_id: ORG }), bad]);
+      } catch (err) {
+        message = (err as Error).message;
+      }
+      expect(message).toMatch(/^run-org-unknown: access token #1 /);
+      expect(message.includes(bad)).toBe(false);
+    }
+    expect(() =>
+      runOrgIdOf([jwtWith({ org_id: ORG }), jwtWith({ org_id: ORG.replace('4b', '5b') })]),
+    ).toThrow(/run-org-ambiguous/);
   });
 });

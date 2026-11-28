@@ -1,72 +1,34 @@
 // File: packages/web-app/e2e/mcMetrics.ts
 //
-// MC-side (and, for the story-2 S1 diagnostic, MH admission) Prometheus
-// observations for the browser E2E suite. This module is the ONE home of every
-// PromQL literal the suite uses — specs never inline PromQL.
+// Prometheus reads for the browser E2E suite. This module is the ONE home of
+// every PromQL literal the suite uses — specs never inline PromQL.
 //
-// Task #18 assertion (d): the browser SDK's post-join `MediaConnectionUpdate`
-// (state=CONNECTED) was received AND recorded by MC's R-60 handler (story task
-// #6), read through Prometheus.
+// NO SPEC WAITS ON OR ASSERTS ON A COUNTER HERE (operator ruling, 2026-11-28:
+// a counter is process-wide, so it is never evidence about one spec's meeting —
+// pinning it to one pod does not change that). What this module reads:
+//   * DIAGNOSTICS for a failure message that some per-participant assertion
+//     already raised: MH admission rejections (`diagnoseMissingSender`) and the
+//     video dump (`videoDiagnosticReads`). Never a pass condition.
+//   * PRESENCE / LABEL SHAPE of THIS RUN's client series
+//     (`expectClientSeriesStored`, `expectNoKindlessReceivedSeries`): a series
+//     with this exact name and label set, stamped with this run's `org_id`,
+//     exists, or does not. No value is compared with anything.
+//   * CONFIG-ECHO gauges and scrape health (`up`, its sample time) for the
+//     MH-replacement legs' bounds.
+//   * ONE counter delta, pending a ruling: the GC recompute tick
+//     (`gcRecomputeSuccessByInstance`, `mhLeg.ts`'s settle wait).
+// Server-side proof about a spec's own meeting comes from MC's per-meeting
+// log lines (`mcLoki.ts`).
 //
-// CROSS-DRIVER PARALLEL (deliberate, reviewed): the connected-status helper
-// asserts the SAME series as the Rust env-test `crates/env-tests/tests/26_mh_quic.rs`
-// Scenario 7 (`mc_participant_mh_status_total`, recorded in
-// `crates/mc-service/src/observability/metrics.rs:record_participant_mh_status`)
-// with a DIFFERENT driver — the real browser SDK over the real WebTransport API
-// instead of a synthetic Rust client. Same 60s budget / 2s interval as the Rust
-// helper (chain: WT frame -> MC bridge-loop decode -> participant actor record ->
-// counter -> Prometheus scrape at the `mc-service` job's per-job
-// `scrape_interval` in infra/kubernetes/observability/prometheus.yml).
-//
-// PER-INSTANCE counter-delta semantics (robust to pod rollover). Every helper
-// here reads a `sum by (instance)(...)` snapshot as a MAP {instance -> value}
-// and passes when ANY currently-present instance's value exceeds its OWN
-// baseline (an instance absent from the baseline — a fresh pod after a rollover
-// — counts once its value exceeds zero). The pure decision + parsing live in
-// `./instanceCounters`, the deliberate mirror of the Rust
-// `crates/env-tests/src/fixtures/metrics.rs` twin. Cross-language parity is held
-// by convention + mirrored unit tests, NOT structurally — nothing enforces the
-// two stay identical, so a change to either side must add a matching case to
-// both test suites (the NaN/+Inf/empty-sample cases exist because the runtimes'
-// default coercions genuinely diverged there). The `> baseline` direction stays
-// safe against concurrent INCREMENTS (a concurrent suite can only push a pod's
-// counter further up).
-//
-// WHY per-instance, and why the label is `instance` (NOT `pod`) — confirmed by
-// @observability against `infra/kubernetes/observability/prometheus.yml` (the file carrying `scrape_configs`):
-// the mc/mh scrape jobs use `role: pod` with relabel_configs that only `keep` on
-// the app label + container port; no relabel emits a `pod` target_label, so
-// Prometheus's default `instance` = `__address__` = pod IP:port is the per-pod
-// identity, fresh on every rollover. Two traps this depends on:
-//   1. A `pod` target_label exists ONLY in
-//      `infra/kubernetes/observability/promtail.yaml` (logs/Loki) — NEVER
-//      the metrics path. For metrics the identity is `instance`.
-//   2. The mc/mh Deployments carry a STABLE pod metadata label `instance: mc-0`
-//      that is NOT propagated into series today (no `labelmap` in the mc/mh
-//      jobs). Adding `labelmap __meta_kubernetes_pod_label_(.+)` later would
-//      override the default `instance` with that stable value and SILENTLY break
-//      this fix (a rolled pod would keep `instance=mc-0`, so no "new instance"
-//      ever appears). Do not add such a labelmap without revisiting this module.
-// Staleness: each rollover mints a new `instance` series; the old one persists
-// up to Prometheus's staleness window (~5min, `query.lookback-delta` default)
-// then vanishes. Both may be transiently present during an assertion window —
-// the per-instance decision tolerates the CHURN direction (an expiring series
-// just drops out of the map, never inflating another instance). This replaces
-// the former cluster-wide `sum(...)` which the old-pod series (still inside the
-// staleness window at baseline time) INFLATED, timing out the fresh pods'
-// assertion (26_mh_quic counter-delta flake, 2026-08-05 / 2026-08-28 — see
-// docs/TODO.md §Env-Test Resilience & Runbook Validation).
-//
-// RESIDUAL FALSE-PASS WINDOW (@security, Gate 3): it is NOT false-pass-proof "by
-// construction". An instance absent from the baseline is compared against 0, so
-// a *pre-existing* pod that was merely missing from the baseline READ (unscraped
-// beyond `query.lookback-delta`, or a transient empty result) and then reappears
-// carries its full prior value past the check without the test having driven any
-// increment. The old cluster-wide form could not produce this (its churn failure
-// was one-directional, false-negative only); rollover-robustness was traded for
-// this narrow window. Full rationale on `anyInstanceExceedsBaseline` in
-// `./instanceCounters`.
+// Per-instance maps: every read is `... by (instance)` as {instance -> value}.
+// The label is `instance` (NOT `pod`): the mc/mh scrape jobs use `role: pod`
+// with no `pod` target_label, so `instance` = pod IP:port is the per-pod
+// identity, fresh on every rollover
+// (`infra/kubernetes/observability/prometheus.yml`). Parsing and the
+// diagnostic's delta decision live in `./instanceCounters` (pure, node-tested).
 
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { e2eEnv } from './env.js';
 import {
   GC_SETTLE_HEALTHY_SERIES,
@@ -87,12 +49,15 @@ import {
   CONTENT_KIND_VIDEO,
   MEDIA_KIND_AUDIO,
   MEDIA_KIND_VIDEO,
+  CLIENT_RUN_LABEL,
   RECEIVED_COUNTER,
   SEND_COUNTER,
   clientNamesIn,
 } from './clientMetricNames.js';
+import { pollConverge } from './windowSampling.js';
 import {
   classifyMissingSender,
+  COLLECTOR_SCRAPE_JOB,
   MH_ADMISSION_REJECTED_OUTCOME,
   MH_ADMISSION_REJECTION_RATIO,
   MH_ADMISSION_TOTAL,
@@ -103,9 +68,6 @@ import {
   MH_SCRAPE_JOB,
   type MissingSenderDiagnosis,
 } from './s1Diagnostic.js';
-
-const CONNECTED_SUM_PROMQL =
-  'sum by (instance) (mc_participant_mh_status_total{state="connected"})';
 
 interface PromQueryResponse {
   readonly status?: string;
@@ -153,72 +115,6 @@ async function promInstantRows(promql: string): Promise<readonly PromResultRow[]
   return body.data?.result ?? [];
 }
 
-/** Poll options shared by every counter-delta wait (defaults match the Rust Scenario 7 helper). */
-interface PollOptions {
-  readonly timeoutMs?: number;
-  readonly intervalMs?: number;
-}
-
-/**
- * The ONE poll loop (the counter-delta helpers must not re-encode the poll
- * idiom): wait until SOME currently-present instance's value for `promql`
- * exceeds its OWN baseline (see {@link anyInstanceExceedsBaseline}), else throw
- * `timeoutMessage(lastObserved, timeoutMs)`.
- *
- * `lastObserved` is the CURRENT per-instance map rendered as a string — the
- * triage aid that replaces the old (now-incorrect) below-baseline "churn hint":
- * under per-instance comparison a monotonic value never spuriously drops below
- * its baseline (stale series just disappear from the map), so a timeout is
- * genuinely "no present instance incremented" — and the printed map shows which
- * instances were seen (a fresh post-rollover pod at 0, an old pod that never
- * moved, etc.).
- */
-async function pollUntilAnyInstanceAbove(
-  promql: string,
-  baseline: InstanceCounters,
-  { timeoutMs = 60_000, intervalMs = 2_000 }: PollOptions,
-  timeoutMessage: (lastObserved: string, timeoutMs: number) => string,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const current = await promInstantByInstance(promql);
-    if (anyInstanceExceedsBaseline(baseline, current)) {
-      return;
-    }
-    if (Date.now() > deadline) {
-      throw new Error(timeoutMessage(formatInstanceMap(current), timeoutMs));
-    }
-    await new Promise((resolveSleep) => setTimeout(resolveSleep, intervalMs));
-  }
-}
-
-/** Current per-instance `mc_participant_mh_status_total{state="connected"}` snapshot. */
-export async function mcConnectedStatusByInstance(): Promise<InstanceCounters> {
-  return promInstantByInstance(CONNECTED_SUM_PROMQL);
-}
-
-/**
- * Poll until the connected-status counter rises past `baseline` on some
- * instance. Throws with the current per-instance map on timeout (default budget
- * matches the Rust Scenario 7 helper).
- */
-export async function waitForMcConnectedStatusAbove(
-  baseline: InstanceCounters,
-  options: PollOptions = {},
-): Promise<void> {
-  await pollUntilAnyInstanceAbove(
-    CONNECTED_SUM_PROMQL,
-    baseline,
-    options,
-    (lastObserved, timeoutMs) =>
-      `mc_participant_mh_status_total{state="connected"} did not rise above baseline ` +
-      `${formatInstanceMap(baseline)} on any instance within ${timeoutMs}ms (last observed: ` +
-      `${lastObserved}). The browser SDK either did not send MediaConnectionUpdate(state=CONNECTED) ` +
-      `or MC did not record it (R-60 handler, story task #6). Compare the Rust driver: ` +
-      `crates/env-tests/tests/26_mh_quic.rs Scenario 7.`,
-  );
-}
-
 // ============================================================================
 // Story 2 S1 diagnostic — MH egress admission (server-side, independent of the
 // client metrics pipe). Names and classification: `./s1Diagnostic`.
@@ -255,12 +151,14 @@ export async function diagnoseMissingSender(
   what: string,
   { settleMs = 15_000, intervalMs = 2_000 }: { settleMs?: number; intervalMs?: number } = {},
 ): Promise<MissingSenderDiagnosis> {
-  const deadline = Date.now() + settleMs;
-  let currentRejected = await promInstantByInstance(MH_REJECTED_SUM_PROMQL);
-  while (!anyInstanceExceedsBaseline(baselineRejected, currentRejected) && Date.now() < deadline) {
-    await new Promise((resolveSleep) => setTimeout(resolveSleep, intervalMs));
-    currentRejected = await promInstantByInstance(MH_REJECTED_SUM_PROMQL);
-  }
+  // The shared poll kernel; not converging is an ANSWER here (no rejection
+  // arrived in the settle window), which the classifier words.
+  const { last: currentRejected } = await pollConverge(
+    () => promInstantByInstance(MH_REJECTED_SUM_PROMQL),
+    (current) => anyInstanceExceedsBaseline(baselineRejected, current),
+    settleMs,
+    () => new Promise((resolveSleep) => setTimeout(resolveSleep, intervalMs)),
+  );
   const [rejectionRatio, streamCeiling, egressEdges, scrapeUp] = await Promise.all([
     promInstantByInstance(MH_RATIO_PROMQL),
     promInstantByInstance(MH_CEILING_PROMQL),
@@ -339,103 +237,173 @@ export async function videoDiagnosticReads(): Promise<readonly DiagnosticRead[]>
 }
 
 // ============================================================================
-// Story 2 R-27 / S6 — CLIENT series read back out of Prometheus.
+// Story 2 R-27 / story 3 R-29 — CLIENT series: presence and label shape.
 //
-// FLEET-LEVEL EVIDENCE ONLY. Client series carry `instance` = the collector pod
-// (`./instanceCounters` header) and no participant label, so these prove the
-// PIPE (SDK -> GC proxy -> collector -> Prometheus), the exact exported NAME
-// (`_total` survival) and the alert's applicability — never a per-participant
-// claim, which comes from that participant's own E2E bus. No `job`/`instance`
-// selector and no exact label set (`otel_scope_*` is version-dependent).
+// WHAT THESE PROVE: THIS RUN's export pipe (SDK -> GC proxy -> collector ->
+// Prometheus) stored a series under the EXACT name (`_total` survival)
+// carrying the kind labels, and stored none that lacks one.
 //
-// Absent reads as 0 at baseline (`resultsToInstanceMap` of an empty vector is an
-// empty map): these counters are registered lazily, so a first-ever series is
-// BORN by the scenario, and a baseline -> above delta is the only read that can
-// see it. PromQL `increase()` cannot: it has no pre-birth sample, so a series
-// born at N and then flat reads ~0 on correct behaviour.
+// THE POSITIVE CONTROL IS THE RUN'S ORGANIZATION, plus the app's own version.
+// Every selector carries `org_id="<org>"`, where <org> is the `org_id` claim
+// of the spec's own members' access tokens (`clientMetricNames.ts:runOrgIdOf`).
+// GC stamps that label server-side from the exporter's authenticated claim
+// and Layer 7 provisions a fresh organization per run, so a series these reads
+// find was exported in THIS run, through the pipe THIS run deployed — not by
+// an earlier run whose series the collector (`metric_expiration`) or
+// Prometheus still holds. A bare selector could pass on such a leftover.
+// Every selector also carries `client_version="<this app's version>"`
+// (`APP_CLIENT_VERSION`): the Rust env-tests of the same Layer-7 run share the
+// org and post `dt_client_*` series through the same GC proxy
+// (`crates/env-tests/tests/31_gc_telemetry.rs`), always under their own
+// `client_version` markers, which this matcher excludes.
 //
-// Budget: the SDK export is forced (`flushMetrics()`), then one collector scrape
-// — the default 60 s poll bound covers it with margin (the collector's scrape job
-// in `infra/kubernetes/observability/prometheus.yml`). A liveness bound, never a
-// latency gate.
+// WHAT THEY DO NOT PROVE (the bound of the claim): which SPEC of this run
+// exported the series. Client series carry no participant, meeting or page
+// label (R-28), and `client_version` is the compile-time `__SDK_VERSION__`
+// (`packages/sdk-core/src/session/MeetingSession.ts`), the same for every
+// page, with no runtime hook a page could set. So an earlier spec of the SAME
+// run (same tree, same pipe, same org) can have stored the series. What THIS meeting's clients counted
+// is asserted on each participant's own E2E bus (`receiveEvidence.ts`).
+// A hand-set, REUSED `E2E_ORG_SUBDOMAIN` weakens the control to "any run in
+// that organization" (README, "Environment knobs").
+//
+// Nothing here compares a value, takes a baseline or waits for a rise.
+//
+// ORDER (so the absence check is bounded by something that arrives): the spec
+// forces every member's export and waits for Prometheus to have SAMPLED the
+// collector twice after it (`fixtures.ts:flushTelemetryAndAwaitScrape`), and
+// only then are the selectors read, once, without polling.
 // ============================================================================
 
-const SENT_SUM_PROMQL = `sum by (instance) (${SEND_COUNTER})`;
-const RECEIVED_SUM_PROMQL = `sum by (instance) (${RECEIVED_COUNTER})`;
-// Story 3 OBS-A (R-29): the same counter split by kind. The audio arm selects
-// BOTH kind labels (`content_kind` co-carried since 2026-10-26), so it proves all
-// three hops carry both (SDK emission, GC datapoint tier, collector keep_keys +
-// exact value rules); the KIND-LESS arm (`=""` matches series WITHOUT the label)
-// selects a series missing EITHER label and must NOT rise, which proves the two
-// labels arrive all-or-none and no SDK path emits a bag without them.
-const RECEIVED_AUDIO_SUM_PROMQL = `sum by (instance) (${RECEIVED_COUNTER}{media_kind="${MEDIA_KIND_AUDIO}", content_kind="${CONTENT_KIND_AUDIO}"})`;
-// Story 3 C-C1 (R-29): the VIDEO arms — received AND sent, so both halves of
-// the video client series are proven to carry `media_kind="video"` (and
-// `content_kind="main"`: camera) end to end.
-// The series is born when video is first DIRECTED (lazily), so only a baseline
-// taken before the joins -> above delta can see it.
-const RECEIVED_VIDEO_SUM_PROMQL = `sum by (instance) (${RECEIVED_COUNTER}{media_kind="${MEDIA_KIND_VIDEO}", content_kind="${CONTENT_KIND_VIDEO}"})`;
-const SENT_VIDEO_SUM_PROMQL = `sum by (instance) (${SEND_COUNTER}{media_kind="${MEDIA_KIND_VIDEO}", content_kind="${CONTENT_KIND_VIDEO}"})`;
-const RECEIVED_KINDLESS_SUM_PROMQL = `sum by (instance) (${RECEIVED_COUNTER}{media_kind=""} or ${RECEIVED_COUNTER}{content_kind=""})`;
+const kinds = (media: string, content: string): string =>
+  `media_kind="${media}", content_kind="${content}"`;
 
-/** Which client counter a read-back is about. */
-export type ClientCounter =
-  'sent' | 'received' | 'received_audio' | 'received_video' | 'sent_video' | 'received_kindless';
+/** Which stored client series a presence read is about. */
+export type ClientSeries = 'sent' | 'received' | 'received_audio' | 'received_video' | 'sent_video';
 
-const CLIENT_COUNTER_PROMQL: Record<ClientCounter, string> = {
-  sent: SENT_SUM_PROMQL,
-  received: RECEIVED_SUM_PROMQL,
-  received_audio: RECEIVED_AUDIO_SUM_PROMQL,
-  received_video: RECEIVED_VIDEO_SUM_PROMQL,
-  sent_video: SENT_VIDEO_SUM_PROMQL,
-  received_kindless: RECEIVED_KINDLESS_SUM_PROMQL,
+// The stored series themselves (no aggregation): name + extra matchers; the
+// run matcher is added to EVERY one by `runSelector`.
+const CLIENT_SERIES: Record<ClientSeries, readonly [name: string, matchers: string]> = {
+  sent: [SEND_COUNTER, ''],
+  received: [RECEIVED_COUNTER, ''],
+  // BOTH kind labels (`content_kind` co-carried since 2026-10-26): all three
+  // hops carried both (SDK emission, GC datapoint tier, collector keep_keys +
+  // exact value rules).
+  received_audio: [RECEIVED_COUNTER, kinds(MEDIA_KIND_AUDIO, CONTENT_KIND_AUDIO)],
+  received_video: [RECEIVED_COUNTER, kinds(MEDIA_KIND_VIDEO, CONTENT_KIND_VIDEO)],
+  sent_video: [SEND_COUNTER, kinds(MEDIA_KIND_VIDEO, CONTENT_KIND_VIDEO)],
 };
 
-/** Current per-instance snapshot of a client counter (empty = never exported yet). */
-export async function clientCounterByInstance(which: ClientCounter): Promise<InstanceCounters> {
-  return promInstantByInstance(CLIENT_COUNTER_PROMQL[which]);
-}
+/**
+ * The `client_version` the app under test exports: the dev server's
+ * `__SDK_VERSION__`, which `vite.config.ts` reads from this package's
+ * `package.json` — read here from the same file, never retyped. Held to the
+ * collector's own shape rule for the label (`collector.yaml`: anything else is
+ * stored as `invalid`), which also keeps it safe inside a PromQL string.
+ */
+const APP_CLIENT_VERSION: string = (() => {
+  const file = fileURLToPath(new URL('../package.json', import.meta.url));
+  const version: unknown = (JSON.parse(readFileSync(file, 'utf8')) as { version?: unknown })
+    .version;
+  if (typeof version !== 'string' || !/^[0-9A-Za-z.+-]{1,64}$/.test(version)) {
+    throw new Error(
+      `${file}: "version" (${JSON.stringify(version)}) is not a client_version the collector ` +
+        'stores verbatim (^[0-9A-Za-z.+-]{1,64}$): the client-series read-back cannot select on it',
+    );
+  }
+  return version;
+})();
 
 /**
- * Poll until the client counter rose past `baseline` on some instance. The query is by the EXACT exported name, so a
- * pipeline that lost the `_total` suffix returns empty and times out loudly here.
+ * `name{<matchers>, client_version="<app>", org_id="<runOrgId>"}`: the series
+ * THIS RUN's app exported, only. `runOrgId` comes from `runOrgIdOf` (a
+ * canonical UUID, so it cannot break the PromQL string).
  */
-export async function waitForClientCounterAbove(
-  which: ClientCounter,
-  baseline: InstanceCounters,
+const runSelector = (name: string, matchers: string, runOrgId: string): string =>
+  `${name}{${matchers === '' ? '' : `${matchers}, `}` +
+  `client_version="${APP_CLIENT_VERSION}", ${CLIENT_RUN_LABEL}="${runOrgId}"}`;
+
+// `=""` matches a series WITHOUT the label: one missing EITHER kind label.
+const receivedKindlessSelector = (runOrgId: string): string =>
+  `${runSelector(RECEIVED_COUNTER, 'media_kind=""', runOrgId)} or ` +
+  runSelector(RECEIVED_COUNTER, 'content_kind=""', runOrgId);
+
+// `timestamp()` of the bare selector, filtered by `and`: `timestamp(up == 1)`
+// would answer the EVALUATION time (a comparison's result is a new sample), so
+// every read would look like a fresh scrape.
+const COLLECTOR_UP = `up{job="${COLLECTOR_SCRAPE_JOB}"}`;
+const COLLECTOR_SCRAPE_TIMESTAMP_PROMQL = `max by (instance) (timestamp(${COLLECTOR_UP}) and ${COLLECTOR_UP} == 1)`;
+
+/**
+ * When Prometheus last SAMPLED each up collector instance (unix seconds).
+ * Scrape health only — no client series is read. The wait built on it is
+ * `fixtures.ts:flushTelemetryAndAwaitScrape`.
+ */
+export async function collectorScrapeTimestampByInstance(): Promise<InstanceCounters> {
+  return promInstantByInstance(COLLECTOR_SCRAPE_TIMESTAMP_PROMQL);
+}
+
+const describeSeries = (rows: readonly PromResultRow[]): string =>
+  rows.length === 0
+    ? '(none)'
+    : rows
+        .map((r) => JSON.stringify(r.metric ?? {}))
+        .slice(0, 8)
+        .join(' ');
+
+/**
+ * Throw unless a series matching `which` — the EXACT exported name with its
+ * kind labels — is stored FOR THIS RUN (`runOrgId`: `runOrgIdOf` of the spec's
+ * own members' tokens). ONE read (after
+ * `fixtures.ts:flushTelemetryAndAwaitScrape`); presence only, no value is
+ * looked at. The failure says whether the name is stored for ANOTHER
+ * organization (the pipe works; this run's export or GC's stamp did not) or
+ * for none.
+ */
+export async function expectClientSeriesStored(
+  which: ClientSeries,
+  runOrgId: string,
   why: string,
-  options: PollOptions = {},
 ): Promise<void> {
-  await pollUntilAnyInstanceAbove(
-    CLIENT_COUNTER_PROMQL[which],
-    baseline,
-    options,
-    (lastObserved, timeoutMs) =>
-      `${CLIENT_COUNTER_PROMQL[which]} did not rise above baseline ` +
-      `${formatInstanceMap(baseline)} within ${timeoutMs}ms (last observed: ` +
-      `${lastObserved}). ${why} If the vector is EMPTY, nothing with this exact name reached ` +
-      `Prometheus: check the SDK export (flushMetrics), GC's /api/v1/telemetry proxy, the ` +
-      `collector's Prometheus exporter (add_metric_suffixes) and its scrape job.`,
+  const [name, matchers] = CLIENT_SERIES[which];
+  const selector = runSelector(name, matchers, runOrgId);
+  const rows = await promInstantRows(selector);
+  if (rows.length > 0) return;
+  // DIAGNOSTIC only (never a pass condition): the same series for any org.
+  const anyOrg = matchers === '' ? name : `${name}{${matchers}}`;
+  const elsewhere = await promInstantRows(anyOrg).then(
+    (r) =>
+      r.length === 0
+        ? 'No organization has such a series either: nothing with this name and label set is stored at all.'
+        : `${r.length} such series ARE stored under other ${CLIENT_RUN_LABEL} / client_version ` +
+          `values (${describeSeries(r)}), so the pipe stores this shape — THIS run's app export ` +
+          `did not arrive, GC stamped a different ${CLIENT_RUN_LABEL}, or the dev server is not ` +
+          `this tree's build (client_version).`,
+    (err: unknown) =>
+      `(diagnostic read failed: ${err instanceof Error ? err.message : String(err)})`,
+  );
+  throw new Error(
+    `client-series-absent: no series matches \`${selector}\`. ${why} ${elsewhere} Check the SDK ` +
+      `export (flushMetrics), GC's /api/v1/telemetry proxy (MEDIA_DATAPOINT_EXTRA, stamp_org_id), ` +
+      `the collector's name filter, keep_keys and value rules, its Prometheus exporter ` +
+      `(add_metric_suffixes) and its scrape job.`,
   );
 }
 
 /**
- * Throw unless the client counter is still AT OR BELOW `baseline` on every
- * instance — the absence half of a read-back. Run it AFTER a positive rise in the
- * same window (e.g. {@link waitForClientCounterAbove} on a sibling selector), so
- * "did not rise" is judged over a window in which the pipe demonstrably carried
- * data rather than over an idle one.
+ * Throw if ANY received-frames series of THIS RUN (`runOrgId`) is stored
+ * WITHOUT `media_kind` or WITHOUT `content_kind`. ONE read, after
+ * `flushTelemetryAndAwaitScrape` and after a kinded sibling of the same run
+ * was found stored — so the pipe demonstrably carried this run's data when
+ * "none" is concluded.
  */
-export async function expectClientCounterNotAbove(
-  which: ClientCounter,
-  baseline: InstanceCounters,
-  why: string,
-): Promise<void> {
-  const current = await promInstantByInstance(CLIENT_COUNTER_PROMQL[which]);
-  if (anyInstanceExceedsBaseline(baseline, current)) {
+export async function expectNoKindlessReceivedSeries(runOrgId: string, why: string): Promise<void> {
+  const selector = receivedKindlessSelector(runOrgId);
+  const rows = await promInstantRows(selector);
+  if (rows.length > 0) {
     throw new Error(
-      `${CLIENT_COUNTER_PROMQL[which]} ROSE above baseline ${formatInstanceMap(baseline)} ` +
-        `(now ${formatInstanceMap(current)}). ${why}`,
+      `client-series-kindless: ${rows.length} series match \`${selector}\`: ` +
+        `${describeSeries(rows)}. ${why}`,
     );
   }
 }
