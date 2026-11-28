@@ -86,6 +86,10 @@ media-protocol = { path = "../media-protocol" }
 # since that helper moved into the lib (story 2 task 10); env-tests is still
 # never part of a service image's build graph (see the wtransport note above).
 tonic = { workspace = true }
+# The prost codec for the ONE untyped gRPC call the suite makes: the per-pod GC
+# log-control probe on a path no service serves (`mh_grpc::gc_unknown_path_probe`).
+# Already in the graph through `proto-gen`.
+tonic-prost = { workspace = true }
 
 # Ed25519 for the ONE fixture `media_dial` verification key every direct
 # (test-injected) `RegisterMeeting` carries (`src/fixtures/mh_grpc.rs`

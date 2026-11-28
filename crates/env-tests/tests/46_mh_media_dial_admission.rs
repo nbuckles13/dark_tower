@@ -41,15 +41,13 @@ use env_tests::fixtures::mc_session::{self, connect_wt, JoinDeclaration, MhSessi
 use env_tests::fixtures::media::{bind_until_received, drain};
 use env_tests::fixtures::mh_address::{live_mh_addresses_by_pod, pods_serving};
 use env_tests::fixtures::mh_close::expect_session_close;
-use env_tests::fixtures::mh_grpc::{self, authed};
+use env_tests::fixtures::mh_grpc::{self, Holding};
 use env_tests::fixtures::participant::{
     self, dial_token_for, filled_senders, meeting_of, two_offered_handlers, Invited, AUDIO,
     VIEW_MARGIN,
 };
 use env_tests::fixtures::{AuthClient, PrometheusClient};
-use proto_gen::dark_tower::internal::v1::{EndMeetingRequest, ReleaseCause};
 use proto_gen::dark_tower::signaling::v1::MhCloseCode;
-use tonic::Code;
 
 /// How long a session must stay open to count as ADMITTED (MH's refusals all
 /// close well inside it: verification is local and the bind answer is one RPC).
@@ -358,27 +356,16 @@ async fn a_left_participant_and_an_unheld_meeting_are_declined() {
     for h in &holders {
         let deadline = Instant::now() + RELEASE_BOUND;
         loop {
-            // A wrong-owner EndMeeting releases nothing: refused
-            // FAILED_PRECONDITION while the meeting is held, acknowledged as a
-            // no-op once it is not (see 45_mh_meeting_heartbeat.rs). Its only
-            // effects: each poll while held increments
+            // THE wrong-owner `EndMeeting` probe (`mh_grpc::holding`): it
+            // releases nothing, answers Held while the meeting is registered
+            // and NotHeld once it is not. Its only effects: each poll while
+            // held increments
             // `mh_media_meeting_teardowns_total{outcome="rejected_ownership"}`
             // and logs the ownership WARN; nothing alerts on that MH counter
             // (precedent: 45), and 29 asserts >= baseline+1, so it tolerates it.
-            let answer = mh_grpc::connect(h)
-                .await
-                .end_meeting(authed(
-                    &svc,
-                    EndMeetingRequest {
-                        meeting_id: meeting_id.clone(),
-                        mc_id: format!("{owner_mc}-not-the-owner"),
-                        cause: ReleaseCause::MeetingEnded as i32,
-                    },
-                ))
-                .await;
-            match answer {
-                Ok(_) => break,
-                Err(status) if status.code() == Code::FailedPrecondition => {
+            match mh_grpc::holding(&svc, h, &meeting_id, &owner_mc).await {
+                Holding::NotHeld => break,
+                Holding::Held => {
                     assert!(
                         Instant::now() < deadline,
                         "UNHELD: {} still holds the meeting {RELEASE_BOUND:?} after every \
@@ -388,11 +375,6 @@ async fn a_left_participant_and_an_unheld_meeting_are_declined() {
                     );
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
-                Err(status) => panic!(
-                    "UNHELD: the release probe on {} failed: {:?}",
-                    h.name,
-                    status.code()
-                ),
             }
         }
     }

@@ -210,6 +210,69 @@ pub fn advertised_in_log(log: &str) -> Result<String, String> {
     }
 }
 
+/// The startup line's field naming the process's own handler id.
+pub const HANDLER_ID_FIELD: &str = "handler_id";
+
+/// PURE: the handler id the MH process logged at startup: `fields.handler_id`
+/// of the SAME startup line [`advertised_in_log`] reads (the one carrying
+/// `fields.webtransport_advertise_address`; `crates/mh-service/src/main.rs`).
+/// It is the id MH registers with at GC and answers MC with, generated per
+/// process, so an in-place restart has a NEW one.
+///
+/// # Errors
+/// `startup-line-missing` (no startup line, or it carries no handler id) or
+/// `startup-line-ambiguous` (two values in one container's log).
+pub fn handler_id_in_log(log: &str) -> Result<String, String> {
+    let values: BTreeSet<String> = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v.pointer(&format!("/fields/{LOG_FIELD}")).is_some())
+        .filter_map(|v| {
+            v.pointer(&format!("/fields/{HANDLER_ID_FIELD}"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    match values.len() {
+        1 => Ok(values.into_iter().next().expect("one")),
+        0 => Err(format!(
+            "startup-line-missing: no JSON log line carries both fields.{LOG_FIELD} and \
+             fields.{HANDLER_ID_FIELD} (the MH startup line, crates/mh-service/src/main.rs). \
+             Either kubelet rotated the startup line out of a long-lived pod's log, or the line \
+             changed shape"
+        )),
+        n => Err(format!(
+            "startup-line-ambiguous: {n} distinct {HANDLER_ID_FIELD} values in one container log"
+        )),
+    }
+}
+
+/// The handler id of the mh-service process CURRENTLY running in `pod`
+/// ([`handler_id_in_log`] of its current container's log): how a test learns
+/// the id its own MH registered with, to scope log evidence to that handler
+/// ([`crate::fixtures::loki::HandlerScope`]). Re-read after an in-place
+/// restart: the new process has a new id.
+///
+/// ONLY for a RUN-OWNED MH whose process the test just started (or just
+/// restarted): its startup line is the newest part of the container log. A
+/// BASELINE MH is long-lived (ADR-0038) and kubelet rotates the startup line
+/// out of its log, so a leg that needs a baseline handler's id takes it from
+/// MC's own lines for its meeting instead
+/// (`resilience_legs::handler_id_of_ref`).
+///
+/// # Panics
+/// PRECONDITION if the log cannot be read or names no single handler id.
+pub async fn live_handler_id(pod: &str) -> String {
+    let name = pod.to_string();
+    crate::fixtures::kube::blocking(move || {
+        let log = crate::fixtures::kube::container_log(&name, MH_CONTAINER)
+            .unwrap_or_else(|e| panic!("PRECONDITION (mh-log): {e}"));
+        handler_id_in_log(&log)
+            .unwrap_or_else(|e| panic!("PRECONDITION (mh-handler-id): {e} (pod {name})"))
+    })
+    .await
+}
+
 /// A live pool pod, with the process-observed address.
 #[derive(Clone, Debug)]
 pub struct ObservedPod {
@@ -979,6 +1042,29 @@ mod tests {
             json!({"fields": {LOG_FIELD: ADDR1}})
         );
         assert!(advertised_in_log(&two)
+            .unwrap_err()
+            .starts_with("startup-line-ambiguous"));
+    }
+
+    #[test]
+    fn the_handler_id_is_read_from_the_startup_line_only() {
+        let log = format!(
+            "not json\n{}\n{}\n",
+            // Another line naming a handler id (a peer's) is not the startup line.
+            json!({"fields": {"message": "x", HANDLER_ID_FIELD: "mh-other-1"}}),
+            json!({"fields": {LOG_FIELD: ADDR0, HANDLER_ID_FIELD: "mh-pod-0a1b2c3d"}})
+        );
+        assert_eq!(handler_id_in_log(&log), Ok("mh-pod-0a1b2c3d".to_string()));
+        let none = format!("{}\n", json!({"fields": {LOG_FIELD: ADDR0}}));
+        assert!(handler_id_in_log(&none)
+            .unwrap_err()
+            .starts_with("startup-line-missing"));
+        let two = format!(
+            "{}\n{}\n",
+            json!({"fields": {LOG_FIELD: ADDR0, HANDLER_ID_FIELD: "mh-a"}}),
+            json!({"fields": {LOG_FIELD: ADDR0, HANDLER_ID_FIELD: "mh-b"}})
+        );
+        assert!(handler_id_in_log(&two)
             .unwrap_err()
             .starts_with("startup-line-ambiguous"));
     }

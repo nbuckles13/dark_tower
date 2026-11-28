@@ -15,17 +15,22 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use env_tests::fixtures::gc_fleet::live_gc_pods;
+use env_tests::fixtures::gc_fleet::GcLogControl;
 use env_tests::fixtures::kube::blocking;
-use env_tests::fixtures::loki::require_loki;
+use env_tests::fixtures::loki::{
+    require_loki, since_now_ns, HandlerScope, MeetingScope, GC_MATCH_BOTH, GC_MH_REGISTERED,
+    GC_MH_SUPERSEDED, GC_OUTCOME_GRANTED, GC_UNKNOWN_HANDLER_REPORT, MC_HANDLER_REMOVED,
+    MC_OUTCOME_COMPLETED, MC_REPLACEMENT_ATTEMPT_ENDED, MH_END_MEETING_NOT_HELD,
+    MH_MEETING_RELEASED, MH_RELEASE_KIND_HEARTBEAT_TIMEOUT, TRIGGER_HEARTBEAT_TIMEOUT,
+};
 use env_tests::fixtures::mc_session::JoinDeclaration;
 use env_tests::fixtures::meeting_end::leave_and_await_ended;
 use env_tests::fixtures::metrics::{
-    format_instance_map, heartbeat_interval_of, mc_heartbeat_deadline, mc_replacement_retry_budget,
-    poll_until_pinned_instance, settled_baseline, sum_over_pods, BASELINE_SETTLE_BOUND,
-    MH_OWNER_SILENCE_TIMEOUT_GAUGE, PINNED_METRIC_BOUND,
+    heartbeat_interval_of, mc_heartbeat_deadline, mc_replacement_retry_budget,
+    poll_until_pinned_instance, MH_OWNER_SILENCE_TIMEOUT_GAUGE, PINNED_METRIC_BOUND,
 };
-use env_tests::fixtures::mh_address::assert_addresses_unique;
+use env_tests::fixtures::mh_address::{assert_addresses_unique, live_handler_id};
+use env_tests::fixtures::mh_grpc::{self, Holding};
 use env_tests::fixtures::mh_pool::MhPool;
 use env_tests::fixtures::owned_placement::{live_placement_attempts, place_on_owned};
 use env_tests::fixtures::participant::{reach, settle_window, VIEW_MARGIN};
@@ -49,15 +54,21 @@ use env_tests::fixtures::resilience_legs::*;
 // failure-only bound. Each is a ceiling spent only on failure, never a latency
 // target, and nothing sleeps to gate an assertion.
 //
-// EVIDENCE. Per entity wherever one exists: the participant's own
-// MediaHandlerSet and StreamAssignments, frames on a named transport, and MH
-// counters pinned to the owned pod's IP. MC's declaration counters are
-// fleet-wide and are read only as "rose" (supporting evidence). The
-// per-meeting proof is the set the participant received. MC's OWNED
-// heartbeat verdicts, its detection-time observation, the loss metric and the
-// handler-level first declaration are NOT read here (process-wide counters,
-// not evidence about this meeting): detection is the set removal each
-// participant receives, and their emission is proven in-process, in
+// EVIDENCE. Per entity only: the participant's own MediaHandlerSet and
+// StreamAssignments, frames on a named transport, a wrong-owner `EndMeeting`
+// probe about the test's own meeting on its own MH, and Loki lines scoped to
+// the test's own meeting id or to the handler id of its own run-owned MH
+// (`fixtures::loki`: `MeetingScope`, `HandlerScope`; each line pinned to its
+// emitter). NO Prometheus counter is waited on or asserted on, pinned to a pod
+// or not: a counter is process-wide, so it is not evidence about this meeting
+// or this handler. The only metric reads are config-published gauges (N, the
+// retry budget, MH's owner-silence timeout). Every "none" / "exactly one" is
+// read after a later line of the SAME pod arrived; for GC's lines, which any
+// replica may write, after a later line from EVERY serving GC replica
+// (`gc_fleet::GcLogControl`; `fixtures::loki` module doc). MC's OWNED heartbeat verdicts, its detection-time observation,
+// the loss metric and the handler-level first declaration have no per-meeting
+// form: detection is the set removal each participant receives plus MC's own
+// removal line for the meeting, and their emission is proven in-process, in
 // `crates/mc-service/tests/`:
 // - the OWNED verdict: `heartbeat_intake_integration.rs::verdicts_all_arms_in_one_test`;
 // - the detection-time observation:
@@ -71,8 +82,10 @@ use env_tests::fixtures::resilience_legs::*;
 /// carrying a two-handler meeting's media. MC declares it dead
 /// (heartbeat_timeout), removes it from the set, and re-places the pair's
 /// edges onto the SURVIVOR, where media resumes — without waiting on GC. GC
-/// counts the in-place restart's registration as superseded{match=both}
-/// exactly once, and no load report from an unknown handler.
+/// accepts the restarted incarnation's registration exactly once, superseding
+/// its predecessor's row with both endpoints matching, and takes no load
+/// report from either incarnation as an unknown handler (GC's own lines,
+/// scoped to the two handler ids).
 ///
 /// REPLACEMENT (story 4 MC-C, crash = break-before-make): MC then asks GC for
 /// a replacement. Per participant, the final set holds a handler_ref NOT in
@@ -80,9 +93,9 @@ use env_tests::fixtures::resilience_legs::*;
 /// BEFORE the first set naming the new ref; the new entry carries a
 /// `media_dial` token and MH admits a dial with it (MH admits only a meeting
 /// it holds a key for, so this is register-before-token on the live
-/// cluster). MC counted `completed` and GC counted `granted`. Refs, never
-/// urls: the replacement may be the restarted owned incarnation at the same
-/// address.
+/// cluster). MC logged the meeting's replacement attempt `completed` and GC
+/// logged `granted` for the dead handler. Refs, never urls: the replacement
+/// may be the restarted owned incarnation at the same address.
 ///
 /// NON-VACUITY (the kill must matter): A and B first reach ONLY the owned MH,
 /// so the pair's edges can land nowhere else. Frames are then proven on the
@@ -100,8 +113,9 @@ async fn mc_c_crash_moves_media_to_the_survivor_then_gc_replaces_the_handler() {
 async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
     let prom = PrometheusClient::new(prom_url);
     let cluster = connected_cluster().await;
-    // The leg ends through the Loki-proved meeting end: fail now without Loki.
-    require_loki(&cluster).await;
+    // The leg's evidence is Loki lines: fail now without Loki.
+    let loki = require_loki(&cluster).await;
+    let since_ns = since_now_ns();
     let auth = AuthClient::new(&cluster.ac_base_url);
     let gc = GcClient::new(&cluster.gc_base_url);
     let n = mc_heartbeat_deadline(&prom).await;
@@ -109,9 +123,14 @@ async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
     let view_bound = settle_window(&cluster).await + VIEW_MARGIN;
 
     let retry_budget = mc_replacement_retry_budget(&prom).await;
+    // The GC replicas serving from before the owned MH first registers: the
+    // set the GC absence reads at the end of the leg are bounded over.
+    let gc_control = GcLogControl::begin().await;
 
     let mut slot = pool.up_scraped(&prom).await;
     let owned = slot.address.clone();
+    // The id the incarnation about to be killed registered with.
+    let dead_id = live_handler_id(&slot.pod).await;
     let attempts = live_placement_attempts(&pool).await;
 
     // PLACEMENT: a two-handler meeting holding the owned MH (precondition: a
@@ -156,65 +175,12 @@ async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
         );
     }
 
-    // Baselines: settled, after every pre-kill action.
-    let declarations_before = settled_baseline(
-        &prom,
-        MC_DECLARATIONS_HT,
-        BASELINE_SETTLE_BOUND,
-        "the heartbeat_timeout declaration under test",
-    )
-    .await;
-    let gc_pods = live_gc_pods().await;
-    let gc_names_before = gc_pods.names();
-    let superseded_before = sum_over_pods(
-        &settled_baseline(
-            &prom,
-            GC_SUPERSEDED_BOTH,
-            BASELINE_SETTLE_BOUND,
-            "the supersede under test",
-        )
-        .await,
-        &gc_pods.serving,
-        GC_SUPERSEDED_BOTH,
-        "CRASH (gc-presence)",
-    );
-    let unknown_before = sum_over_pods(
-        &settled_baseline(
-            &prom,
-            GC_UNKNOWN_HANDLER,
-            BASELINE_SETTLE_BOUND,
-            "the unknown-handler count under test",
-        )
-        .await,
-        &gc_pods.serving,
-        GC_UNKNOWN_HANDLER,
-        "CRASH (gc-presence)",
-    );
-
-    // MC-C baselines: the replacement under test (MC's completed migrations,
-    // GC's grants summed over the serving replicas), and each participant's
-    // pre-kill refs and the dead handler's ref.
-    let completed_before = settled_baseline(
-        &prom,
-        MC_MIGRATIONS_COMPLETED_HT,
-        BASELINE_SETTLE_BOUND,
-        "the completed migration under test",
-    )
-    .await;
-    let granted_before = settled_baseline(
-        &prom,
-        GC_REPLACEMENTS_GRANTED,
-        BASELINE_SETTLE_BOUND,
-        "the replacement grant under test",
-    )
-    .await;
-    // Presence on every serving replica (zero-initialised at GC start).
-    let _present_on_every_replica = sum_over_pods(
-        &granted_before,
-        &gc_pods.serving,
-        GC_REPLACEMENTS_GRANTED,
-        "CRASH (gc-presence)",
-    );
+    let meeting_logs = MeetingScope {
+        cluster: &cluster,
+        loki: loki.clone(),
+        meeting_id: ps[0].gc.meeting_id,
+        since_ns,
+    };
     let pre_kill: Vec<PreKill> = ps
         .iter()
         .map(|p| PreKill::of("CRASH pre-kill", p, &owned))
@@ -230,6 +196,16 @@ async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
         "CRASH: KILL restarts in place"
     );
     assert_eq!(slot.pod_uid, uid, "CRASH: same pod, never a pod delete");
+    // A handler id names one process: the restarted incarnation has its own,
+    // so the two incarnations' GC lines are two disjoint handler scopes.
+    let restarted_id = live_handler_id(&slot.pod).await;
+    assert_ne!(
+        restarted_id, dead_id,
+        "PRECONDITION (handler-id-per-incarnation): the restarted MH reused its predecessor's \
+         handler id, so log evidence cannot tell the incarnations apart"
+    );
+    let dead_logs = HandlerScope::of(&cluster, &loki, &dead_id, since_ns);
+    let restarted_logs = HandlerScope::of(&cluster, &loki, &restarted_id, since_ns);
 
     // REMOVAL, per entity: each participant's set becomes {survivor} FIRST
     // (break-before-make: the replacement is added only once it registered,
@@ -259,64 +235,30 @@ async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
     )
     .await;
 
-    // MC counted the declaration (fleet-wide: rose).
-    rose(
-        &prom,
-        MC_DECLARATIONS_HT,
-        &declarations_before,
-        "CRASH (declaration-counted)",
-    )
-    .await;
-    // GC: the in-place restart re-registered the SAME endpoints, so exactly
-    // one superseded{match=both} across the replicas, and nothing reported
-    // load as an unknown handler.
-    let deadline = std::time::Instant::now() + PINNED_METRIC_BOUND;
-    let (superseded_after, last) = loop {
-        let map = prom.instance_counter_map(GC_SUPERSEDED_BOTH).await;
-        let now = sum_over_pods(
-            &map,
-            &gc_pods.serving,
-            GC_SUPERSEDED_BOTH,
-            "CRASH (gc-presence)",
-        );
-        if now - superseded_before >= 1.0 || std::time::Instant::now() > deadline {
-            break (now, map);
-        }
-        tokio::time::sleep(POLL).await;
-    };
-    assert_eq!(
-        live_gc_pods().await.names(),
-        gc_names_before,
-        "CRASH (gc-replica-set-changed): the serving GC pods changed, so the per-replica \
-         counters may have reset"
-    );
-    #[expect(
-        clippy::float_cmp,
-        reason = "counter sums of small integers are exact in f64"
-    )]
-    let exactly_one = superseded_after - superseded_before == 1.0;
+    // MC's own record for THIS meeting: it removed the dead incarnation,
+    // declared by heartbeat timeout.
+    await_removed("CRASH", &meeting_logs, &dead_id, TRIGGER_HEARTBEAT_TIMEOUT).await;
+    // GC, for the RESTARTED incarnation's id: its registration superseded the
+    // predecessor's row with both endpoints matching (the in-place restart
+    // re-registered the SAME endpoints). `kill` returned only once the new
+    // process served, i.e. after this registration: only ingestion is awaited.
+    let superseding = restarted_logs
+        .await_entry(
+            GC_MH_SUPERSEDED,
+            log_ingest(),
+            LOG_POLL,
+            "CRASH (gc-supersede-not-logged)",
+            |es| (!es.is_empty()).then_some(0),
+        )
+        .await;
     assert!(
-        exactly_one,
+        superseding.is("match", GC_MATCH_BOTH)
+            && superseding
+                .field("superseded_handler_ids")
+                .is_some_and(|ids| ids.contains(&format!("\"{dead_id}\""))),
         "CRASH (gc-superseded-both): the in-place restart must supersede its predecessor's row \
-         exactly once with both endpoints matching: before {superseded_before}, after \
-         {superseded_after}; instances {}",
-        format_instance_map(&last)
-    );
-    let unknown_after = sum_over_pods(
-        &prom.instance_counter_map(GC_UNKNOWN_HANDLER).await,
-        &gc_pods.serving,
-        GC_UNKNOWN_HANDLER,
-        "CRASH (gc-presence)",
-    );
-    #[expect(
-        clippy::float_cmp,
-        reason = "counter sums of small integers are exact in f64"
-    )]
-    let unknown_unchanged = unknown_after == unknown_before;
-    assert!(
-        unknown_unchanged,
-        "CRASH (gc-unknown-handler): no load report may come from an unregistered handler \
-         across a crash-in-place: before {unknown_before}, after {unknown_after}"
+         ({dead_id}) with both endpoints matching: {}",
+        superseding.json
     );
 
     // REPLACEMENT (MC-C), per entity: a new ref at the pre-kill size, after
@@ -327,28 +269,39 @@ async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
         let url = p.sets.url_of(new_ref);
         drop(reach("CRASH replacement (token admits a dial)", p, &url).await);
     }
-    rose(
-        &prom,
-        MC_MIGRATIONS_COMPLETED_HT,
-        &completed_before,
-        "CRASH (migration-completed)",
-    )
-    .await;
-    // GC granted it: some replica's `granted` (summed over gc_view and
-    // trigger) rose, with the serving replica set unchanged (no reset).
-    rose(
-        &prom,
-        GC_REPLACEMENTS_GRANTED,
-        &granted_before,
-        "CRASH (gc-granted)",
-    )
-    .await;
-    assert_eq!(
-        live_gc_pods().await.names(),
-        gc_names_before,
-        "CRASH (gc-replica-set-changed): the serving GC pods changed, so the per-replica \
-         counters may have reset"
+    // MC's own record for THIS meeting: the attempt replacing the dead
+    // handler completed (the grant's first RegisterMeeting was acked).
+    let completed = meeting_logs
+        .await_entry(
+            MC_REPLACEMENT_ATTEMPT_ENDED,
+            log_ingest(),
+            LOG_POLL,
+            "CRASH (migration-completed-not-logged)",
+            |es| {
+                es.iter().position(|e| {
+                    e.field("old_handler_id") == Some(dead_id.as_str())
+                        && e.is("outcome", MC_OUTCOME_COMPLETED)
+                })
+            },
+        )
+        .await;
+    assert!(
+        completed.is("trigger", TRIGGER_HEARTBEAT_TIMEOUT)
+            && completed
+                .field("new_handler_id")
+                .is_some_and(|id| !id.is_empty() && id != dead_id),
+        "CRASH (migration-completed): the completed attempt must be the heartbeat_timeout \
+         replacement of {dead_id} by another handler: {}",
+        completed.json
     );
+    // GC's own answer, keyed by the handler it was asked to replace: granted.
+    await_gc_answer(
+        "CRASH",
+        &dead_logs,
+        TRIGGER_HEARTBEAT_TIMEOUT,
+        GC_OUTCOME_GRANTED,
+    )
+    .await;
 
     // R-28 on the restarted incarnation (and whatever the replacement is).
     assert_addresses_unique().await;
@@ -356,6 +309,49 @@ async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
     // Hygiene: end the meeting INSIDE the leg (module doc).
     drop(sessions);
     leave_and_await_ended("CRASH END", &cluster, &prom, ps, meeting.missed).await;
+
+    // ABSENCE, read only now.
+    // (a) MC removed the dead incarnation from THIS meeting exactly once.
+    //     Control: the meeting-end proof above awaited later lines of the
+    //     same MC pod (one meeting actor, one file).
+    let removals = meeting_logs.entries(MC_HANDLER_REMOVED).await;
+    assert_eq!(
+        with_field(&removals, "handler_id", &dead_id).len(),
+        1,
+        "CRASH (removed-once): MC must remove the dead handler from the meeting exactly once: {:?}",
+        fields_of(&removals)
+    );
+    // GC's lines, (b) and (c), can come from ANY GC replica, each logging to
+    // its own file. Control: every serving replica writes a marker line now
+    // and each is awaited in that replica's own stream
+    // (`GcLogControl::ingested`), so every line any of them wrote up to here
+    // is ingested. Its limits: the claims hold up to this moment, and the
+    // replica set must be the one recorded at the leg's start
+    // (`gc-pods-changed` otherwise).
+    gc_control.ingested("CRASH", &cluster, &loki).await;
+    // (b) GC accepted the restarted incarnation exactly once: the supersede
+    //     above, and no plain or second registration under its id.
+    let accepted = [
+        restarted_logs.entries(GC_MH_REGISTERED).await,
+        restarted_logs.entries(GC_MH_SUPERSEDED).await,
+    ]
+    .concat();
+    assert_eq!(
+        accepted.len(),
+        1,
+        "CRASH (gc-registered-once): GC must accept the restarted incarnation {restarted_id} \
+         exactly once: {:?}",
+        fields_of(&accepted)
+    );
+    // (c) Neither incarnation ever reported load as an unknown handler.
+    for (who, logs) in [("dead", &dead_logs), ("restarted", &restarted_logs)] {
+        assert_none(
+            &format!("CRASH (gc-unknown-handler, {who} incarnation)"),
+            logs,
+            GC_UNKNOWN_HANDLER_REPORT,
+        )
+        .await;
+    }
 }
 
 /// R-10, R-39: the zombie. Freeze (SIGSTOP via the injector, which proves the
@@ -363,15 +359,24 @@ async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
 /// FROZEN, MC removes it from the meeting's set: that is the mandatory first
 /// assertion, so a freeze that did not take effect, or a kubelet restart,
 /// cannot pass as a zombie. Then resume. The same incarnation (restart_count
-/// and pod_uid unchanged, asserted by the guard) releases the meeting as
-/// heartbeat_timeout, exactly once on ITS pod, and never as owner_silence.
+/// and pod_uid unchanged, asserted by the guard) releases THIS meeting
+/// exactly once, as heartbeat_timeout — never as owner_silence, never as
+/// anything else (MH's own `Meeting released` lines for the meeting id, read
+/// from the owned pod).
+///
+/// HELD / NOT HELD is asked of the owned MH about the meeting itself: a
+/// wrong-owner `EndMeeting` (`mh_grpc::holding`) is refused while MH holds
+/// the meeting (before the freeze) and acknowledged as a no-op once it does
+/// not (after the release). MH logs that acknowledged probe on the same pod,
+/// level and target as its release lines, so the probe's line is the later
+/// line that bounds "exactly one release" (a stale RegisterMeeting buffered
+/// across the freeze re-creating the meeting would make the probe answer
+/// held instead).
 ///
 /// CARRIER-AGNOSTIC (media-handler ruling): the release may ride the first
 /// heartbeat's RELEASED verdict or MC's EndMeeting(HEARTBEAT_TIMEOUT), if that
-/// call was still buffered across the freeze. Both are trigger
-/// heartbeat_timeout. The carrier is logged, not asserted. MH no longer
-/// holding the meeting is asserted directly (`mh_media_registered_meetings`
-/// on that pod back to its baseline). The `clients` label and
+/// call was still buffered across the freeze. Both release as
+/// heartbeat_timeout; the carrier is not asserted. The `clients` label and
 /// HANDLER_RELEASED closes are NOT pinned here: the clients' QUIC sessions
 /// idle out at N during the freeze. Where each property IS pinned:
 /// - MH sends NO `Disconnected` on a release and closes its sessions with
@@ -395,8 +400,9 @@ async fn mc_b2_zombie_is_removed_while_frozen_and_released_on_resume() {
 async fn zombie_leg(pool: Arc<MhPool>, prom_url: &str) {
     let prom = PrometheusClient::new(prom_url);
     let cluster = connected_cluster().await;
-    // The leg ends through the Loki-proved meeting end: fail now without Loki.
-    require_loki(&cluster).await;
+    // The leg's evidence is Loki lines: fail now without Loki.
+    let loki = require_loki(&cluster).await;
+    let since_ns = since_now_ns();
     let auth = AuthClient::new(&cluster.ac_base_url);
     let gc = GcClient::new(&cluster.gc_base_url);
     let n = mc_heartbeat_deadline(&prom).await;
@@ -404,93 +410,71 @@ async fn zombie_leg(pool: Arc<MhPool>, prom_url: &str) {
 
     let slot = pool.up_scraped(&prom).await;
     let owned = slot.address.clone();
-    let pod_ip = slot.pod_ip.clone();
+    let owned_pod = slot.pod.clone();
+    let owned_id = live_handler_id(&owned_pod).await;
+    // A config-published gauge (MH's own owner-silence timeout), read from
+    // the owned pod: a config echo, never a counter.
     let owner_silence = Duration::from_secs_f64(
-        pinned(
+        poll_until_pinned_instance(
             &prom,
             MH_OWNER_SILENCE_TIMEOUT_GAUGE,
-            &pod_ip,
+            &slot.pod_ip,
+            PINNED_METRIC_BOUND,
+            POLL,
             "ZOMBIE PRECONDITION (owner-silence-gauge)",
+            "present (published at start)",
+            |_| true,
         )
         .await,
     );
-    // The owned MH is fresh, a placement miss never lands on it, and the
-    // scaffold started with no live MC meeting, so its registered-meeting
-    // gauge moves only for the meeting under test (re-asserted before the
-    // freeze).
-    let registered_before = pinned(
-        &prom,
-        MH_REGISTERED_MEETINGS,
-        &pod_ip,
-        "ZOMBIE (registered-baseline)",
-    )
-    .await;
     let attempts = live_placement_attempts(&pool).await;
 
     let (mut z, meeting) =
         place_on_owned(&auth, &gc, "MC-B2 zombie", 1, "Z", &owned, None, attempts).await;
-    poll_until_pinned_instance(
-        &prom,
-        MH_REGISTERED_MEETINGS,
-        &pod_ip,
-        PINNED_METRIC_BOUND,
-        POLL,
-        "ZOMBIE (registered-on-owned)",
-        "the meeting registered on the owned MH (baseline + 1)",
-        |v| (v - registered_before - 1.0).abs() < f64::EPSILON,
-    )
-    .await;
     eprintln!(
         "40/zombie: meeting placed on run-owned slot {} ({owned}) after {} of {attempts} attempts",
         slot.slot, meeting.attempts
     );
-    // Baselines: MH's per-pod releases (the process survives the freeze, so
-    // its counters do not reset) and MC's declarations.
-    let released_before =
-        pinned(&prom, MH_RELEASES_HT, &pod_ip, "ZOMBIE (releases-presence)").await;
-    let silence_before = pinned(
-        &prom,
-        MH_RELEASES_OWNER_SILENCE,
-        &pod_ip,
-        "ZOMBIE (releases-presence)",
-    )
-    .await;
-    let verdicts_before = pinned(
-        &prom,
-        MH_RELEASED_VERDICTS,
-        &pod_ip,
-        "ZOMBIE (verdicts-presence)",
-    )
-    .await;
-    let declarations_before = settled_baseline(
-        &prom,
-        MC_DECLARATIONS_HT,
-        BASELINE_SETTLE_BOUND,
-        "the heartbeat_timeout declaration under test",
-    )
-    .await;
+    let meeting_id = z.gc.meeting_id;
+    let owner_mc = z.gc.mc_assignment.mc_id.clone();
+    let meeting_logs = MeetingScope {
+        cluster: &cluster,
+        loki: loki.clone(),
+        meeting_id,
+        since_ns,
+    };
+    // MH's own lines about THIS meeting, from the owned pod only (they name
+    // the meeting, not the handler).
+    let owned_mh_logs = meeting_logs.on_pod(&owned_pod);
 
-    // EXCLUSIVITY, re-read just before the freeze: the owned MH holds exactly
-    // the meeting under test. The poll above passes on the FIRST meeting to
-    // land; a foreign one (an orphaned MC meeting given this MH as a
-    // replacement) would otherwise surface later as "released twice".
-    let registered_now = pinned(
-        &prom,
-        MH_REGISTERED_MEETINGS,
-        &pod_ip,
-        "ZOMBIE (registered-exclusive)",
-    )
-    .await;
-    #[expect(
-        clippy::float_cmp,
-        reason = "gauge values of small integers are exact in f64"
-    )]
-    let exclusive = registered_now == registered_before + 1.0;
-    assert!(
-        exclusive,
-        "ZOMBIE PRECONDITION (foreign-mh-activity): the owned MH holds {registered_now} \
-         meetings, expected exactly the one under test (baseline {registered_before} + 1); \
-         another meeting was placed on it (e.g. an orphaned MC meeting given it as a replacement)"
+    // HELD, per entity: the owned MH answers for THIS meeting id. Z's set
+    // names it with a dial token, and MC registers a meeting on a handler
+    // before it mints a token for it, so the answer is immediate. The forward
+    // is opened now, while every MH is Ready, and kept across the freeze.
+    let probe_token = mh_grpc::mc_service_token(&cluster.ac_base_url).await;
+    let owned_handler = mh_grpc::handlers()
+        .await
+        .into_iter()
+        .find(|h| h.name == owned_pod)
+        .unwrap_or_else(|| panic!("ZOMBIE PRECONDITION: no live MH pod named {owned_pod}"));
+    let held = |when: &'static str| {
+        let (token, id, mc) = (
+            probe_token.clone(),
+            meeting_id.to_string(),
+            owner_mc.clone(),
+        );
+        let handler = &owned_handler;
+        async move {
+            let answer = mh_grpc::holding(&token, handler, &id, &mc).await;
+            eprintln!("40/zombie: {when}: the owned MH answers {answer:?} for the meeting");
+            answer
+        }
+    };
+    assert_eq!(
+        held("before the freeze").await,
+        Holding::Held,
+        "ZOMBIE (registered-on-owned): the owned MH must hold the meeting under test before \
+         it is frozen"
     );
 
     // FREEZE. From here a panic drops the guard, which sends a best-effort
@@ -534,88 +518,85 @@ async fn zombie_leg(pool: Arc<MhPool>, prom_url: &str) {
 
     // RESUME: same incarnation (asserted by the guard), re-scraped.
     let slot = frozen.resume(&prom).await;
-
-    rose(
-        &prom,
-        MC_DECLARATIONS_HT,
-        &declarations_before,
-        "ZOMBIE (declaration-counted)",
-    )
-    .await;
-
-    // RELEASED, on THIS pod: exactly one heartbeat_timeout release.
-    let released_after = poll_until_pinned_instance(
-        &prom,
-        MH_RELEASES_HT,
-        &slot.pod_ip,
-        PINNED_METRIC_BOUND,
-        POLL,
-        "ZOMBIE (released-on-resume)",
-        "one more heartbeat_timeout release",
-        |v| v > released_before,
-    )
-    .await;
-    #[expect(
-        clippy::float_cmp,
-        reason = "counter values of small integers are exact in f64"
-    )]
-    let exactly_one = released_after - released_before == 1.0;
-    assert!(
-        exactly_one,
-        "ZOMBIE (released-once): the resumed MH must release the meeting exactly once as \
-         heartbeat_timeout: before {released_before}, after {released_after}"
+    assert_eq!(
+        slot.pod, owned_pod,
+        "ZOMBIE: the resumed MH is the same pod"
     );
-    let silence_after = pinned(
-        &prom,
-        MH_RELEASES_OWNER_SILENCE,
-        &slot.pod_ip,
-        "ZOMBIE (releases-presence)",
+
+    // MC's own record for THIS meeting: it removed the frozen handler,
+    // declared by heartbeat timeout.
+    await_removed(
+        "ZOMBIE",
+        &meeting_logs,
+        &owned_id,
+        TRIGGER_HEARTBEAT_TIMEOUT,
     )
     .await;
-    #[expect(
-        clippy::float_cmp,
-        reason = "counter values of small integers are exact in f64"
-    )]
-    let silence_unchanged = silence_after == silence_before;
-    assert!(
-        silence_unchanged,
-        "ZOMBIE (not-owner-silence): the release must be MC's, never MH's own owner-silence \
-         clock: before {silence_before}, after {silence_after}"
-    );
-    // MH stopped serving the meeting: its registration is gone, and stays
+
+    // RELEASED, by the resumed MH, for THIS meeting, as heartbeat_timeout.
+    // MH's first heartbeat after the resume is answered RELEASED (or MC's
+    // buffered EndMeeting lands first): one heartbeat interval, then ingest.
+    let release_kind = |e: &env_tests::fixtures::loki::Entry| {
+        e.field("release_kind") == Some(MH_RELEASE_KIND_HEARTBEAT_TIMEOUT)
+    };
+    owned_mh_logs
+        .await_entry(
+            MH_MEETING_RELEASED,
+            interval + log_ingest(),
+            LOG_POLL,
+            "ZOMBIE (released-on-resume)",
+            |es| es.iter().position(release_kind),
+        )
+        .await;
+
+    // NOT HELD, per entity: MH stopped serving the meeting, and it stayed
     // gone (a stale RegisterMeeting buffered across the freeze would have
-    // re-created it after the release).
-    poll_until_pinned_instance(
-        &prom,
-        MH_REGISTERED_MEETINGS,
-        &slot.pod_ip,
-        PINNED_METRIC_BOUND,
-        POLL,
-        "ZOMBIE (no-longer-held)",
-        "back to the pre-placement baseline",
-        |v| (v - registered_before).abs() < f64::EPSILON,
-    )
-    .await;
-    let verdicts_after = pinned(
-        &prom,
-        MH_RELEASED_VERDICTS,
-        &slot.pod_ip,
-        "ZOMBIE (verdicts-presence)",
-    )
-    .await;
-    eprintln!(
-        "40/zombie: release carrier = {} (released verdicts {verdicts_before} -> \
-         {verdicts_after})",
-        if verdicts_after > verdicts_before {
-            "RELEASED heartbeat verdict"
-        } else {
-            "buffered EndMeeting(HEARTBEAT_TIMEOUT)"
-        }
+    // re-created it after the release, and the probe would answer Held).
+    assert_eq!(
+        held("after the release").await,
+        Holding::NotHeld,
+        "ZOMBIE (no-longer-held): the resumed MH still holds the meeting after releasing it"
     );
-    // MC-C acquires a replacement for the one-handler meeting here too; this
-    // leg pins nothing about set size (only that the zombie left it). End the
-    // meeting INSIDE the leg (module doc).
+    // The probe's own line on the owned pod — same file, level and target as
+    // the release lines, and written after them — is the control for the
+    // absence read below.
+    let probe_mc = mh_grpc::not_the_owner(&owner_mc);
+    owned_mh_logs
+        .await_entry(
+            MH_END_MEETING_NOT_HELD,
+            log_ingest(),
+            LOG_POLL,
+            "ZOMBIE (probe-line-not-logged)",
+            |es| {
+                es.iter()
+                    .position(|e| e.field("caller_mc_id") == Some(probe_mc.as_str()))
+            },
+        )
+        .await;
+    // EXACTLY ONE release of THIS meeting by the owned MH, and it is the
+    // heartbeat_timeout one: so none as owner_silence (MH's own clock), and
+    // no second release.
+    let releases = owned_mh_logs.entries(MH_MEETING_RELEASED).await;
+    assert!(
+        releases.len() == 1 && releases.iter().all(release_kind),
+        "ZOMBIE (released-once): the resumed MH must release the meeting exactly once, as \
+         {MH_RELEASE_KIND_HEARTBEAT_TIMEOUT} (never on its own owner-silence clock): {:?}",
+        fields_of(&releases)
+    );
+
+    // MC-C acquires a replacement for the meeting here too; this leg pins
+    // nothing about set size (only that the zombie left it). End the meeting
+    // INSIDE the leg (module doc).
     leave_and_await_ended("ZOMBIE END", &cluster, &prom, vec![z], meeting.missed).await;
+    // ABSENCE, after the meeting-end proof (later lines of the same MC pod):
+    // MC removed the zombie from THIS meeting exactly once.
+    let removals = meeting_logs.entries(MC_HANDLER_REMOVED).await;
+    assert_eq!(
+        with_field(&removals, "handler_id", &owned_id).len(),
+        1,
+        "ZOMBIE (removed-once): MC must remove the zombie from the meeting exactly once: {:?}",
+        fields_of(&removals)
+    );
     assert_addresses_unique().await;
 }
 

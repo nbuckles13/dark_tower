@@ -1018,6 +1018,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tonic",
+ "tonic-prost",
  "tracing",
  "uuid",
  "wtransport",

@@ -15,8 +15,10 @@
 //! 4. `test_mh_connect_increments_mc_notification_metric_connected` —
 //!    Prometheus `mc_mh_notifications_received_total{event_type="connected"}`
 //!    delta ≥ 1 after a successful MH connect.
-//! 5. `test_mh_disconnect_increments_mc_notification_metric_disconnected` —
-//!    same counter with `event_type="disconnected"` after clean close.
+//! 5. `test_mh_disconnect_is_notified_to_mc_for_this_meeting` — after a clean
+//!    close, MC's own `Participant disconnected from MH` line for THIS
+//!    meeting id and participant (Loki, `fixtures::loki::MC_MH_DISCONNECTED`;
+//!    no counter: `mc_mh_notifications_received_total` is process-wide).
 //! 6. (Retired at story 4 MH-1.) The provisional-accept / RegisterMeeting
 //!    timeout path it described is deleted (ADR-0039 §3): a dial for a meeting
 //!    MH holds no key for is DECLINED at accept, covered live by
@@ -517,6 +519,9 @@ fn any_registered_mh(
 /// hold `jwt`/`handler_url` without holding the session. (`#[must_use]` would not
 /// do it: `let _ = …` both drops immediately AND silences the warning.)
 struct RegisteredMeeting {
+    /// The meeting's id (GC's join answer): the scope of meeting-scoped log
+    /// evidence.
+    meeting_id: uuid::Uuid,
     /// This member's `media_dial` token for `handler_url` (what MH admits on,
     /// ADR-0039 §5). A bearer credential: never in a panic or assert message.
     dial_token: String,
@@ -554,6 +559,7 @@ async fn join_with_registered_mh(
 
     let (handler_url, dial_token) = any_registered_mh(&join_response);
     RegisteredMeeting {
+        meeting_id: gc_join.meeting_id,
         dial_token,
         handler_url,
         _mc_session: session,
@@ -778,39 +784,44 @@ async fn test_mh_connect_increments_mc_notification_metric_connected() {
 }
 
 /// Test: After a client cleanly disconnects a WebTransport session from MH,
-/// MC observes `mc_mh_notifications_received_total{event_type="disconnected"}`
-/// increment via Prometheus.
+/// MC received MH's `NotifyParticipantDisconnected` for THAT participant of
+/// THAT meeting (R-17): MC's own `Participant disconnected from MH` line,
+/// scoped to the test's meeting id and matched on the test's own user id (the
+/// token `sub` MH names the participant by).
 ///
-/// Validates MH→MC `NotifyParticipantDisconnected` (R-17). Same delta shape
-/// as the connected test.
+/// Per-entity evidence only. The process-wide
+/// `mc_mh_notifications_received_total{event_type="disconnected"}` is not
+/// read: it rises for any meeting's disconnect. That the notification is
+/// COUNTED is proven in-process
+/// (`crates/mc-service/tests/media_coordination_integration.rs`).
 ///
 /// On-call: if this fails, the MH connection-handler cleanup path
-/// (`crates/mh-service/src/webtransport/connection.rs:347-377`) may not be
-/// reached — check MH logs for "Connection closed and cleaned up".
+/// (`crates/mh-service/src/webtransport/connection.rs`) may not be reached —
+/// check MH logs for "Connection closed and cleaned up" — or MH -> MC gRPC is
+/// failing (network policy egress :50052, MH's AC token).
 #[tokio::test]
 #[serial_test::serial(mh_notifications)]
-async fn test_mh_disconnect_increments_mc_notification_metric_disconnected() {
+async fn test_mh_disconnect_is_notified_to_mc_for_this_meeting() {
     let cluster = cluster().await;
-    let prom = PrometheusClient::new(&cluster.prometheus_base_url);
+    // The evidence is MC's log line: fail now without Loki.
+    let loki_url = loki::require_loki(cluster).await;
+    let since_ns = loki::since_now_ns();
 
     let auth_client = AuthClient::new(&cluster.ac_base_url);
-    let (user_token, display_name) = auth_client
-        .register_owned_user("MH MC-Metric Disconnect User")
-        .await
-        .token_and_name();
-
-    // Cross-test stabilization: the predecessor test under the same
-    // `#[serial(mh_notifications)]` group may have produced a disconnect
-    // signal that is still in flight to Prometheus. If we snapshot baseline
-    // before that signal lands, the eventual loop below would falsely succeed
-    // on the leftover bump. Wait for the counter to settle before snapshotting.
-    let baseline = wait_for_notification_counter_stable(&prom, "disconnected").await;
+    let user = auth_client
+        .register_owned_user("MH MC Disconnect User")
+        .await;
+    // What MH names the participant by in its notification, and so what MC
+    // logs as `participant_id`: the verified token's `sub`, i.e. this test's
+    // own user id (not the per-join id of MC's `JoinResponse`).
+    let notified_as = user.user_id.to_string();
+    let (user_token, display_name) = user.token_and_name();
 
     let meeting = join_with_registered_mh(
         cluster,
         &user_token,
         &display_name,
-        "MH Disconnect Metric Test Meeting",
+        "MH Disconnect Notification Test Meeting",
     )
     .await;
     // Held for the whole test: `meeting` owns the MC session keeping it alive.
@@ -821,13 +832,33 @@ async fn test_mh_disconnect_increments_mc_notification_metric_disconnected() {
 
     // Clean close: finish the send stream (produces Ok(None) on the server's
     // recv) and drop the connection. Matches the `ClientClosed` branch in
-    // `crates/mh-service/src/webtransport/connection.rs:325`.
+    // `crates/mh-service/src/webtransport/connection.rs`.
     send.finish()
         .await
         .expect("client send.finish() should succeed");
     drop(conn);
 
-    assert_notification_counter_increases_past(&prom, "disconnected", &baseline).await;
+    // MC's own record, for THIS meeting and THIS participant. The chain is
+    // MH's fire-and-forget notify task -> gRPC -> MC's handler -> log ingest;
+    // the bound is the shared log-ingest ceiling (failure-only).
+    let scope = loki::MeetingScope {
+        cluster,
+        loki: loki_url,
+        meeting_id: meeting.meeting_id,
+        since_ns,
+    };
+    scope
+        .await_entry(
+            loki::MC_MH_DISCONNECTED,
+            env_tests::eventual::ConsistencyCategory::LogAggregation.timeout(),
+            Duration::from_secs(1),
+            "mh-disconnect-not-notified",
+            |es| {
+                es.iter()
+                    .position(|e| e.field("participant_id") == Some(notified_as.as_str()))
+            },
+        )
+        .await;
 }
 
 // ============================================================================

@@ -12,45 +12,36 @@ use std::time::Duration;
 use proto_gen::dark_tower::signaling::v1::StreamAssignments;
 
 use crate::cluster::ClusterConnection;
+use crate::eventual::ConsistencyCategory;
+use crate::fixtures::loki::{
+    Entry, LogLine, MeetingScope, Scope, Token, GC_MH_REPLACEMENT_REQUESTED, MC_HANDLER_REGISTERED,
+    MC_HANDLER_REMOVED,
+};
 use crate::fixtures::mc_session::MhSession;
 use crate::fixtures::media::{assert_relayed_on_slot, bind_until_received};
-use crate::fixtures::metrics::{
-    format_instance_map, poll_until_any_instance_above, poll_until_pinned_instance,
-    InstanceCounters, PINNED_METRIC_BOUND,
-};
+use crate::fixtures::metrics::{poll_until_pinned_instance, PINNED_METRIC_BOUND};
 use crate::fixtures::participant::{reach, slots_of, HandlerSetView, Participant, AUDIO};
 use crate::fixtures::PrometheusClient;
 
-/// Shared poll interval for the metric polls below (a cadence, not a bound).
+/// Shared poll interval for the config-gauge reads (a cadence, not a bound).
 pub const POLL: Duration = Duration::from_secs(2);
+
+/// How often a leg re-reads Loki for a line it awaits (a cadence).
+pub const LOG_POLL: Duration = Duration::from_secs(1);
+
+/// The failure-only ceiling of every Loki await in the legs: the log-ingest
+/// bound. Every awaited line was already WRITTEN when the leg asks for it
+/// (the leg first observed its effect on a participant's own session), so
+/// only ingestion is waited for.
+#[must_use]
+pub fn log_ingest() -> Duration {
+    ConsistencyCategory::LogAggregation.timeout()
+}
 
 /// Per-sender payload markers (A, B).
 pub const MARK: [u8; 2] = [0xA1, 0xB1];
 /// Receive-slot ids A and B declare (non-ordinal, one > 255).
 pub const SLOT: [u32; 2] = [311, 7];
-
-pub const MC_DECLARATIONS_HT: &str =
-    r#"sum by (instance) (mc_media_handler_declarations_total{trigger="heartbeat_timeout"})"#;
-// Story 4 MC-E: the required loss metric, summed over `reported`. Read only
-// by the planned-transfer leg, as "did not move" (a planned transfer never
-// observes loss).
-pub const MC_LOSS_CLIENTS: &str = "sum by (instance) (mc_media_handler_loss_clients_total)";
-pub const GC_SUPERSEDED_BOTH: &str =
-    r#"sum by (instance) (gc_mh_registrations_total{outcome="superseded",match="both"})"#;
-pub const GC_UNKNOWN_HANDLER: &str =
-    r#"sum by (instance) (gc_mh_load_reports_total{outcome="unknown_handler"})"#;
-pub const MH_RELEASES_HT: &str =
-    r#"sum by (instance) (mh_media_handler_releases_total{trigger="heartbeat_timeout"})"#;
-pub const MH_RELEASES_OWNER_SILENCE: &str =
-    r#"sum by (instance) (mh_media_handler_releases_total{trigger="owner_silence"})"#;
-pub const MH_RELEASED_VERDICTS: &str =
-    r#"sum by (instance) (mh_mc_heartbeat_verdicts_total{outcome="released"})"#;
-pub const MH_REGISTERED_MEETINGS: &str = "sum by (instance) (mh_media_registered_meetings)";
-pub const MC_MIGRATIONS_COMPLETED_HT: &str = r#"sum by (instance) (mc_media_handler_migrations_total{trigger="heartbeat_timeout",outcome="completed"})"#;
-// Summed over gc_view (never pinned: GC's view of the killed MH is healthy or
-// stale depending on timing) and trigger.
-pub const GC_REPLACEMENTS_GRANTED: &str =
-    r#"sum by (instance) (gc_mh_replacement_requests_total{outcome="granted"})"#;
 
 pub async fn connected_cluster() -> ClusterConnection {
     let cluster = ClusterConnection::new()
@@ -61,9 +52,17 @@ pub async fn connected_cluster() -> ClusterConnection {
     cluster
 }
 
+/// The owned MH's registered-meetings gauge. NOT read by the resilience legs
+/// any more (they ask the MH about their own meeting, `mh_grpc::holding`);
+/// its one remaining reader is `tests/28_mh_egress_admission.rs`, whose
+/// conversion is tracked separately. Delete it with that reader.
+pub const MH_REGISTERED_MEETINGS: &str = "sum by (instance) (mh_media_registered_meetings)";
+
 /// The pinned value of `promql` on the pod at `pod_ip`, waiting only for the
 /// series to be scraped. Every series read this way is zero-initialised at
-/// process start, so ABSENCE is a presence failure, never a zero.
+/// process start, so ABSENCE is a presence failure, never a zero. NOT used by
+/// the resilience legs any more; its one remaining caller is
+/// `tests/28_mh_egress_admission.rs` (see [`MH_REGISTERED_MEETINGS`]).
 pub async fn pinned(prom: &PrometheusClient, promql: &str, pod_ip: &str, phase: &str) -> f64 {
     poll_until_pinned_instance(
         prom,
@@ -78,50 +77,153 @@ pub async fn pinned(prom: &PrometheusClient, promql: &str, pod_ip: &str, phase: 
     .await
 }
 
-/// Wait for `promql` to rise above `baseline` on some instance.
-pub async fn rose(prom: &PrometheusClient, promql: &str, baseline: &InstanceCounters, phase: &str) {
-    let phase = phase.to_string();
-    let q = promql.to_string();
-    poll_until_any_instance_above(prom, promql, baseline, PINNED_METRIC_BOUND, POLL, |now| {
-        format!(
-            "{phase}: `{q}` did not rise within {PINNED_METRIC_BOUND:?}: before {}, now {}",
-            format_instance_map(baseline),
-            format_instance_map(now)
-        )
-    })
-    .await;
-}
-
-/// A fleet-wide counter did NOT move from its settled `before`. Sound only
-/// under the module's serialization. Presence first: every series read here is
-/// zero-initialised at process start, so an empty `before` is a presence
-/// failure, never a vacuous "unchanged".
-pub async fn unchanged(
-    prom: &PrometheusClient,
-    promql: &str,
-    before: &InstanceCounters,
+/// The handler id of the member THIS meeting's participants see as
+/// `handler_ref`, from MC's own line for the meeting
+/// ([`MC_HANDLER_REGISTERED`]: the member went Active under that ref). THE
+/// way a leg learns the id of a handler it does not own (a BASELINE MH): a
+/// per-meeting source held in Loki, so it does not depend on the pod's
+/// startup line surviving kubelet's log rotation on a long-lived pod
+/// (ADR-0038), as `mh_address::live_handler_id` does. MC registers a meeting
+/// on a handler before any set names it, so for a ref a participant already
+/// holds the line is written: only ingestion is awaited.
+///
+/// # Panics
+/// `{phase} (handler-id-not-logged)` at the ingest bound;
+/// `{phase} (handler-ref-ambiguous)` if the meeting's lines give one ref two
+/// ids (a ref names one member incarnation for the meeting's life).
+pub async fn handler_id_of_ref(
     phase: &str,
-) {
-    assert!(
-        !before.is_empty(),
-        "{phase}: `{promql}` had no series before the leg (zero-initialised at start): a \
-         presence failure, not a pass"
-    );
-    let now = prom.instance_counter_map(promql).await;
-    #[expect(
-        clippy::float_cmp,
-        reason = "counter values of small integers are exact in f64"
-    )]
-    let moved: Vec<&String> = now
+    meeting: &MeetingScope<'_>,
+    handler_ref: u32,
+) -> String {
+    let of_ref = move |e: &Entry| e.field_u64("handler_ref") == Some(u64::from(handler_ref));
+    meeting
+        .await_entry(
+            MC_HANDLER_REGISTERED,
+            log_ingest(),
+            LOG_POLL,
+            &format!("{phase} (handler-id-not-logged)"),
+            |es| es.iter().position(of_ref),
+        )
+        .await;
+    let all = meeting.entries(MC_HANDLER_REGISTERED).await;
+    let ids: std::collections::BTreeSet<String> = all
         .iter()
-        .filter(|(k, v)| before.get(*k).map_or(**v != 0.0, |b| b != *v))
-        .map(|(k, _)| k)
+        .filter(|e| of_ref(e))
+        .filter_map(|e| e.field("handler_id"))
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
         .collect();
     assert!(
-        moved.is_empty(),
-        "{phase}: `{promql}` moved on {moved:?}: before {}, now {}",
-        format_instance_map(before),
-        format_instance_map(&now)
+        ids.len() == 1,
+        "{phase} (handler-ref-ambiguous): meeting {} must name exactly one handler id for \
+         handler_ref {handler_ref}, got {ids:?}: {:?}",
+        meeting.meeting_id,
+        fields_of(&all)
+    );
+    ids.into_iter().next().expect("one")
+}
+
+/// MC's own record that it removed `handler_id` from THIS meeting
+/// ([`MC_HANDLER_REMOVED`]), declared with `trigger`. Awaited (ingest bound),
+/// then the trigger is asserted: a removal of that handler under any other
+/// trigger fails here, it is not waited past.
+///
+/// # Panics
+/// `{phase} (handler-removal-not-logged)` at the ingest bound;
+/// `{phase} (handler-removal-trigger)` on another trigger.
+pub async fn await_removed(
+    phase: &str,
+    meeting: &MeetingScope<'_>,
+    handler_id: &str,
+    trigger: Token,
+) -> Entry {
+    let removed = meeting
+        .await_entry(
+            MC_HANDLER_REMOVED,
+            log_ingest(),
+            LOG_POLL,
+            &format!("{phase} (handler-removal-not-logged)"),
+            |es| {
+                es.iter()
+                    .position(|e| e.field("handler_id") == Some(handler_id))
+            },
+        )
+        .await;
+    assert!(
+        removed.is("trigger", trigger),
+        "{phase} (handler-removal-trigger): MC removed handler {handler_id} from meeting {} as \
+         {:?}, expected {:?}: {}",
+        meeting.meeting_id,
+        removed.field("trigger"),
+        trigger.value,
+        removed.json
+    );
+    removed
+}
+
+/// GC's own answer to an acquisition REPLACING `replaced` (a handler-scoped
+/// read, [`GC_MH_REPLACEMENT_REQUESTED`]): a line with `trigger` and
+/// `outcome`, awaited at the ingest bound. GC's line names the replaced
+/// handler, never a meeting; the meeting's side of the same answer is MC's
+/// line, which the caller reads from its meeting scope.
+///
+/// # Panics
+/// `{phase} (gc-answer-not-logged)` at the ingest bound.
+pub async fn await_gc_answer(
+    phase: &str,
+    replaced: &Scope<'_>,
+    trigger: Token,
+    outcome: Token,
+) -> Entry {
+    replaced
+        .await_entry(
+            GC_MH_REPLACEMENT_REQUESTED,
+            log_ingest(),
+            LOG_POLL,
+            &format!("{phase} (gc-answer-not-logged)"),
+            |es| {
+                es.iter()
+                    .position(|e| e.is("trigger", trigger) && e.is("outcome", outcome))
+            },
+        )
+        .await
+}
+
+/// Every entry of `line` in `entries` whose `field` is `value`.
+#[must_use]
+pub fn with_field<'a>(entries: &'a [Entry], field: &str, value: &str) -> Vec<&'a Entry> {
+    entries
+        .iter()
+        .filter(|e| e.field(field) == Some(value))
+        .collect()
+}
+
+/// The compact form of `entries` a failure prints: each line's `fields`.
+#[must_use]
+pub fn fields_of(entries: &[Entry]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|e| e.json.get("fields").unwrap_or(&e.json).to_string())
+        .collect()
+}
+
+/// AN ABSENCE READ, made only after the caller's positive control (a later
+/// line of the same pod that did arrive, or — for a GC line, which any
+/// replica may write — `gc_fleet::GcLogControl::ingested`; `fixtures::loki`
+/// module doc): `scope` holds NO `line`.
+///
+/// # Panics
+/// `{phase}` with the lines found.
+pub async fn assert_none(phase: &str, scope: &Scope<'_>, line: LogLine) {
+    let found = scope.entries(line).await;
+    assert!(
+        found.is_empty(),
+        "{phase}: {} `{}` line(s) for {}, expected none: {:?}",
+        found.len(),
+        line.message,
+        scope.key,
+        fields_of(&found)
     );
 }
 
