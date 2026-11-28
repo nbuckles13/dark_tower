@@ -23,9 +23,7 @@
 #![cfg(feature = "flows")]
 
 use env_tests::cluster::ClusterConnection;
-use env_tests::fixtures::auth_client::{
-    TokenRequest, UserRegistrationRequest, DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET,
-};
+use env_tests::fixtures::auth_client::{TokenRequest, DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET};
 use env_tests::fixtures::gc_client::{CreateMeetingRequest, GcClient, GcClientError};
 use env_tests::fixtures::mc_session::{self, McSession};
 use env_tests::fixtures::AuthClient;
@@ -39,10 +37,6 @@ use tokio::sync::OnceCell;
 
 /// Shared cluster connection (initialized once, reused across all tests).
 static CLUSTER: OnceCell<ClusterConnection> = OnceCell::const_new();
-
-/// Shared test user token (reduces registration count within rate limit budget).
-/// Tests that only need a valid user JWT reuse this instead of registering their own.
-static SHARED_USER: OnceCell<(String, String)> = OnceCell::const_new();
 
 /// Helper to get a cluster connection, verifying AC + GC are available.
 ///
@@ -67,38 +61,14 @@ async fn cluster() -> &'static ClusterConnection {
         .await
 }
 
-/// Get a shared test user token for GC-level tests.
-///
-/// Returns (access_token, display_name). Registers the user once via AC;
-/// subsequent calls return the cached token. This keeps GC-level registration
-/// count to 1 instead of 5.
-///
-/// The budget is the DEPLOYED limit, not AC's compiled default. The dev cluster
-/// sets `AC_REGISTRATION_RATE_LIMIT_MAX_ATTEMPTS: "100"` /
-/// `AC_REGISTRATION_RATE_LIMIT_WINDOW_MINUTES: "1"`
-/// (`AC_REGISTRATION_RATE_LIMIT_*` in `infra/services/ac-service/config.env`), so the per-IP ceiling here is
-/// 100/minute — not the 5/hour default in `crates/ac-service/src/config.rs:50,57` that
-/// applies only when those keys are absent. The limit is counted in Postgres
-/// (`user_service.rs:80`), so it is the one AC budget that survives a pod rollout;
-/// at 100/minute the whole suite stays far under it.
-async fn shared_user(cluster: &ClusterConnection) -> &'static (String, String) {
-    SHARED_USER
-        .get_or_init(|| async {
-            let auth_client = AuthClient::new(&cluster.ac_base_url);
-            register_test_user(&auth_client, "Join Flow Shared User").await
-        })
+/// A user registered for, and owned by, the calling test (no test here shares
+/// a user; AC's Kind registration limit is 100/minute per IP, far above this
+/// binary's count).
+async fn own_user_token(cluster: &ClusterConnection, display_name: &str) -> String {
+    AuthClient::new(&cluster.ac_base_url)
+        .register_owned_user(display_name)
         .await
-}
-
-/// Register a test user via AC and return the user JWT access token and display name.
-async fn register_test_user(auth_client: &AuthClient, display_name: &str) -> (String, String) {
-    let request = UserRegistrationRequest::unique(display_name);
-    let display = request.display_name.clone();
-    let response = auth_client
-        .register_user(&request)
-        .await
-        .expect("AC should register test user");
-    (response.access_token, display)
+        .token
 }
 
 /// Bound on each MC reply this suite waits for.
@@ -145,7 +115,7 @@ async fn send_join_and_read_response(
 #[tokio::test]
 async fn test_gc_join_returns_meeting_token_and_mc_assignment() {
     let cluster = cluster().await;
-    let (user_token, _) = shared_user(cluster).await;
+    let user_token = &own_user_token(cluster, "Join Flow User 1").await;
     let gc_client = GcClient::new(&cluster.gc_base_url);
 
     // Step 1: Create meeting
@@ -227,7 +197,7 @@ async fn test_gc_join_rejects_unauthenticated() {
 #[tokio::test]
 async fn test_gc_join_returns_404_for_unknown_meeting() {
     let cluster = cluster().await;
-    let (user_token, _) = shared_user(cluster).await;
+    let user_token = &own_user_token(cluster, "Join Flow User 2").await;
     let gc_client = GcClient::new(&cluster.gc_base_url);
 
     let result = gc_client
@@ -257,7 +227,7 @@ async fn test_gc_join_returns_404_for_unknown_meeting() {
 #[tokio::test]
 async fn test_gc_join_rejects_service_token() {
     let cluster = cluster().await;
-    let (user_token, _) = shared_user(cluster).await;
+    let user_token = &own_user_token(cluster, "Join Flow User 3").await;
 
     let auth_client = AuthClient::new(&cluster.ac_base_url);
     let gc_client = GcClient::new(&cluster.gc_base_url);
@@ -298,7 +268,7 @@ async fn test_gc_join_rejects_service_token() {
 #[tokio::test]
 async fn test_gc_guest_join_succeeds_when_allowed() {
     let cluster = cluster().await;
-    let (user_token, _) = shared_user(cluster).await;
+    let user_token = &own_user_token(cluster, "Join Flow User 4").await;
     let gc_client = GcClient::new(&cluster.gc_base_url);
 
     // Create meeting with allow_guests enabled
@@ -340,7 +310,7 @@ async fn test_gc_guest_join_succeeds_when_allowed() {
 #[tokio::test]
 async fn test_gc_guest_join_rejected_when_disabled() {
     let cluster = cluster().await;
-    let (user_token, _) = shared_user(cluster).await;
+    let user_token = &own_user_token(cluster, "Join Flow User 5").await;
     let gc_client = GcClient::new(&cluster.gc_base_url);
 
     // Create meeting with default settings (allow_guests=false)
@@ -432,8 +402,10 @@ async fn test_mc_webtransport_connect_and_join() {
     let gc_client = GcClient::new(&cluster.gc_base_url);
 
     // Step 1: Register user, create meeting, join via GC
-    let (user_token, display_name) =
-        register_test_user(&auth_client, "WebTransport Join User").await;
+    let (user_token, display_name) = auth_client
+        .register_owned_user("WebTransport Join User")
+        .await
+        .token_and_name();
 
     // (5) Baseline: exactly one AC request so far — the registration above.
     assert_eq!(
@@ -525,7 +497,10 @@ async fn test_mc_rejects_invalid_meeting_token() {
     let gc_client = GcClient::new(&cluster.gc_base_url);
 
     // Step 1: Register user, create meeting, join via GC to get a real token
-    let (user_token, _display_name) = register_test_user(&auth_client, "Rejection Test User").await;
+    let (user_token, _display_name) = auth_client
+        .register_owned_user("Rejection Test User")
+        .await
+        .token_and_name();
 
     let create_request = CreateMeetingRequest::new("Rejection Test Meeting");
     let created = gc_client
@@ -633,8 +608,14 @@ async fn test_second_participant_receives_join_notification() {
     let gc_client = GcClient::new(&cluster.gc_base_url);
 
     // Step 1: Register two users
-    let (user1_token, user1_name) = register_test_user(&auth_client, "Bridge Test User 1").await;
-    let (user2_token, user2_name) = register_test_user(&auth_client, "Bridge Test User 2").await;
+    let (user1_token, user1_name) = auth_client
+        .register_owned_user("Bridge Test User 1")
+        .await
+        .token_and_name();
+    let (user2_token, user2_name) = auth_client
+        .register_owned_user("Bridge Test User 2")
+        .await
+        .token_and_name();
 
     // Step 2: User 1 creates a meeting
     let create_request = CreateMeetingRequest::new("Bridge Notification Test");

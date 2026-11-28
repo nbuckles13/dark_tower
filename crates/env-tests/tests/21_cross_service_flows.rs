@@ -20,9 +20,7 @@
 #![cfg(feature = "flows")]
 
 use env_tests::cluster::ClusterConnection;
-use env_tests::fixtures::auth_client::{
-    TokenRequest, UserRegistrationRequest, DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET,
-};
+use env_tests::fixtures::auth_client::{TokenRequest, DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET};
 use env_tests::fixtures::gc_client::{GcClient, GuestTokenRequest, UpdateMeetingSettingsRequest};
 use env_tests::fixtures::AuthClient;
 
@@ -219,18 +217,11 @@ async fn test_meeting_join_returns_404_for_unknown_meeting() {
     let gc_client = GcClient::new(&cluster.gc_base_url);
 
     // Register a user to get a user token (join requires UserClaims, not service Claims)
-    let request = UserRegistrationRequest::unique("Join 404 Test User");
-    let reg_response = auth_client
-        .register_user(&request)
-        .await
-        .expect("AC should register test user");
+    let user = auth_client.register_owned_user("Join 404 Test User").await;
 
     // Try to join non-existent meeting
     let result = gc_client
-        .raw_join_meeting(
-            "nonexistent-meeting-code-12345",
-            Some(&reg_response.access_token),
-        )
+        .raw_join_meeting("nonexistent-meeting-code-12345", Some(&user.token))
         .await;
 
     match result {
@@ -383,21 +374,15 @@ async fn test_meeting_settings_returns_404_for_unknown_meeting() {
     let gc_client = GcClient::new(&cluster.gc_base_url);
 
     // Register a user to get a user token (settings requires UserClaims, not service Claims)
-    let reg_request = UserRegistrationRequest::unique("Settings 404 Test User");
-    let reg_response = auth_client
-        .register_user(&reg_request)
-        .await
-        .expect("AC should register test user");
+    let user = auth_client
+        .register_owned_user("Settings 404 Test User")
+        .await;
 
     let request = UpdateMeetingSettingsRequest::with_allow_guests(true);
 
     // Try to update non-existent meeting
     let result = gc_client
-        .raw_update_settings(
-            uuid::Uuid::nil(),
-            Some(&reg_response.access_token),
-            &request,
-        )
+        .raw_update_settings(uuid::Uuid::nil(), Some(&user.token), &request)
         .await;
 
     match result {

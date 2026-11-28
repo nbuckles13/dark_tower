@@ -633,44 +633,21 @@ const TRIAGE_COLLECTOR_LOG_NO_GC_SPANS: &str = "collector-log-has-no-gc-spans";
 const CONTINUITY_SERVICES: &[&str] =
     &["global-controller", "meeting-controller", "auth-controller"];
 
-/// The OTLP test user: its access token and the registration password this
-/// file actually sent to AC (a secret value the leak scan checks for).
-struct OtlpUser {
-    token: String,
-    password: String,
-}
-
-static OTLP_USER: tokio::sync::OnceCell<OtlpUser> = tokio::sync::OnceCell::const_new();
-
-/// One registered user shared by this file's OTLP tests (one registration).
-async fn otlp_user(cluster: &ClusterConnection) -> &'static OtlpUser {
-    OTLP_USER
-        .get_or_init(|| async {
-            let auth = env_tests::fixtures::AuthClient::new(&cluster.ac_base_url);
-            let request = env_tests::fixtures::auth_client::UserRegistrationRequest::unique(
-                "OTLP Export User",
-            );
-            let token = auth
-                .register_user(&request)
-                .await
-                .expect("AC should register the OTLP test user")
-                .access_token;
-            OtlpUser {
-                token,
-                password: request.password,
-            }
-        })
+/// A user registered for, and owned by, the calling OTLP test.
+async fn own_otlp_user(cluster: &ClusterConnection) -> env_tests::fixtures::auth_client::OwnedUser {
+    env_tests::fixtures::AuthClient::new(&cluster.ac_base_url)
+        .register_owned_user("OTLP Export User")
         .await
-}
-
-async fn otlp_user_token(cluster: &ClusterConnection) -> &'static String {
-    &otlp_user(cluster).await.token
 }
 
 /// Create a fresh meeting and join it through GC, optionally carrying a W3C
 /// `traceparent`. A fresh meeting forces GC's MC-assignment gRPC call.
-async fn join_fresh_meeting(cluster: &ClusterConnection, traceparent: Option<&str>) {
-    let token = otlp_user_token(cluster).await;
+async fn join_fresh_meeting(
+    cluster: &ClusterConnection,
+    user: &env_tests::fixtures::auth_client::OwnedUser,
+    traceparent: Option<&str>,
+) {
+    let token = &user.token;
     let gc = env_tests::fixtures::GcClient::new(&cluster.gc_base_url);
     let created = gc
         .create_meeting(
@@ -725,7 +702,8 @@ async fn otlp_spans_reach_the_collector_and_none_are_refused() {
     // absent instance reads as 0 in the comparison below.
     let refused_baseline = prom.instance_counter_map(&refused).await;
 
-    join_fresh_meeting(cluster, None).await;
+    let user = own_otlp_user(cluster).await;
+    join_fresh_meeting(cluster, &user, None).await;
 
     poll_until_any_instance_above(
         &prom,
@@ -792,7 +770,8 @@ async fn inbound_trace_context_continues_across_gc_mc_and_ac() {
         .collect();
     let traceparent = format!("00-{trace_id}-{parent_span_id}-01");
 
-    join_fresh_meeting(cluster, Some(&traceparent)).await;
+    let user = own_otlp_user(cluster).await;
+    join_fresh_meeting(cluster, &user, Some(&traceparent)).await;
 
     let mut last_found = std::collections::BTreeSet::new();
     let mut saw_gc = false;
@@ -827,9 +806,9 @@ async fn inbound_trace_context_continues_across_gc_mc_and_ac() {
     assert_collector_log_has_no_secrets(
         &last_log,
         &trace_id,
-        otlp_user_token(cluster).await,
-        // The OTLP user's registration password: a secret this file actually
-        // sent to AC inside the scanned window.
-        &[otlp_user(cluster).await.password.as_str()],
+        &user.token,
+        // This test's own user's registration password: a secret this test
+        // actually sent to AC inside the scanned window.
+        &[user.password.as_str()],
     );
 }

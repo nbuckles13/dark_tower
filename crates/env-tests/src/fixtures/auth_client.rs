@@ -393,6 +393,69 @@ impl AuthClient {
     }
 }
 
+/// A user ONE test registered for itself and owns for its lifetime.
+///
+/// The suite's ownership rule (README, "Ownership rule: a test uses resources
+/// it owns and can uniquely identify"): a test
+/// never borrows another test's user. A shared user couples tests through
+/// every per-user budget and counter (GC's per-`sub` rate limit, auth events),
+/// which is why this type has no process-wide cache.
+pub struct OwnedUser {
+    pub user_id: Uuid,
+    pub email: String,
+    pub display_name: String,
+    /// The user's access token. A bearer credential: never print it.
+    pub token: String,
+    /// The registration password this user was created with — a secret the
+    /// test really sent to AC, for leak scans.
+    pub password: String,
+}
+
+impl OwnedUser {
+    /// `(access_token, display_name)`, the pair the join fixtures take.
+    pub fn token_and_name(self) -> (String, String) {
+        (self.token, self.display_name)
+    }
+}
+
+impl std::fmt::Debug for OwnedUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedUser")
+            .field("user_id", &self.user_id)
+            .field("email", &self.email)
+            .field("display_name", &self.display_name)
+            .field("token", &"[REDACTED]")
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl AuthClient {
+    /// Register a fresh, uniquely named user for the calling test (the ONE
+    /// home of "give this test its own user").
+    ///
+    /// # Panics
+    ///
+    /// If AC refuses the registration; the message names the display name and
+    /// AC's answer, never a credential.
+    pub async fn register_owned_user(&self, display_name: impl Into<String>) -> OwnedUser {
+        let request = UserRegistrationRequest::unique(display_name);
+        let response = self.register_user(&request).await.unwrap_or_else(|e| {
+            panic!(
+                "AC should register the test user {:?}: {e}",
+                request.display_name
+            )
+        });
+        OwnedUser {
+            user_id: response.user_id,
+            email: response.email,
+            display_name: request.display_name,
+            token: response.access_token,
+            password: request.password,
+        }
+    }
+}
+
 /// Build a Host header with org subdomain for AC's org extraction middleware.
 ///
 /// Given base_url `http://localhost:8082` and subdomain `devtest`,

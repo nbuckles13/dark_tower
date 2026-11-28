@@ -87,7 +87,6 @@
 #![cfg(feature = "flows")]
 
 use env_tests::cluster::ClusterConnection;
-use env_tests::fixtures::auth_client::UserRegistrationRequest;
 use env_tests::fixtures::gc_client::{CreateMeetingRequest, GcClient, JoinMeetingResponse};
 use env_tests::fixtures::injection::{
     self, assert_mc_programmed_a_carrying_pod, injectable_handlers, Injection,
@@ -118,9 +117,6 @@ use tokio::sync::OnceCell;
 /// Shared cluster connection (initialized once, reused across all tests).
 static CLUSTER: OnceCell<ClusterConnection> = OnceCell::const_new();
 
-/// Shared test user (cuts AC registrations under the 5/hour rate limit).
-static SHARED_USER: OnceCell<(String, String)> = OnceCell::const_new();
-
 async fn cluster() -> &'static ClusterConnection {
     CLUSTER
         .get_or_init(|| async {
@@ -138,26 +134,6 @@ async fn cluster() -> &'static ClusterConnection {
             cluster
         })
         .await
-}
-
-async fn shared_user(cluster: &ClusterConnection) -> &'static (String, String) {
-    SHARED_USER
-        .get_or_init(|| async {
-            let auth_client = AuthClient::new(&cluster.ac_base_url);
-            register_test_user(&auth_client, "MH QUIC Shared User").await
-        })
-        .await
-}
-
-/// Register a test user via AC and return `(access_token, display_name)`.
-async fn register_test_user(auth_client: &AuthClient, display_name: &str) -> (String, String) {
-    let request = UserRegistrationRequest::unique(display_name);
-    let display = request.display_name.clone();
-    let response = auth_client
-        .register_user(&request)
-        .await
-        .expect("AC should register test user");
-    (response.access_token, display)
 }
 
 /// Create a meeting and join via GC, returning the join response (which
@@ -395,7 +371,10 @@ async fn assert_notification_counter_increases_past(
 #[tokio::test]
 async fn test_handler_set_present_in_join_response() {
     let cluster = cluster().await;
-    let (user_token, display_name) = shared_user(cluster).await.clone();
+    let (user_token, display_name) = AuthClient::new(&cluster.ac_base_url)
+        .register_owned_user("MH QUIC Handler Set User")
+        .await
+        .token_and_name();
 
     let gc_join = gc_create_and_join(cluster, &user_token, "MH URL Present Test").await;
 
@@ -607,7 +586,10 @@ async fn join_with_registered_mh(
 async fn test_mh_accepts_valid_media_dial_token() {
     let cluster = cluster().await;
     let auth_client = AuthClient::new(&cluster.ac_base_url);
-    let (user_token, display_name) = register_test_user(&auth_client, "MH Valid JWT User").await;
+    let (user_token, display_name) = auth_client
+        .register_owned_user("MH Valid JWT User")
+        .await
+        .token_and_name();
 
     let meeting = join_with_registered_mh(
         cluster,
@@ -667,7 +649,10 @@ async fn test_mh_accepts_valid_media_dial_token() {
 async fn test_mh_rejects_forged_media_dial_token() {
     let cluster = cluster().await;
     let auth_client = AuthClient::new(&cluster.ac_base_url);
-    let (user_token, display_name) = register_test_user(&auth_client, "MH Forged JWT User").await;
+    let (user_token, display_name) = auth_client
+        .register_owned_user("MH Forged JWT User")
+        .await
+        .token_and_name();
 
     let meeting = join_with_registered_mh(
         cluster,
@@ -717,8 +702,10 @@ async fn test_mh_rejects_forged_media_dial_token() {
 async fn test_mh_rejects_oversized_media_dial_token() {
     let cluster = cluster().await;
     let auth_client = AuthClient::new(&cluster.ac_base_url);
-    let (user_token, display_name) =
-        register_test_user(&auth_client, "MH Oversized JWT User").await;
+    let (user_token, display_name) = auth_client
+        .register_owned_user("MH Oversized JWT User")
+        .await
+        .token_and_name();
 
     let meeting = join_with_registered_mh(
         cluster,
@@ -759,8 +746,10 @@ async fn test_mh_connect_increments_mc_notification_metric_connected() {
     let prom = PrometheusClient::new(&cluster.prometheus_base_url);
 
     let auth_client = AuthClient::new(&cluster.ac_base_url);
-    let (user_token, display_name) =
-        register_test_user(&auth_client, "MH MC-Metric Connect User").await;
+    let (user_token, display_name) = auth_client
+        .register_owned_user("MH MC-Metric Connect User")
+        .await
+        .token_and_name();
 
     // Cross-test stabilization (mirrors test 5's pattern): wait for any in-flight
     // connect signal from a sibling test under the same `#[serial(mh_notifications)]`
@@ -806,8 +795,10 @@ async fn test_mh_disconnect_increments_mc_notification_metric_disconnected() {
     let prom = PrometheusClient::new(&cluster.prometheus_base_url);
 
     let auth_client = AuthClient::new(&cluster.ac_base_url);
-    let (user_token, display_name) =
-        register_test_user(&auth_client, "MH MC-Metric Disconnect User").await;
+    let (user_token, display_name) = auth_client
+        .register_owned_user("MH MC-Metric Disconnect User")
+        .await
+        .token_and_name();
 
     // Cross-test stabilization: the predecessor test under the same
     // `#[serial(mh_notifications)]` group may have produced a disconnect
@@ -909,7 +900,10 @@ async fn test_mc_media_connection_update_increments_participant_mh_status_metric
     let cluster = cluster().await;
     let prom = PrometheusClient::new(&cluster.prometheus_base_url);
     let auth_client = AuthClient::new(&cluster.ac_base_url);
-    let (user_token, display_name) = register_test_user(&auth_client, "MC MediaUpdate User").await;
+    let (user_token, display_name) = auth_client
+        .register_owned_user("MC MediaUpdate User")
+        .await
+        .token_and_name();
 
     let baseline = settled_baseline(
         &prom,
@@ -1120,7 +1114,10 @@ async fn test_mc_programs_live_handler_with_confirmed_forwarding_policy() {
     let prom = PrometheusClient::new(&cluster.prometheus_base_url);
 
     let auth_client = AuthClient::new(&cluster.ac_base_url);
-    let (user_token, display_name) = register_test_user(&auth_client, "MC Policy Push User").await;
+    let (user_token, display_name) = auth_client
+        .register_owned_user("MC Policy Push User")
+        .await
+        .token_and_name();
 
     let match_baseline = wait_for_policy_push_counter_stable(&prom).await;
     let non_match_selector = r#"outcome!="match""#;
