@@ -21,13 +21,12 @@
 // (both render `SIGNALING:`): no server-side signal is attributable to this
 // attempt. MC's rejection counter (`mc_session_join_failures_total`) is
 // fleet-wide, so it is not read, and MC's rejection log line carries only a
-// connection id. The gate itself — a token whose meeting_id claim does not
-// match is answered `Unauthorized`, generically — is proven in-process:
-// `crates/mc-service/tests/join_tests.rs::test_join_wrong_meeting_id_returns_unauthorized`.
-// (That refusal is recorded as `McError::JwtValidation`; the `jwt_validation`
-// count for that error is asserted in-process only for a wrong-key token,
-// `webtransport_accept_loop_integration.rs::accept_loop_records_session_join_failure_jwt_validation`
-// — no lower-tier test reads the counter for a meeting-id mismatch.)
+// connection id. The gate itself is proven in-process, by
+// `crates/mc-service/tests/join_tests.rs::test_join_wrong_meeting_id_returns_unauthorized`:
+// a validly signed, unexpired token whose meeting_id claim does not match is
+// answered `Unauthorized` with the generic message, no participant is added to
+// either meeting, and the refusal is counted once on
+// `mc_session_join_failures_total{error_type="jwt_validation"}`.
 //
 // Fail-closed contract preserved: MC's client-visible message is the bounded
 // generic "Invalid or expired token" for BOTH step 5 and step 6 — this spec

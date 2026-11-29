@@ -408,7 +408,16 @@ async fn test_join_garbage_token_returns_unauthorized() {
 // T4: JWT Validation — Wrong Meeting ID in Token
 // ============================================================================
 
-#[tokio::test]
+/// A correctly signed, unexpired meeting token for meeting-A presented on a
+/// JoinRequest for meeting-B: the binding check (`connection.rs` step 6), not
+/// signature/expiry validation, is what refuses it. Proves the three things a
+/// client or operator can observe: the wire reply, that nobody was admitted,
+/// and the failure class on `mc_session_join_failures_total`.
+///
+/// `current_thread` is LOAD-BEARING: `MetricAssertion` binds a per-thread
+/// recorder and the connection handler emits from a spawned task (see the
+/// header of `webtransport_accept_loop_integration.rs`).
+#[tokio::test(flavor = "current_thread")]
 async fn test_join_wrong_meeting_id_returns_unauthorized() {
     let server = TestServer::start().await;
     server.create_meeting("meeting-A").await;
@@ -418,15 +427,66 @@ async fn test_join_wrong_meeting_id_returns_unauthorized() {
     let claims = make_meeting_claims("meeting-A");
     let token = server.sign_token(&claims);
 
-    let response = join_and_read_response(&server.url(), "meeting-B", &token, "Mismatch").await;
+    let snap = MetricAssertion::snapshot();
+    let (conn, _send, _recv, response) =
+        join_keep_open(&server.url(), "meeting-B", &token, "Mismatch").await;
 
+    // (1) Wire reply: the typed error the SDK maps to a SignalingError.
     let (code, message) = extract_error(&response);
     assert_eq!(code, v1::ErrorCode::Unauthorized as i32);
-    // Security: generic error, doesn't reveal "meeting_id mismatch"
+    // Security: the same bounded generic message as a bad signature — it
+    // doesn't reveal "meeting_id mismatch".
+    assert_eq!(message, "Invalid or expired token");
+
+    // MC records the failure AFTER the reply, then the handler returns and the
+    // session is dropped — so the close is the signal that the count is in.
+    tokio::time::timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .expect("MC must close the session after refusing the join");
+
+    // (2) Nobody was admitted — to the meeting asked for or the one the token
+    // names — and no handler was told about a participant.
+    for meeting_id in ["meeting-A", "meeting-B"] {
+        let info = server
+            .rig
+            .controller_handle
+            .get_meeting(meeting_id.to_string())
+            .await
+            .expect("meeting still exists");
+        assert_eq!(
+            info.participant_count, 0,
+            "{meeting_id} must have no participant after a refused join"
+        );
+    }
     assert!(
-        !message.contains("mismatch"),
-        "Error should not reveal mismatch details, got: {message}"
+        server.stack.mh_reg_client.calls().is_empty(),
+        "a refused join must not register the meeting with a handler"
     );
+
+    // (3) Counted as `jwt_validation`. The token itself validated (the
+    // `mc_jwt_validations_total` success below), which pins this to the
+    // binding check rather than the signature/expiry branch.
+    snap.counter("mc_jwt_validations_total")
+        .with_labels(&[
+            ("result", "success"),
+            ("token_type", "meeting"),
+            ("failure_reason", "none"),
+        ])
+        .assert_delta(1);
+    snap.counter("mc_session_join_failures_total")
+        .with_labels(&[("error_type", "jwt_validation")])
+        .assert_delta(1);
+    for sibling in &["meeting_not_found", "internal"] {
+        snap.counter("mc_session_join_failures_total")
+            .with_labels(&[("error_type", *sibling)])
+            .assert_delta(0);
+    }
+    snap.counter("mc_session_joins_total")
+        .with_labels(&[("status", "failure")])
+        .assert_delta(1);
+    snap.counter("mc_session_joins_total")
+        .with_labels(&[("status", "success")])
+        .assert_delta(0);
 }
 
 // ============================================================================
