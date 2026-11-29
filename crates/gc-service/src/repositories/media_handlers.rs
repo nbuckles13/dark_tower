@@ -710,6 +710,41 @@ impl MediaHandlersRepository {
         staleness_bound: Duration,
         exclude: &[String],
     ) -> Result<Vec<MhCandidate>, GcError> {
+        Self::query_selectable(
+            pool,
+            region,
+            staleness_bound,
+            exclude,
+            Some(LOAD_BALANCING_CANDIDATE_COUNT),
+        )
+        .await
+    }
+
+    /// EVERY handler placement could select right now in `region`: the same
+    /// predicate as [`Self::get_candidate_mhs`] (one SQL copy,
+    /// `query_selectable`), without the least-loaded cut and with nothing
+    /// excluded. Placement draws from the first
+    /// [`LOAD_BALANCING_CANDIDATE_COUNT`] of this list; a handler absent from
+    /// it cannot be handed to a meeting.
+    #[instrument(skip_all, fields(region = %region))]
+    pub async fn list_selectable_mhs(
+        pool: &PgPool,
+        region: &str,
+        staleness_bound: Duration,
+    ) -> Result<Vec<MhCandidate>, GcError> {
+        Self::query_selectable(pool, region, staleness_bound, &[], None).await
+    }
+
+    /// The one production copy of the selectability predicate. `limit` `None`
+    /// binds `LIMIT NULL` (no cut). Both callers record under the one
+    /// `get_candidate_mhs` DB operation label: it is one query.
+    async fn query_selectable(
+        pool: &PgPool,
+        region: &str,
+        staleness_bound: Duration,
+        exclude: &[String],
+        limit: Option<i64>,
+    ) -> Result<Vec<MhCandidate>, GcError> {
         let bound_ms = bind_ms(staleness_bound)?;
         let start = Instant::now();
 
@@ -736,7 +771,7 @@ impl MediaHandlersRepository {
         .bind(region)
         .bind(bound_ms)
         .bind(exclude)
-        .bind(LOAD_BALANCING_CANDIDATE_COUNT)
+        .bind(limit)
         .fetch_all(pool)
         .await;
 

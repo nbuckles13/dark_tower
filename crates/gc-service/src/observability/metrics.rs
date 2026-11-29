@@ -214,6 +214,7 @@ pub(crate) fn normalize_endpoint(path: &str) -> String {
         "/ready" => "/ready".to_string(),
         "/metrics" => "/metrics".to_string(),
         "/api/v1/me" => "/api/v1/me".to_string(),
+        "/api/v1/media-handlers/selectable" => "/api/v1/media-handlers/selectable".to_string(),
         "/api/v1/meetings" => "/api/v1/meetings".to_string(),
         // The two OTLP telemetry paths. Fixed spec literals with no dynamic
         // segment, so they belong in the static arm and add exactly two label
@@ -1830,6 +1831,10 @@ mod tests {
         assert_eq!(normalize_endpoint("/ready"), "/ready");
         assert_eq!(normalize_endpoint("/metrics"), "/metrics");
         assert_eq!(normalize_endpoint("/api/v1/me"), "/api/v1/me");
+        assert_eq!(
+            normalize_endpoint("/api/v1/media-handlers/selectable"),
+            "/api/v1/media-handlers/selectable"
+        );
         assert_eq!(normalize_endpoint("/api/v1/meetings"), "/api/v1/meetings");
     }
 
