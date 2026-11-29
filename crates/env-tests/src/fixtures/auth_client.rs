@@ -635,37 +635,36 @@ impl AuthClient {
             panic!("AC create-client response for {service_type} should parse: {e}")
         });
 
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        let response = self
-            .http_client
-            .put(format!(
-                "{}/api/v1/admin/clients/{}",
-                self.base_url, created.id
-            ))
-            .bearer_auth(&admin_token)
-            .json(&serde_json::json!({ "scopes": scopes }))
-            .send()
+        // Until the narrowing is CONFIRMED the client holds its type's full default
+        // scopes, so a failure here revokes it before failing: a half-made client is
+        // never left active with more than the test asked for.
+        let detail = match self
+            .narrow_client(&admin_token, &created.id, service_type, scopes)
             .await
-            .unwrap_or_else(|e| panic!("AC narrow-scopes request for {service_type}: {e}"));
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            panic!(
-                "AC should narrow the {service_type} client to {scopes:?} (a subset of that \
-                 type's default scopes), got {status}: {body}"
-            );
-        }
-        let detail: ClientDetail = response.json().await.unwrap_or_else(|e| {
-            panic!("AC narrow-scopes response for {service_type} should parse: {e}")
-        });
-        let mut registered: Vec<&str> = detail.scopes.iter().map(String::as_str).collect();
-        let mut asked = scopes.to_vec();
-        registered.sort_unstable();
-        asked.sort_unstable();
-        assert_eq!(
-            registered, asked,
-            "AC should register exactly the scopes asked for the {service_type} client"
-        );
+        {
+            Ok(detail) => detail,
+            Err(why) => {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let revoked = match self
+                    .http_client
+                    .delete(format!(
+                        "{}/api/v1/admin/clients/{}",
+                        self.base_url, created.id
+                    ))
+                    .bearer_auth(&admin_token)
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => "revoked".to_string(),
+                    Ok(r) => format!(
+                        "NOT revoked (AC answered {}): revoke it by hand",
+                        r.status()
+                    ),
+                    Err(e) => format!("NOT revoked ({e}): revoke it by hand"),
+                };
+                panic!("{why}. The un-narrowed client {} was {revoked}", created.id);
+            }
+        };
 
         OwnedClient {
             id: created.id,
@@ -674,6 +673,50 @@ impl AuthClient {
             service_type: created.service_type,
             scopes: detail.scopes,
         }
+    }
+
+    /// The narrowing PUT of [`Self::create_owned_client`], read back from AC.
+    ///
+    /// # Errors
+    /// The request failed, AC refused it, or AC registered other scopes than asked.
+    async fn narrow_client(
+        &self,
+        admin_token: &str,
+        id: &uuid::Uuid,
+        service_type: &str,
+        scopes: &[&str],
+    ) -> Result<ClientDetail, String> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let response = self
+            .http_client
+            .put(format!("{}/api/v1/admin/clients/{id}", self.base_url))
+            .bearer_auth(admin_token)
+            .json(&serde_json::json!({ "scopes": scopes }))
+            .send()
+            .await
+            .map_err(|e| format!("AC narrow-scopes request for {service_type}: {e}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(format!(
+                "AC should narrow the {service_type} client to {scopes:?} (a subset of that \
+                 type's default scopes), got {status}: {body}"
+            ));
+        }
+        let detail: ClientDetail = response.json().await.map_err(|e| {
+            format!("AC narrow-scopes response for {service_type} should parse: {e}")
+        })?;
+        let mut registered: Vec<&str> = detail.scopes.iter().map(String::as_str).collect();
+        let mut asked = scopes.to_vec();
+        registered.sort_unstable();
+        asked.sort_unstable();
+        if registered != asked {
+            return Err(format!(
+                "AC should register exactly the scopes asked for the {service_type} client: \
+                 asked {asked:?}, registered {registered:?}"
+            ));
+        }
+        Ok(detail)
     }
 }
 
