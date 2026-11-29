@@ -1,31 +1,46 @@
-//! Env-test: MC ends a meeting nobody joins, at its join window (join-window
-//! devloop, 2026-11-12; RULING: an MC meeting exists only while it has
-//! participants).
+//! Env-test: a meeting nobody joins is gone from MC after its join window, and
+//! a later join gets a fresh one (join-window devloop, 2026-11-12; RULING: an
+//! MC meeting exists only while it has participants).
 //!
 //! ONE meeting, created by this test and GC-joined once (GC assigns it, which
-//! creates MC's meeting actor) but NEVER connected to MC. Every piece of
-//! evidence is scoped to THIS meeting's id in Loki — no global counter, no
-//! waiting for global state to settle:
+//! creates MC's meeting actor) but NOT connected to MC. Everything asserted is
+//! a wire reply to this test's own client:
 //!
-//! 1. Positive control: MC logged "Meeting actor created" for this id.
-//! 2. MC's meeting actor logged its join-window end for this id, carrying the
-//!    meeting's age on MC's MONOTONIC clock (`age_ms`, from the same `Instant`
-//!    the deadline is anchored to) and MC's `lifetime_tick_ms`; the test
-//!    asserts `window <= age <= window + one tick` — the task's bound — on
-//!    THAT field (option 1, operator direction 2026-11-13). Wall-clock Loki
-//!    timestamps are diagnostics in the failure message only: on the WSL2 host
-//!    they can disagree with MC's monotonic clock by seconds. The controller's
-//!    end line then carries `cause="empty"`, `reason="join_window_expired"`.
-//! 3. GC logged "Ended meeting assignment(s)" for this id at or after MC's end
-//!    (GC processed `NotifyMeetingEnded`) — the gate for the re-join, so the
-//!    re-join cannot race the teardown onto the old assignment.
-//! 4. A fresh GC join + MC join is admitted, and MC logged a SECOND
-//!    "Meeting actor created" for this id after the end: a new incarnation.
+//! 1. **Gone after the window.** The test lets `2 x window` pass from GC's
+//!    join answer — the property itself (a deadline that must pass with nobody
+//!    joining), not a settle delay — and then presents the ORIGINAL meeting
+//!    token to MC. MC answers `NOT_FOUND`: it no longer hosts the meeting it
+//!    was assigned. `2 x window` is derived, never a margin picked by hand:
+//!    MC ends a never-joined meeting by `window + LIFETIME_TICK`, and its
+//!    config refuses a window below `LIFETIME_TICK`
+//!    (`crates/mc-service/src/actors/meeting_timers.rs`,
+//!    `MIN_JOIN_WINDOW == LIFETIME_TICK`, const-asserted), so
+//!    `window + tick <= 2 x window`. This join CANNOT be polled for: an
+//!    attempt that lands while the meeting still exists is admitted and
+//!    disarms the window.
+//! 2. **A fresh one on re-join.** A new GC join for the same meeting code is
+//!    answered and MC ADMITS the join it leads to (polled, bounded: until GC
+//!    has processed MC's end notification it still answers with the ended
+//!    assignment, which MC refuses `NOT_FOUND` / `CONFLICT`; any other refusal
+//!    fails at once). The old incarnation was refused in step 1, so what
+//!    admits this join is a new one.
 //!
 //! The window is read from MC's `mc_meeting_join_window_seconds` config echo,
 //! never a literal: the Kind overlay is its one home.
 //!
-//! Loki unavailable is a FAILURE (PRECONDITION), never a skip.
+//! # Not claimed here (asserted in-process instead)
+//!
+//! WHEN the meeting ended (`window <= age <= window + LIFETIME_TICK` on MC's
+//! monotonic clock — in particular that it did not end EARLY), WHY (`cause =
+//! empty`, `reason = join_window_expired`), and that GC was told exactly once:
+//! `crates/mc-service/tests/meeting_teardown_integration.rs::a_never_connected_meeting_ends_within_its_join_window_through_the_empty_path`
+//! (both sides of the bound, the reason counter, one notification) and
+//! `::a_join_after_a_join_window_end_gets_a_fresh_meeting`;
+//! `crates/mc-service/src/actors/meeting.rs` (`a_never_joined_meeting_ends_exactly_at_the_join_window`).
+//! GC ending the assignment on that notification:
+//! `crates/gc-service/tests/meeting_end_notify_tests.rs::matching_notify_ends_and_a_resend_is_not_current`.
+//! The one thing a client CAN see of the lower bound — a join inside the
+//! window is admitted — is every other joining env-test.
 //!
 //! Edge-sum (concurrent Σ P×(N+M)): 0
 
@@ -37,44 +52,34 @@ use env_tests::cluster::ClusterConnection;
 use env_tests::eventual::ConsistencyCategory;
 use env_tests::fixtures::gc_client::GcClient;
 use env_tests::fixtures::kube::settled_serving_pods;
-use env_tests::fixtures::loki::{
-    require_loki, since_now_ns, MeetingScope, GC_ENDED, MC_CREATED, MC_MEETING_ENDED,
-    MC_WINDOW_FIRED,
-};
+use env_tests::fixtures::mc_session::{try_mc_join, JoinDeclaration, McSession};
 use env_tests::fixtures::metrics::{gauge_by_pods, PrometheusClient, PINNED_METRIC_BOUND};
-use env_tests::fixtures::participant::{mc_join, Invited};
+use env_tests::fixtures::participant::{mc_url, Invited};
 use env_tests::fixtures::AuthClient;
+use proto_gen::dark_tower::signaling::v1::ErrorCode;
 
-// The log lines this test matches (`MC_CREATED`, `MC_WINDOW_FIRED`,
-// `MC_MEETING_ENDED`, `GC_ENDED`) live in `env_tests::fixtures::loki`, their one
-// home, each pinned to its emitter by a hermetic test there.
-
-/// This test's Loki poll interval.
-const POLL: Duration = Duration::from_secs(2);
+/// How often the re-join is retried while GC still hands out the ended
+/// assignment (a cadence).
+const POLL: Duration = Duration::from_millis(500);
 
 /// The largest join window this test will WAIT for. The Kind overlay
 /// (`infra/kubernetes/overlays/kind/services/mc-service/configmap-join-window-patch.yaml`)
-/// sets 10 s precisely so this test fits the Layer-7 budget (it adds about one
-/// window to every run). It sits BELOW the production base value (30 s,
+/// sets 10 s precisely so this test fits the Layer-7 budget (it adds about
+/// two windows to every run). It sits BELOW the production base value (30 s,
 /// `infra/services/mc-service/config.env`), so a window above it means the
 /// Kind override did not reach the pods and the test fails at once, naming
 /// that, instead of eating the suite timeout (the Gate-2 L7 failure of the
 /// join-window devloop).
 const LAYER7_WINDOW_BUDGET: Duration = Duration::from_secs(20);
 
-fn delta(later_ns: u128, earlier_ns: u128) -> Duration {
-    Duration::from_nanos(u64::try_from(later_ns.saturating_sub(earlier_ns)).unwrap_or(u64::MAX))
-}
-
 #[tokio::test]
-async fn a_never_joined_meeting_ends_at_its_join_window_and_a_rejoin_gets_a_fresh_one() {
+async fn a_never_joined_meeting_is_gone_after_its_join_window_and_a_rejoin_gets_a_fresh_one() {
     let started = Instant::now();
     let cluster = ClusterConnection::new()
         .await
         .expect("Failed to connect to cluster - ensure port-forwards are running");
     cluster.check_ac_health().await.expect("AC must be running");
     cluster.check_gc_health().await.expect("GC must be running");
-    let loki = require_loki(&cluster).await;
 
     let prom = PrometheusClient::new(&cluster.prometheus_base_url);
     // The window every MC pod enforces, read from its config echo — and the
@@ -108,133 +113,101 @@ async fn a_never_joined_meeting_ends_at_its_join_window_and_a_rejoin_gets_a_fres
          MC_MEETING_JOIN_WINDOW_SECONDS configMapKeyRef in BOTH mc-N-deployment.yaml and the \
          rendered ConfigMap (`kubectl kustomize infra/kubernetes/overlays/kind`)."
     );
-    let ingest = ConsistencyCategory::LogAggregation.timeout();
 
     let auth = AuthClient::new(&cluster.ac_base_url);
     let gc = GcClient::new(&cluster.gc_base_url);
     let invited = Invited::new(&auth, &gc, "Join window", 1).await;
-    // Slack before the GC join so the creation line is inside the range.
-    let since_ns = since_now_ns();
 
     // GC assigns the meeting (MC creates its actor) — and nobody connects.
-    // The TEST's own monotonic clock, started before GC assigns the meeting:
-    // an end can never be OBSERVED before it happened, so "observed at least
-    // one window after this" is a lower bound MC's clock cannot satisfy for
-    // us (independent of `age_ms` and of wall-clock skew).
-    let gc_join_started = Instant::now();
+    // The test's own monotonic clock starts AFTER GC answered, so MC's actor
+    // is at least this old.
     let first = invited.gc_join(0).await;
-    let scope = MeetingScope {
-        cluster: &cluster,
-        loki,
-        meeting_id: first.meeting_id,
-        since_ns,
+    let assigned = Instant::now();
+    let meeting_id = first.meeting_id;
+
+    // 1. Gone after the window. The deadline is the property (module doc).
+    let gone_by = 2 * window;
+    tokio::time::sleep_until((assigned + gone_by).into()).await;
+    let mut stale = McSession::connect(&mc_url(&first)).await;
+    match try_mc_join(
+        &mut stale,
+        &meeting_id.to_string(),
+        &first.token,
+        invited.display(0),
+        &JoinDeclaration::default(),
+        "join-window-stale",
+    )
+    .await
+    {
+        Err(e) if e.code == ErrorCode::NotFound as i32 => {}
+        Err(e) => panic!(
+            "stale-join-other-refusal: MC refused the original token {gone_by:?} after the \
+             assignment, but not as NOT_FOUND (code {}): the meeting's end cannot be read from \
+             this reply (UNAUTHORIZED = the meeting token expired before 2 x window; is the \
+             window too long for it?)",
+            e.code
+        ),
+        Ok(_) => panic!(
+            "created-but-not-ended: MC ADMITTED a join {:?} after GC assigned meeting \
+             {meeting_id}, with nobody connected meanwhile: MC still hosts a never-joined \
+             meeting past twice its join window {window:?} (its bound is window + one \
+             LIFETIME_TICK <= 2 x window)",
+            assigned.elapsed()
+        ),
+    }
+    drop(stale);
+
+    // 2. A join after the end gets a FRESH meeting: GC re-assigns and MC
+    //    admits. Bounded retry only across GC still answering with the ended
+    //    assignment.
+    let rejoin_bound = ConsistencyCategory::ReplicaSync.timeout();
+    let rejoin_deadline = Instant::now() + rejoin_bound;
+    let mut refused = 0_u32;
+    let participant = loop {
+        let again = invited.gc_join(0).await;
+        assert_eq!(again.meeting_id, first.meeting_id);
+        let mut session = McSession::connect(&mc_url(&again)).await;
+        match try_mc_join(
+            &mut session,
+            &meeting_id.to_string(),
+            &again.token,
+            invited.display(0),
+            &JoinDeclaration::default(),
+            "join-window-rejoin",
+        )
+        .await
+        {
+            Ok(join) => break (session, join),
+            Err(e)
+                if e.code == ErrorCode::NotFound as i32 || e.code == ErrorCode::Conflict as i32 =>
+            {
+                refused += 1;
+                assert!(
+                    Instant::now() < rejoin_deadline,
+                    "rejoin-never-admitted: {refused} fresh GC join(s) for meeting {meeting_id} \
+                     over {rejoin_bound:?} each led to an MC refusal (last code {}): GC keeps \
+                     answering with the ended assignment (it never processed MC's end \
+                     notification), or MC never accepts a re-assignment of this id",
+                    e.code
+                );
+                tokio::time::sleep(POLL).await;
+            }
+            Err(e) => panic!(
+                "rejoin-refused: MC refused a fresh join of meeting {meeting_id} with code {}",
+                e.code
+            ),
+        }
     };
-    let meeting_id = scope.meeting_id;
-
-    // 1. Positive control: the actor was created (and ingested).
-    let created = scope
-        .await_entry(MC_CREATED, ingest, POLL, "created-line-never-seen", |es| {
-            (!es.is_empty()).then_some(0)
-        })
-        .await;
-
-    // 2. The actor's join-window end, bounded on MC's MONOTONIC age (option 1):
-    //    window <= age <= window + one LIFETIME_TICK (the task's bound). MC
-    //    reports both the age and its tick on the same line.
-    let fired = scope
-        .await_entry(
-            MC_WINDOW_FIRED,
-            window + LAYER7_WINDOW_BUDGET + ingest,
-            POLL,
-            "created-but-not-ended",
-            |es| (!es.is_empty()).then_some(0),
-        )
-        .await;
-    let observed_after = gc_join_started.elapsed();
     assert!(
-        observed_after >= window,
-        "ended-before-window-test-clock: MC's join-window end for meeting {meeting_id} was \
-         observed {observed_after:?} after the test's GC join, less than the window {window:?}"
+        participant.1.sender_id.is_some(),
+        "rejoin-not-a-fresh-incarnation: the admitted re-join carries no sender id"
     );
-    let (Some(age_ms), Some(tick_ms), Some(window_s)) = (
-        fired.field_u64("age_ms"),
-        fired.field_u64("lifetime_tick_ms"),
-        fired.field_u64("window_seconds"),
-    ) else {
-        panic!(
-            "end-line-missing-age: MC's join-window end line for meeting {meeting_id} lacks \
-             age_ms / lifetime_tick_ms / window_seconds: {}",
-            fired.json
-        )
-    };
-    assert_eq!(
-        Duration::from_secs(window_s),
-        window,
-        "PRECONDITION-window-disagrees: the end line's window_seconds differs from the gauge"
-    );
-    let age = Duration::from_millis(age_ms);
-    let tick = Duration::from_millis(tick_ms);
-    // Wall-clock view, DIAGNOSTIC ONLY (never the bound).
-    let lived_wall = delta(fired.ts_ns, created.ts_ns);
-    assert!(
-        window <= age && age <= window + tick,
-        "ended-outside-bound: meeting {meeting_id} ended at monotonic age {age:?}; the bound is \
-         window {window:?} <= age <= window + LIFETIME_TICK {tick:?}. (Diagnostic only — \
-         wall-clock Loki delta created→end = {lived_wall:?}, created ts {}, end ts {}.)",
-        created.ts_ns,
-        fired.ts_ns
-    );
-
-    // The controller's end line: cause and reason (and its own age field).
-    let end = scope
-        .await_entry(
-            MC_MEETING_ENDED,
-            ingest,
-            POLL,
-            "ended-line-never-seen",
-            |es| (!es.is_empty()).then_some(0),
-        )
-        .await;
-    assert_eq!(
-        (end.field("cause"), end.field("reason")),
-        (Some("empty"), Some("join_window_expired")),
-        "ended-with-other-reason: meeting {meeting_id} ended, but not by its join window \
-         (nobody connected, so nothing else should have ended it): {}",
-        end.json
-    );
-
-    // 3. Gate: GC processed NotifyMeetingEnded for THIS meeting (presence only,
-    //    at or after MC's end), so the re-join below takes GC's new-assignment
-    //    path instead of reusing the ended row.
-    scope
-        .await_entry(
-            GC_ENDED,
-            ingest,
-            POLL,
-            "gc-never-ended-the-assignment",
-            |es| es.iter().position(|e| e.ts_ns >= end.ts_ns),
-        )
-        .await;
-
-    // 4. A join after the end gets a FRESH meeting: GC re-assigns, MC admits,
-    //    and MC logged a second creation for this id after the end.
-    let again = invited.gc_join(0).await;
-    assert_eq!(again.meeting_id, first.meeting_id);
-    let participant = mc_join("join-window-rejoin", &again, invited.display(0)).await;
-    scope
-        .await_entry(
-            MC_CREATED,
-            ingest,
-            POLL,
-            "rejoin-not-a-fresh-incarnation",
-            |es| es.iter().position(|e| e.ts_ns > end.ts_ns),
-        )
-        .await;
     drop(participant);
 
     eprintln!(
-        "[47_mc_join_window] window {window:?}; monotonic age at end {age:?} (tick {tick:?}); \
-         wall-clock Loki delta {lived_wall:?}; test runtime {:?}",
+        "[47_mc_join_window] window {window:?}; the original token was refused NOT_FOUND \
+         {gone_by:?} after the assignment; the re-join was admitted after {refused} refusal(s); \
+         test runtime {:?}",
         started.elapsed()
     );
 }

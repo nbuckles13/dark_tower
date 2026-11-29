@@ -97,7 +97,8 @@ pub const INJECTION_MARGIN: u64 = 16;
 /// sends no RPC (`crates/mc-service/src/media_routing/pusher.rs`). The
 /// carrying pod's snapshot does change as the sessions close (edges removed),
 /// so it gets a fresh install. A pod whose MC snapshot is unchanged (empty, in
-/// these meeting shapes) stays UNREGISTERED for the rest of this test-owned
+/// these meeting shapes) keeps the cleanup's own generation-1 EMPTY
+/// registration (`release_and_prove`) for the rest of this test-owned
 /// meeting — which is why the meeting is dedicated and disposable. Do not
 /// generalise "EndMeeting is recovered by MC's next push" to production: until
 /// story 4's re-assert cadence exists, it is false for an unchanged snapshot.
@@ -106,7 +107,7 @@ pub const INJECTION_MARGIN: u64 = 16;
 ///
 /// The ONE public end path is [`release_and_end_meeting`]: release (and
 /// prove) the injection on every pod FIRST, then leave every participant
-/// gracefully and prove THAT meeting ended and was released on MC's side
+/// gracefully and prove THAT meeting ended — no serving MH holds it any more
 /// ([`crate::fixtures::meeting_end`]). A suite that only released the pods and
 /// returned would leave MC holding the meeting for its disconnect grace, with
 /// the pods it had released silent — MC would declare them Dead and ask GC for
@@ -290,11 +291,22 @@ impl<'a> Injection<'a> {
     }
 
     /// Release, then PROVE the injected generation is gone: a generation-1
-    /// registration must now echo below it (1 if it installed, or MC's own
-    /// fresh generation if MC re-programmed first). Our probe is released
-    /// again only if it is what installed. Private: callers end through
-    /// [`release_and_end_meeting`], which cannot release without ending.
-    async fn release_and_prove(mut self, cleanup: &ReleaseOnDrop) {
+    /// EMPTY registration must now echo below it (1 if it installed, or MC's
+    /// own fresh generation if MC re-programmed first). Private: callers end
+    /// through [`release_and_end_meeting`], which cannot release without
+    /// ending.
+    ///
+    /// The pod is LEFT HOLDING the meeting, under MC's own `mc_id` and
+    /// endpoint: either MC's fresh registration, or this generation-1 empty
+    /// one (what MC's pre-edge render is, and below every generation MC will
+    /// push next). That is the meeting-end proof's positive control
+    /// ([`crate::fixtures::meeting_end`]): the handlers hold the meeting
+    /// before the participants leave, so "held nowhere" after the leave is
+    /// MC's own release — an injection that ended its pods and left them
+    /// empty would make that read vacuous. The meeting stays recorded in
+    /// `cleanup`: after MC's release its `EndMeeting` is an acknowledged
+    /// no-op, and if MC never releases it is what does.
+    async fn release_and_prove(mut self) {
         let injected = self.generation(0);
         self.end().await;
         let echoed = self.register(1, Vec::new(), Vec::new()).await;
@@ -305,10 +317,6 @@ impl<'a> Injection<'a> {
              restart (see Injection's docs)",
             self.handler.name
         );
-        if echoed == 1 {
-            self.end().await;
-        }
-        cleanup.forget(&self.meeting_id.to_string());
     }
 
     async fn end(&mut self) {
@@ -340,20 +348,20 @@ impl<'a> Injection<'a> {
 ///
 /// 1. Release every injection, PROVED, while every session is still open —
 ///    the documented order ("EndMeeting on the pod BEFORE any session
-///    closes"), so MC cannot re-program a pod mid-cleanup.
+///    closes"), so MC cannot re-program a pod mid-cleanup. Each pod is left
+///    holding the meeting under MC's own id (`release_and_prove`).
 /// 2. Leave EVERY participant of the meeting gracefully and prove THAT
-///    meeting ended and was released on MC's side
+///    meeting ended: held by a serving MH before the leave, by none after
 ///    ([`crate::fixtures::meeting_end::leave_and_await_ended`]).
 ///
-/// `ps` must be every MC participant of the injected meeting (the proof
-/// names any participant whose clean close never appears).
+/// `ps` must be every MC participant of the injected meeting (one left
+/// connected keeps the meeting held, and the proof fails).
 ///
 /// # Panics
 /// `ps` empty or of another meeting; a release or meeting-end failure.
 pub async fn release_and_end_meeting(
     phase: &str,
     injections: Vec<Injection<'_>>,
-    cleanup: &ReleaseOnDrop,
     cluster: &crate::cluster::ClusterConnection,
     prom: &PrometheusClient,
     ps: Vec<Participant>,
@@ -372,9 +380,9 @@ pub async fn release_and_end_meeting(
         }
     }
     for injection in injections {
-        injection.release_and_prove(cleanup).await;
+        injection.release_and_prove().await;
     }
-    crate::fixtures::meeting_end::leave_and_await_ended(phase, cluster, prom, ps, Vec::new()).await;
+    crate::fixtures::meeting_end::leave_and_await_ended(phase, cluster, prom, ps).await;
 }
 
 /// PRECONDITION: MC has programmed the pod that carries this meeting's edges.

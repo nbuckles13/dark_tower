@@ -86,7 +86,6 @@ export const MH_RUN_LEAK = 'mh-run-leak';
 export const FREEZE_BUDGET_EXCEEDED = 'freeze-budget-exceeded';
 export const RESTART_COUNT_CHANGED = 'restart-count-changed';
 export const RESTART_NOT_OBSERVED = 'restart-not-observed';
-export const MH_SCRAPE_UP_TIMEOUT = 'mh-scrape-up-timeout';
 
 /** Rust `BUSY_RETRY_BOUND` / `BUSY_RETRY_INTERVAL` (pinned). */
 export const BUSY_RETRY_BOUND_MS = 60_000;

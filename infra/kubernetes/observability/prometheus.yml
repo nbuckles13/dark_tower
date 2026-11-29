@@ -60,9 +60,8 @@ rule_files:
 #         packages/web-app/e2e/mhLeg.ts). That is a pass-path wait of at least
 #         one GC scrape per leg, so GC's interval is test time until a GC API
 #         replaces the read.
-#       * MH — `MhSlot::wait_scraped` (crates/env-tests/src/fixtures/mh_pool.rs;
-#         twin in mhLeg.ts) waits for `up == 1` on each run-owned MH: one MH
-#         scrape per leg.
+#       * MH — `MhSlot::wait_scraped` (crates/env-tests/src/fixtures/mh_pool.rs)
+#         waits for `up == 1` on each run-owned MH: one MH scrape per leg.
 #       * MC and AC — nothing waits on a moving series of either (config gauges
 #         are read for presence, bounded by a first scrape). They stay at 5s
 #         only because the four service jobs are treated as ONE cadence: the

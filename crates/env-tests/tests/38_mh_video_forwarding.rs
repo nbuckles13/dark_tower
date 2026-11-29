@@ -462,8 +462,6 @@ async fn test_stream_per_group_video_forwarding() {
         .await
         .expect("PRECONDITION: cluster connection (ENV_TEST_* URLs)");
     let prom = PrometheusClient::new(&cluster.prometheus_base_url);
-    // Ends through the Loki-proved end path: fail at once without Loki.
-    env_tests::fixtures::loki::require_loki(&cluster).await;
     let window = participant::settle_window(&cluster).await;
     let auth = AuthClient::new(&cluster.ac_base_url);
     let gc = GcClient::new(&cluster.gc_base_url);
@@ -1084,8 +1082,7 @@ async fn test_stream_per_group_video_forwarding() {
     eprintln!("[38] phase CLEANUP: start");
     // CLEANUP: release PROVED before any session closes, then every
     // participant leaves and THIS meeting is proved ended on MC.
-    injection::release_and_end_meeting("VIDEO CLEANUP", injections, &cleanup, &cluster, &prom, ps)
-        .await;
+    injection::release_and_end_meeting("VIDEO CLEANUP", injections, &cluster, &prom, ps).await;
     drop(b_held);
     drop(c_subs);
     drop(sessions);

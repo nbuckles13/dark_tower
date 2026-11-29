@@ -173,7 +173,7 @@ export type LeaveOutcome = 'acknowledged' | 'timed_out' | 'write_failed' | 'not_
  * close is not reliable enough to bet a false `timed_out` on). Residual: a
  * network drop inside the <= `LEAVE_ACK_TIMEOUT_MS` window also reports
  * `acknowledged`. The authoritative check is MC-side, per meeting — MC's
- * "Participant left (LeaveRequest)" line, proved by `mcLoki.ts`.
+ * "Participant left (LeaveRequest)" line (operator triage; no test reads it).
  */
 function awaitLeaveAck(
   transport: IWebTransport | undefined,

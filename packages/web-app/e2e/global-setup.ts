@@ -18,12 +18,9 @@
 //      stays the FAIL lane, because by then Phase 1g has proven the environment.
 //   1. Dev WebTransport cert fingerprints exist (MC + MH) — without them the
 //      browser refuses the MC/MH handshakes and assertion (b) can only time out.
-//   2. Host-side Kind cluster reachable: AC + GC health, Prometheus healthy
-//      and Loki ready. Both are REQUIRED: Prometheus for failure diagnostics,
-//      the loaded-alert-rule check and the MH-replacement bounds; Loki
-//      (`E2E_LOKI_URL`, no default) because the MH-replacement legs prove
-//      their meeting ended from MC's per-meeting log lines (`mcLoki.ts`,
-//      `mh-replacement.spec.ts`).
+//   2. Host-side Kind cluster reachable: AC + GC health, Prometheus healthy.
+//      Prometheus is REQUIRED: the loaded-alert-rule check and the
+//      MH-replacement bounds read it. Loki is NOT: no spec reads a log line.
 //   3. Story 2 R-30: the N+1 multi-party cohort fits AC's auth-rate window
 //      (limit READ from the AC config, never restated), then is registered
 //      ONCE per run through the real sign-up UI and handed to the workers via
@@ -55,7 +52,6 @@ import {
 } from './configEnv.js';
 import { describeEnv, e2eEnv } from './env.js';
 import { registerCohort } from './fixtures.js';
-import { LOKI_QUERY_FAILED, PRECONDITION_LOKI_UNAVAILABLE } from './mcLoki.js';
 import {
   runVp8ProbeInBrowser,
   vp8VerdictFileBody,
@@ -175,34 +171,17 @@ export default async function globalSetup(): Promise<void> {
     'check and the MH-replacement bounds read Prometheus). The environment root always ' +
     'deploys it, so it is missing or not Ready yet: check the cluster ' +
     "(host: kubectl -n dark-tower-observability get pods; devloop: 'dev-cluster status').";
-  const lokiFix =
-    "Loki is REQUIRED by this suite: that an MH-replacement leg's own meeting ended is proved " +
-    "from MC's per-meeting log lines (e2e/mcLoki.ts; mh-replacement.spec.ts), so " +
-    `without it that spec fails mid-run with ${PRECONDITION_LOKI_UNAVAILABLE} or ` +
-    `${LOKI_QUERY_FAILED}. The environment root always deploys it: check loki-0 and promtail ` +
-    "(host: kubectl -n dark-tower-observability get pods; devloop: 'dev-cluster status').";
-  // No default (env.ts): Loki has no static Kind address this suite may assume.
-  const lokiProbe: Promise<string | null> =
-    e2eEnv.lokiUrl === undefined
-      ? Promise.resolve(
-          `Loki ready: ${PRECONDITION_LOKI_UNAVAILABLE}: E2E_LOKI_URL is unset. Layer 7 exports ` +
-            'it from ENV_TEST_LOKI_URL (scripts/layer7.sh); for a manual run, port-forward ' +
-            'svc/loki 3100 in dark-tower-observability and export E2E_LOKI_URL=http://127.0.0.1:<port> ' +
-            `(e2e/README.md "Environment knobs"). ${lokiFix}`,
-        )
-      : probe('Loki ready', `${e2eEnv.lokiUrl}/ready`, lokiFix);
   const failures = (
     await Promise.all([
       probe('AC health', `${e2eEnv.acUrl}/health`, clusterFix),
       probe('GC health', `${e2eEnv.gcUrl}/health`, clusterFix),
       probe('Prometheus health', `${e2eEnv.prometheusUrl}/-/healthy`, prometheusFix),
-      lokiProbe,
     ])
   ).filter((f): f is string => f !== null);
   if (failures.length > 0) {
     throw new Error(`[e2e] cluster preconditions failed:\n  - ${failures.join('\n  - ')}`);
   }
-  console.log('[e2e] cluster preconditions OK (AC, GC, Prometheus, Loki)');
+  console.log('[e2e] cluster preconditions OK (AC, GC, Prometheus)');
 
   // --- 3. N+1 cohort (story 2 R-30) ---
   const limit = parseAcAuthRateLimit(readFileSync(AC_CONFIG_ENV, 'utf8'), AC_CONFIG_ENV);

@@ -2,7 +2,7 @@
 //
 // Story 4 C3: the LEG SCAFFOLD for the browser MH-replacement legs
 // (`mh-replacement.spec.ts`; ADR-0039 §4, §7, §9; test-gates.md §Browser). The
-// browser twin of the Rust `MhPool::run_leg` / `up_scraped` /
+// browser twin of the Rust `MhPool::run_leg` /
 // `teardown_and_settle` (`crates/env-tests/src/fixtures/mh_pool.rs`), the
 // owned-placement search (`owned_placement.rs`) and the removed-MH settle
 // (`gc_fleet.rs`). `mhPool.ts` hands this file the parts it says "C3 owns": the
@@ -30,12 +30,23 @@
 //           one released on MH behind MC's back, and the suites that do that
 //           prove their OWN meeting ended (Rust `fixtures::meeting_end`);
 //   AFTER   on EVERY exit path, in order, each an explicit asserted step (never a
-//           Drop-style backstop): every opened context leaves and closes; EACH
-//           meeting the leg opened is PROVED ended and released on MC from its
-//           own Loki lines (`mcLoki.ts`; so the owner teardown cannot make MC
-//           re-place a live meeting); `mh.sh drain --all --owner <run>` with the
-//           leak check; no GC replica still counts a removed MH selectable; the
+//           Drop-style backstop): every opened context LEAVES — and the leave
+//           must be ACKNOWLEDGED by MC (`cohortContexts.ts:leaveGracefully`) —
+//           then closes; `mh.sh drain --all --owner <run>` with the leak
+//           check; no GC replica still counts a removed MH selectable; the
 //           baseline again.
+//   THE MEETINGS END BY THOSE LEAVES. A browser has no probe that reports "MC
+//   ended this meeting and released it on its handlers" (no log line is read:
+//   the suite asserts only what its pages observe), so the leg asserts what a
+//   page CAN observe — MC closed every member's session after its LeaveRequest,
+//   i.e. removed every participant the leg ever joined, at once — for EVERY
+//   context it opened (placement misses included), BEFORE the owner teardown.
+//   That MC then ends the emptied meeting immediately and releases it on its
+//   handlers is MC's own rule, asserted in-process:
+//   `crates/mc-service/tests/meeting_teardown_integration.rs`
+//   (`a_leave_request_removes_at_once_and_the_last_one_ends_the_meeting`,
+//   `the_last_leave_releases_every_handler_once_after_its_pushes_stopped`). The
+//   Rust legs additionally ask the handlers (`fixtures/meeting_end.rs`).
 //   A teardown failure is the fixture's OWN error: Playwright reports it beside
 //   the test body's error (both in `testInfo.errors`), so neither hides the other.
 //
@@ -58,29 +69,23 @@ import {
   handlerUrls,
   HEAR_SENDER_TIMEOUT_MS,
   JOIN_LIVENESS_MS,
-  watchGcJoins,
-  type JoinWatch,
 } from './fixtures.js';
-import { instanceForPodIp } from './instanceCounters.js';
 import { pollConverge } from './windowSampling.js';
 import {
   gcRecomputeSuccessByInstance,
   gcSelectableByInstance,
   gcStalenessSecondsByReplica,
   mcReplacementRetryBudgetMs,
-  mhScrapeUpByInstance,
   servingGcInstances,
 } from './mcMetrics.js';
 import {
   createMhPool,
-  MH_SCRAPE_UP_TIMEOUT,
   runLeakVerdict,
   servingSlotCount,
   type MhPool,
   type SlotEntry,
 } from './mhPool.js';
 import {
-  LOG_AGGREGATION_CEILING_MS,
   METRICS_SCRAPE_CEILING_MS,
   OWNED_MH_NOT_PLACED,
   PLACEMENT_MISS_CEILING,
@@ -93,13 +98,6 @@ import {
   type ReplicaSettle,
   type ResilienceCeilings,
 } from './mhLegRules.js';
-import {
-  classifyMember,
-  meetingEndBudgetMs,
-  proveMeetingsEnded,
-  scopeStartNs,
-  type MemberDeparture,
-} from './mcLoki.js';
 
 /** Poll CADENCE for the Prometheus and pool reads below (a cadence, never a bound). */
 const POLL_MS = 2_000;
@@ -249,10 +247,8 @@ export interface LegContext {
   readonly ceilings: ResilienceCeilings;
   /** Open a member context the fixture will leave and close on every exit path. */
   open(index: number, levers?: ContextLevers): Promise<Member>;
-  /** Leave and close one member now (a placement miss), asserted. */
+  /** Leave (acknowledged by MC) and close one member now (a placement miss), asserted. */
   release(member: Member): Promise<void>;
-  /** `pool.up()`, then wait until Prometheus scrapes the new MH with `up == 1`. */
-  upScraped(): Promise<SlotEntry>;
   /**
    * Create meetings (probe member `probeIndex`, unblocked) until one is placed
    * on `owned` with exactly GC's per-meeting handler count; derived attempts.
@@ -270,8 +266,6 @@ interface LegBounds {
   readonly timings: ResilienceTimings;
   readonly ceilings: ResilienceCeilings;
   readonly settleBudgetMs: number;
-  /** The per-meeting end proof's FAILURE ceiling: the log-ingest ceiling (a leave is immediate). */
-  readonly meetingEndCeilingMs: number;
 }
 
 async function legBounds(testInfo: TestInfo): Promise<LegBounds> {
@@ -279,26 +273,17 @@ async function legBounds(testInfo: TestInfo): Promise<LegBounds> {
   const retryBudgetMs = await mcReplacementRetryBudgetMs();
   const ceilings = resilienceCeilings(timings, retryBudgetMs, HEAR_SENDER_TIMEOUT_MS);
   const settleBudgetMs = await removalSettleBudgetMs(timings);
-  // The SDK's disconnect() sends a LeaveRequest and MC removes the participant
-  // at once (no disconnect grace), so the end proof's ceiling is the log-ingest
-  // ceiling alone; a leave that never arrived fails the proof (mcLoki.ts step 1).
-  const meetingEndCeilingMs = LOG_AGGREGATION_CEILING_MS;
   testInfo.setTimeout(
-    // before/after baseline + the removed-MH settle + the meeting-end proof's whole
-    // budget (`meetingEndBudgetMs`: its shared deadline + one release window) +
-    // the leg's own ceilings (kill/drain view, replacement), + the backstop.
-    // Playwright gives fixture teardown its own slot of this size after a timeout.
-    3 * settleBudgetMs +
-      meetingEndBudgetMs(meetingEndCeilingMs) +
-      ceilings.replacementMs +
-      ceilings.survivorMs +
-      LEG_BACKSTOP_MS,
+    // before/after baseline + the removed-MH settle + the leg's own ceilings
+    // (kill/drain view, replacement), + the backstop. Playwright gives fixture
+    // teardown its own slot of this size after a timeout.
+    3 * settleBudgetMs + ceilings.replacementMs + ceilings.survivorMs + LEG_BACKSTOP_MS,
   );
   testInfo.annotations.push({
     type: 'resilience-ceilings-ms',
-    description: JSON.stringify({ ...ceilings, settleBudgetMs, meetingEndCeilingMs }),
+    description: JSON.stringify({ ...ceilings, settleBudgetMs }),
   });
-  return { timings, ceilings, settleBudgetMs, meetingEndCeilingMs };
+  return { timings, ceilings, settleBudgetMs };
 }
 
 /** BEFORE: baseline, nothing run-owned live. */
@@ -313,56 +298,8 @@ async function beforeLeg(pool: MhPool, bounds: LegBounds): Promise<void> {
   }
 }
 
-// ---------------------------------------------------------------------------
-// The leg's meetings: what the per-meeting end proof needs (`mcLoki.ts`)
-// ---------------------------------------------------------------------------
-
-/**
- * What `member` contributes to the end proof, read BEFORE it closes: its GC
- * meeting id(s) and every MC participant id its bus `joined` events carried
- * (the SDK fills it from the JoinResponse). Classified by `mcLoki.classifyMember`:
- * no GC join = nothing to prove; a GC join without a participant id fails loudly.
- */
-async function departureOf(member: Member, watch: JoinWatch): Promise<MemberDeparture | undefined> {
-  await Promise.all(watch.pending);
-  const participantIds = await member.page.evaluate(
-    () =>
-      window.__darktower_test__?.events
-        .filter((e) => e['type'] === 'joined')
-        .map((e) => e['participantId'])
-        .filter((p): p is string => typeof p === 'string') ?? [],
-  );
-  return classifyMember(member.label, watch.meetingIds, participantIds);
-}
-
-/** The leg's meeting bookkeeping, shared by the context and AFTER. */
-interface LegMeetings {
-  /** Scope start of every Loki read, taken before the leg's first join. */
-  readonly sinceNs: bigint;
-  readonly watches: Map<Member, JoinWatch>;
-  /** Members already left (placement misses, `release`), recorded before they closed. */
-  readonly departed: MemberDeparture[];
-}
-
-/** Record `member`'s departure (if it joined), THEN close it — the close runs even if recording fails. */
-async function recordAndClose(member: Member, meetings: LegMeetings): Promise<void> {
-  try {
-    const watch = meetings.watches.get(member);
-    if (watch === undefined) throw new Error(`member ${member.label} was opened outside the leg`);
-    const d = await departureOf(member, watch);
-    if (d !== undefined) meetings.departed.push(d);
-  } finally {
-    await closeMembers([member]);
-  }
-}
-
 /** AFTER, every exit path: each step asserted, every failure collected and thrown together. */
-async function afterLeg(
-  pool: MhPool,
-  opened: Member[],
-  bounds: LegBounds,
-  meetings: LegMeetings,
-): Promise<void> {
+async function afterLeg(pool: MhPool, opened: Member[], bounds: LegBounds): Promise<void> {
   const failures: string[] = [];
   const step = async (name: string, fn: () => Promise<void>): Promise<void> => {
     try {
@@ -371,21 +308,15 @@ async function afterLeg(
       failures.push(`${name}: ${messageOf(err)}`);
     }
   };
-  for (const member of opened.splice(0)) {
-    await step(`leave ${member.label}`, () => recordAndClose(member, meetings));
-  }
   // BEFORE the owner teardown, on purpose: a meeting still live when the
   // run-owned MH goes would make MC acquire a replacement for it (the orphan
-  // class). `leaveGracefully` proves MC acknowledged each participant's leave,
-  // not that the MEETING ended and its handlers were released, so each meeting
-  // is PROVED ended and released from MC's own lines (`mcLoki.ts`). Do not "simplify" this back into a
-  // fleet-counter wait or drop it. The departure check accepts ONLY MC's
-  // deliberate-leave line ("Participant left (LeaveRequest)"): a grace-expiry
-  // departure means the LeaveRequest was lost and fails the leg.
-  if (meetings.departed.length > 0) {
-    await step('meetings ended (per-meeting proof)', () =>
-      proveMeetingsEnded(meetings.departed, meetings.sinceNs, bounds.meetingEndCeilingMs),
-    );
+  // class). Each `closeMembers` step FAILS unless MC acknowledged that
+  // member's leave (it closed the session after the LeaveRequest, so it removed
+  // the participant at once); with every member of every meeting the leg opened
+  // gone, MC ends each meeting at once (module header: THE MEETINGS END BY
+  // THOSE LEAVES). Do not replace this with a fleet-counter wait or a log read.
+  for (const member of opened.splice(0)) {
+    await step(`leave ${member.label}`, () => closeMembers([member]));
   }
   await step('owner teardown', () => pool.teardown());
   await step('removed MH unselectable', () =>
@@ -409,7 +340,6 @@ function legContext(
   pool: MhPool,
   bounds: LegBounds,
   opened: Member[],
-  meetings: LegMeetings,
 ): LegContext {
   const initialHandlers = bounds.timings.initialHandlers;
   const ctx: LegContext = {
@@ -418,34 +348,13 @@ function legContext(
     ceilings: bounds.ceilings,
     async open(index, levers) {
       const m = await openMember(browser, index, levers);
-      meetings.watches.set(m, watchGcJoins(m.page));
       opened.push(m);
       return m;
     },
     async release(member) {
       const i = opened.indexOf(member);
       if (i >= 0) opened.splice(i, 1);
-      await recordAndClose(member, meetings);
-    },
-    async upScraped() {
-      const entry = await pool.up();
-      const ip = entry.pod_ip;
-      if (ip === null) {
-        throw new Error(`PRECONDITION: slot ${entry.slot} has no pod_ip to pin its scrape`);
-      }
-      const { converged, last } = await pollProm(
-        async () => instanceForPodIp(await mhScrapeUpByInstance(), ip),
-        (up) => up === 1,
-        METRICS_SCRAPE_CEILING_MS,
-        POLL_MS / 2,
-      );
-      if (!converged) {
-        throw new Error(
-          `${MH_SCRAPE_UP_TIMEOUT}: Prometheus never scraped slot ${entry.slot} (${ip}) with ` +
-            `up == 1 within ${METRICS_SCRAPE_CEILING_MS} ms (last: up=${last ?? 'ABSENT'})`,
-        );
-      }
-      return entry;
+      await closeMembers([member]);
     },
     async placeOnOwned(probeIndex, owned, title) {
       if (initialHandlers < 2) {
@@ -500,11 +409,10 @@ export const legTest = base.extend<{ leg: LegContext }>({
     const pool = createMhPool();
     await beforeLeg(pool, bounds);
     const opened: Member[] = [];
-    const meetings: LegMeetings = { sinceNs: scopeStartNs(), watches: new Map(), departed: [] };
     try {
-      await use(legContext(browser, testInfo, pool, bounds, opened, meetings));
+      await use(legContext(browser, testInfo, pool, bounds, opened));
     } finally {
-      await afterLeg(pool, opened, bounds, meetings);
+      await afterLeg(pool, opened, bounds);
     }
   },
 });

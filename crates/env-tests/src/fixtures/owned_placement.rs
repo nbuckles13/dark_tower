@@ -30,15 +30,21 @@
 //! `JoinResponse.media_handler_set` IS the meeting's set; later joins never
 //! change membership). The users are registered once per search, not per
 //! attempt. A missed meeting's participant LEAVES at once (graceful close, so
-//! MC ends the meeting immediately by its normal empty-meeting path); its
-//! `Departure` rides in [`OwnedMeeting::missed`] so the leg proves that end
-//! too. The meeting is on baseline MHs only.
+//! MC ends the meeting immediately by its normal empty-meeting path), and
+//! that end is PROVED before the next attempt
+//! ([`crate::fixtures::meeting_end::EndProbe`]: held by a serving MH before
+//! the leave, by none after), so no miss meeting outlives the search. The
+//! probe's forwards are opened at the first miss and dropped with the search:
+//! the caller changes no pod while it runs. The meeting is on baseline MHs
+//! only.
 
-use crate::fixtures::gc_client::{CreateMeetingRequest, JoinMeetingResponse};
+use crate::cluster::ClusterConnection;
+use crate::fixtures::gc_client::JoinMeetingResponse;
 use crate::fixtures::mc_session::JoinDeclaration;
+use crate::fixtures::meeting_end::EndProbe;
 use crate::fixtures::mh_pool::MhPool;
-use crate::fixtures::participant::{mc_join_with, Participant};
-use crate::fixtures::{AuthClient, GcClient};
+use crate::fixtures::participant::{Invited, Participant, RegisteredUsers};
+use crate::fixtures::{AuthClient, GcClient, PrometheusClient};
 
 /// Reason token: the bounded search never placed a meeting on the run-owned
 /// MH (or never with the required member count).
@@ -97,31 +103,20 @@ pub fn placement_hit(set_urls: &[String], owned: &str, members: Option<usize>) -
     set_urls.iter().any(|u| u == owned) && members.is_none_or(|n| set_urls.len() == n)
 }
 
-/// A meeting GC placed on the run-owned MH: the remaining registered users,
-/// ready to join it. The first joiner (user 0, whose JoinResponse proved the
-/// placement) is returned beside it by [`place_on_owned`].
+/// A meeting GC placed on the run-owned MH, with its registered users. User
+/// 0 (whose JoinResponse proved the placement) has joined and is returned
+/// beside it by [`place_on_owned`]; users 1.. have not.
 pub struct OwnedMeeting<'a> {
-    gc: &'a GcClient,
-    meeting_code: String,
-    /// `(access token, display name)` of users 1.., not yet joined.
-    rest: Vec<(String, String)>,
+    invited: Invited<'a>,
     /// Attempts the search used (logged by the leg).
     pub attempts: u32,
-    /// The placement MISSES, each left gracefully when it missed. The leg
-    /// proves them ended in its one end wait
-    /// ([`crate::fixtures::meeting_end::leave_and_await_ended`]'s `also`), so
-    /// no miss meeting outlives the leg unproved.
-    pub missed: Vec<crate::fixtures::meeting_end::Departure>,
 }
 
 impl OwnedMeeting<'_> {
-    /// A fresh GC meeting token for registered user `i` (1-based over the
-    /// users that are not `first`).
+    /// A fresh GC meeting token for registered user `i` (>= 1; user 0 is
+    /// `first`).
     pub async fn gc_join(&self, i: usize) -> JoinMeetingResponse {
-        self.gc
-            .join_meeting(&self.meeting_code, &self.rest[i - 1].0)
-            .await
-            .expect("GC should issue a meeting token")
+        self.invited.gc_join(i).await
     }
 
     /// Join registered user `i` (>= 1) through GC -> MC.
@@ -131,8 +126,7 @@ impl OwnedMeeting<'_> {
         label: &'static str,
         declaration: &JoinDeclaration,
     ) -> Participant {
-        let gc_join = self.gc_join(i).await;
-        mc_join_with(label, &gc_join, &self.rest[i - 1].1, declaration).await
+        self.invited.join(i, label, declaration).await
     }
 }
 
@@ -157,15 +151,19 @@ pub async fn live_placement_attempts(pool: &std::sync::Arc<MhPool>) -> u32 {
 
 /// Create meetings until one is placed on the MH at `owned_address` (and has
 /// exactly `members` handlers, if given). Registers `users` users (>= 1)
-/// ONCE. User 0 creates each meeting and joins it as `first_label`; that
+/// ONCE ([`RegisteredUsers`]). User 0 creates each meeting and joins it as `first_label`; that
 /// participant is returned first. `attempts` comes from
-/// [`placement_attempts`] over the live pool.
+/// [`placement_attempts`] over the live pool. Every MISS is left and proved
+/// ended before the next attempt (module doc §Cost).
 ///
 /// # Panics
 /// [`OWNED_MH_NOT_PLACED`] after `attempts` misses, listing every observed
-/// set. An AC/GC failure panics as itself.
+/// set; a miss that did not end (`meeting_end`'s tokens). An AC/GC failure
+/// panics as itself.
 #[allow(clippy::too_many_arguments)]
 pub async fn place_on_owned<'a>(
+    cluster: &ClusterConnection,
+    prom: &PrometheusClient,
     auth: &AuthClient,
     gc: &'a GcClient,
     title: &str,
@@ -175,36 +173,14 @@ pub async fn place_on_owned<'a>(
     members: Option<usize>,
     attempts: u32,
 ) -> (Participant, OwnedMeeting<'a>) {
-    assert!(
-        users >= 1,
-        "place_on_owned needs at least the creating user"
-    );
-    let mut registered = Vec::new();
-    for i in 0..users {
-        registered.push(
-            auth.register_owned_user(format!("{title} {i}"))
-                .await
-                .token_and_name(),
-        );
-    }
+    let registered = RegisteredUsers::register(auth, title, users).await;
     let mut observed: Vec<Vec<String>> = Vec::new();
-    let mut missed = Vec::new();
+    let mut end: Option<EndProbe> = None;
     for attempt in 1..=attempts {
-        let created = gc
-            .create_meeting(&registered[0].0, &CreateMeetingRequest::new(title))
-            .await
-            .expect("GC should create the meeting");
-        let gc_join = gc
-            .join_meeting(&created.meeting_code, &registered[0].0)
-            .await
-            .expect("GC should issue a meeting token");
-        let first = mc_join_with(
-            first_label,
-            &gc_join,
-            &registered[0].1,
-            &JoinDeclaration::default(),
-        )
-        .await;
+        let invited = registered.invite(gc, title).await;
+        let first = invited
+            .join(0, first_label, &JoinDeclaration::default())
+            .await;
         let urls: Vec<String> = first
             .handler_set()
             .handlers
@@ -212,23 +188,24 @@ pub async fn place_on_owned<'a>(
             .map(|h| h.media_handler_url.clone())
             .collect();
         if placement_hit(&urls, owned_address, members) {
-            let rest = registered.split_off(1);
             return (
                 first,
                 OwnedMeeting {
-                    gc,
-                    meeting_code: created.meeting_code,
-                    rest,
+                    invited,
                     attempts: attempt,
-                    missed,
                 },
             );
         }
         observed.push(urls);
-        // A miss: leave gracefully (MC ends the meeting at once); the leg
-        // proves it ended with its own meeting. Not on the owned MH, so the
-        // owned MH stays load-free.
-        missed.push(first.leave());
+        // A miss: leave gracefully (MC ends the meeting at once) and prove
+        // it ended, now. Not on the owned MH, so the owned MH stays load-free.
+        if end.is_none() {
+            end = Some(EndProbe::open(cluster, prom).await);
+        }
+        end.as_ref()
+            .expect("opened above")
+            .leave_and_await_ended(&format!("{title} (placement miss {attempt})"), vec![first])
+            .await;
     }
     panic!(
         "{OWNED_MH_NOT_PLACED}: {attempts} meetings (derived for a miss probability <= \

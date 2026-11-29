@@ -17,10 +17,14 @@
 //!    `27_mc_slot_placement.rs` (frames forward only once MC has answered it
 //!    with a `sender_id`); that it is COUNTED, in-process by
 //!    `crates/mc-service/tests/media_coordination_integration.rs::notify_participant_connected_records_event_connected`.
-//! 5. `test_mh_disconnect_is_notified_to_mc_for_this_meeting` — after a clean
-//!    close, MC's own `Participant disconnected from MH` line for THIS
-//!    meeting id and participant (Loki, `fixtures::loki::MC_MH_DISCONNECTED`;
-//!    no counter: `mc_mh_notifications_received_total` is process-wide).
+//! 5. (Deleted 2026-11-28: its only evidence was an MC log line.) Nothing a
+//!    lone client can observe says MC was told of its MH disconnect. That MH
+//!    sends the notification when a client drops:
+//!    `crates/mh-service/tests/webtransport_integration.rs::mc_notify_connected_fires_on_join_and_disconnected_fires_on_client_drop`;
+//!    that MC receives and counts it:
+//!    `crates/mc-service/tests/media_coordination_integration.rs::notify_participant_disconnected_records_event_disconnected`.
+//!    What MC then DOES with a participant's lost media connection is
+//!    client-visible only to a peer, and is `27_mc_slot_placement.rs`'s.
 //! 6. (Retired at story 4 MH-1.) The provisional-accept / RegisterMeeting
 //!    timeout path it described is deleted (ADR-0039 §3): a dial for a meeting
 //!    MH holds no key for is DECLINED at accept, covered live by
@@ -99,7 +103,6 @@ use env_tests::fixtures::gc_client::{CreateMeetingRequest, GcClient, JoinMeeting
 use env_tests::fixtures::injection::{
     self, assert_mc_programmed_a_carrying_pod, injectable_handlers, Injection,
 };
-use env_tests::fixtures::loki;
 use env_tests::fixtures::mc_session::{self, connect_wt, McSession};
 use env_tests::fixtures::media::{
     assert_relayed_on_slot, bind_until_received, bind_until_received_each, drain, read_frame,
@@ -402,9 +405,6 @@ fn any_registered_mh(
 /// hold `jwt`/`handler_url` without holding the session. (`#[must_use]` would not
 /// do it: `let _ = …` both drops immediately AND silences the warning.)
 struct RegisteredMeeting {
-    /// The meeting's id (GC's join answer): the scope of meeting-scoped log
-    /// evidence.
-    meeting_id: uuid::Uuid,
     /// This member's `media_dial` token for `handler_url` (what MH admits on,
     /// ADR-0039 §5). A bearer credential: never in a panic or assert message.
     dial_token: String,
@@ -442,7 +442,6 @@ async fn join_with_registered_mh(
 
     let (handler_url, dial_token) = any_registered_mh(&join_response);
     RegisteredMeeting {
-        meeting_id: gc_join.meeting_id,
         dial_token,
         handler_url,
         _mc_session: session,
@@ -570,87 +569,6 @@ async fn test_mh_rejects_oversized_media_dial_token() {
     // base64 header) so we don't normalize logging realistic-looking tokens.
     let oversized = "A".repeat(9000);
     assert_mh_rejects(&handler_url, &oversized, &meeting.dial_token).await;
-}
-
-// ============================================================================
-// Scenario 5: MC is notified of THIS meeting's MH disconnect (Loki)
-// ============================================================================
-
-/// Test: After a client cleanly disconnects a WebTransport session from MH,
-/// MC received MH's `NotifyParticipantDisconnected` for THAT participant of
-/// THAT meeting (R-17): MC's own `Participant disconnected from MH` line,
-/// scoped to the test's meeting id and matched on the test's own user id (the
-/// token `sub` MH names the participant by).
-///
-/// Per-entity evidence only. The process-wide
-/// `mc_mh_notifications_received_total{event_type="disconnected"}` is not
-/// read: it rises for any meeting's disconnect. That the notification is
-/// COUNTED is proven in-process
-/// (`crates/mc-service/tests/media_coordination_integration.rs`).
-///
-/// On-call: if this fails, the MH connection-handler cleanup path
-/// (`crates/mh-service/src/webtransport/connection.rs`) may not be reached —
-/// check MH logs for "Connection closed and cleaned up" — or MH -> MC gRPC is
-/// failing (network policy egress :50052, MH's AC token).
-#[tokio::test]
-async fn test_mh_disconnect_is_notified_to_mc_for_this_meeting() {
-    let cluster = cluster().await;
-    // The evidence is MC's log line: fail now without Loki.
-    let loki_url = loki::require_loki(cluster).await;
-    let since_ns = loki::since_now_ns();
-
-    let auth_client = AuthClient::new(&cluster.ac_base_url);
-    let user = auth_client
-        .register_owned_user("MH MC Disconnect User")
-        .await;
-    // What MH names the participant by in its notification, and so what MC
-    // logs as `participant_id`: the verified token's `sub`, i.e. this test's
-    // own user id (not the per-join id of MC's `JoinResponse`).
-    let notified_as = user.user_id.to_string();
-    let (user_token, display_name) = user.token_and_name();
-
-    let meeting = join_with_registered_mh(
-        cluster,
-        &user_token,
-        &display_name,
-        "MH Disconnect Notification Test Meeting",
-    )
-    .await;
-    // Held for the whole test: `meeting` owns the MC session keeping it alive.
-    let (jwt, handler_url) = (meeting.dial_token.clone(), meeting.handler_url.clone());
-
-    let conn = connect_wt(&handler_url).await;
-    let (mut send, _recv) = send_jwt_on_bi_stream(&conn, &jwt).await;
-
-    // Clean close: finish the send stream (produces Ok(None) on the server's
-    // recv) and drop the connection. Matches the `ClientClosed` branch in
-    // `crates/mh-service/src/webtransport/connection.rs`.
-    send.finish()
-        .await
-        .expect("client send.finish() should succeed");
-    drop(conn);
-
-    // MC's own record, for THIS meeting and THIS participant. The chain is
-    // MH's fire-and-forget notify task -> gRPC -> MC's handler -> log ingest;
-    // the bound is the shared log-ingest ceiling (failure-only).
-    let scope = loki::MeetingScope {
-        cluster,
-        loki: loki_url,
-        meeting_id: meeting.meeting_id,
-        since_ns,
-    };
-    scope
-        .await_entry(
-            loki::MC_MH_DISCONNECTED,
-            env_tests::eventual::ConsistencyCategory::LogAggregation.timeout(),
-            Duration::from_secs(1),
-            "mh-disconnect-not-notified",
-            |es| {
-                es.iter()
-                    .position(|e| e.field("participant_id") == Some(notified_as.as_str()))
-            },
-        )
-        .await;
 }
 
 // ============================================================================
@@ -791,9 +709,6 @@ async fn install_s4(
 
 async fn server_mute_s4() {
     let cluster = cluster().await;
-    // This fn ends its meeting through the Loki-proved end path: fail at once
-    // without Loki, not after the whole scenario.
-    loki::require_loki(cluster).await;
     let prom = PrometheusClient::new(&cluster.prometheus_base_url);
     let window = participant::settle_window(cluster).await;
     let auth = AuthClient::new(&cluster.ac_base_url);
@@ -957,8 +872,7 @@ async fn server_mute_s4() {
 
     // CLEANUP: release PROVED before any session closes, then every
     // participant leaves and THIS meeting is proved ended on MC.
-    injection::release_and_end_meeting("S4 CLEANUP", injections, &cleanup, cluster, &prom, ps)
-        .await;
+    injection::release_and_end_meeting("S4 CLEANUP", injections, cluster, &prom, ps).await;
     drop(sessions);
 }
 
@@ -1055,7 +969,6 @@ async fn test_edge_churn_at_a_new_generation_does_not_stall_unrelated_egress() {
 
 async fn edge_churn() {
     let cluster = cluster().await;
-    loki::require_loki(cluster).await;
     let window = participant::settle_window(cluster).await;
     let auth = AuthClient::new(&cluster.ac_base_url);
     let gc = GcClient::new(&cluster.gc_base_url);
@@ -1153,7 +1066,6 @@ async fn edge_churn() {
     }
     phase(SEQ_CHURN_REMOVE, false, "CHURN REMOVE").await;
 
-    injection::release_and_end_meeting("CHURN CLEANUP", injections, &cleanup, cluster, &prom, ps)
-        .await;
+    injection::release_and_end_meeting("CHURN CLEANUP", injections, cluster, &prom, ps).await;
     drop(sessions);
 }

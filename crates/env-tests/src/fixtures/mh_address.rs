@@ -1,8 +1,13 @@
 //! R-28: the MH address invariant (ADR-0039 §7 "Kind"): every live MH
 //! incarnation owns a unique client-facing address — its slot's — for its
-//! whole life. The PURE verdict for `tests/42_mh_address_invariant.rs`, so it is
-//! unit-tested at Layer 4 against adverse inputs (every violation token below
-//! has a case that makes it fire).
+//! whole life. Two halves, one fixture ([`assert_addresses_unique`]):
+//!
+//! - the PURE structural verdict ([`check_address_invariant`]), unit-tested at
+//!   Layer 4 against adverse inputs (every violation token below has a case
+//!   that makes it fire);
+//! - the DIAL PROOF ([`assert_each_address_reaches_its_own_handler`]), the
+//!   same proof R-27 (`tests/43_mh_slot_publish_udp.rs`) makes, so both tests
+//!   and every pool leg's post-leg invariant share it.
 //!
 //! # Evidence, and why it is not a tautology
 //!
@@ -15,66 +20,83 @@
 //!    `configMapKeyRef` its advertise env var actually resolves through, and its
 //!    webtransport `hostPort`;
 //! 2. the slot ConfigMaps, read by label with kubectl (not via mh.sh);
-//! 3. the MH PROCESS: the `webtransport_advertise_address` field of its startup
-//!    log line ([`MH_STARTED`], `crates/mh-service/src/main.rs`) — what MH
-//!    registers with GC and hence what clients are handed. Read from LOKI
-//!    ([`startup_lines`]), never from `kubectl logs`: see "The startup line".
+//! 3. what a CLIENT is handed and what answers there (the dial proof). MH
+//!    publishes the address it advertises in exactly one place a client can
+//!    see: it registers it with GC, GC hands it to MC, and MC puts it in the
+//!    `MediaHandlerSet` a participant receives, beside a `media_dial` token
+//!    audience-bound to THAT handler's process id (ADR-0039 §5). So for a
+//!    meeting this fixture joins itself: every serving slot's address is in
+//!    some set it receives; the listener at that address ADMITS the token MC
+//!    minted for the handler registered there (held open,
+//!    `mh_close::assert_held_until`) and closes every other member's token
+//!    `WRONG_HANDLER` — a code MH sends only after verifying the token's
+//!    signature with this meeting's dial key. The process answering at slot
+//!    k's address is therefore the one that advertised slot k's address, and
+//!    is not the peer's.
 //!
-//! Whether that address actually ROUTES to that pod is R-27
-//! (`tests/43_mh_slot_publish_udp.rs`).
+//! No log line is read: the MH startup line this module used to take the
+//! advertised address from said what a process INTENDED to advertise; the set
+//! a client receives is what it did advertise, as GC accepted it.
 //!
-//! # The startup line: one source, Loki
+//! # What the dial proof covers, and what it cannot
 //!
-//! A baseline MH is long-lived (ADR-0038) and kubelet rotates its container
-//! log, so `kubectl logs` of such a pod starts mid-stream and no longer holds
-//! the startup line. Loki holds what kubelet rotated away, so Loki is THE
-//! source — for every pod, young or old, with no `kubectl logs` fallback (a
-//! fallback would hide which source answered). "The CURRENT process's line" is
-//! the [`MH_STARTED`] line in the pod's own stream at or after the current
-//! `mh-service` container's `startedAt` ([`container_started_ns`]; promtail's
-//! `cri` stage stamps each line with the node's CRI timestamp, the clock
-//! `startedAt` is on), so an in-place restart's predecessor line — same pod,
-//! same stream — is never read as the new process's.
-//!
-//! What bounds it (`infra/kubernetes/observability/`):
-//!
-//! - **No age-based deletion.** `loki.yaml` sets neither
-//!   `limits_config.retention_period` nor `compactor.retention_enabled`
-//!   (Loki's defaults: `0s` / `false` — keep forever).
-//!   `reject_old_samples_max_age: 168h` bounds INGESTION of old lines, not
-//!   how long an ingested line is kept.
-//! - **Storage lifetime is the bound.** `loki-config.yaml` mounts `/loki` on
-//!   an `emptyDir`: lines live as long as the `loki-0` POD (a container
-//!   restart keeps them; deleting or rescheduling the pod, or rebuilding the
-//!   cluster, drops them — and promtail does not re-ship what it already
-//!   sent). An MH pod that outlives a Loki pod therefore has no startup line:
-//!   `startup-line-missing`.
-//! - **One query spans `startedAt..now`**, and Loki's `max_query_length`
-//!   (default `30d1h`, not overridden) refuses a longer range with a 400: an
-//!   MH pod older than that fails `loki-query-failed`, loudly, not as
-//!   "missing".
-//!
-//! A just-started (run-owned or restarted) MH's line is awaited for the
-//! log-ingest bound ([`startup_line_ingest`]); Loki being down fails
-//! `PRECONDITION-loki-unavailable` ([`require_loki`]) before any read.
+//! - **A pod just restarted in place or replaced.** Covered. An MH turns
+//!   Ready only after GC accepted its registration, and the fixture settles
+//!   the pool first; a meeting created after that is handed the NEW process's
+//!   id for the slot's address, and only the new process admits its token. A
+//!   GC that still handed out the dead incarnation's id fails here
+//!   (`WRONG_HANDLER` on the slot's own token) — a real defect, loudly.
+//! - **More serving slots than one meeting's handler set.** Covered by
+//!   creating meetings until every serving slot appeared in a set (GC picks
+//!   `GC_MH_INITIAL_HANDLERS_PER_MEETING` handlers weighted-random): a
+//!   DERIVED attempt count (`owned_placement::placement_attempts`), each
+//!   meeting ended and proved ended before the next. The "is not the peer's"
+//!   half is then shown per meeting, between the members of one set — not
+//!   between every pair of slots. Two slots never co-placed are told apart by
+//!   the structural half (distinct `(node, hostPort)` bindings, each equal to
+//!   its slot's address port).
+//! - **NOT covered: a serving MH that GC never places.** A pod that is Ready
+//!   but not selectable (unregistered, unhealthy at GC, or registered under
+//!   another address) never appears in a set, so nothing can be dialled with
+//!   its own token. That FAILS (`slot-not-placed`) — it is never skipped —
+//!   but the failure cannot say which of those it is.
+//! - **NOT covered: fewer than two serving slots, or one handler per
+//!   meeting.** There is then no peer token to be refused, so "and no other"
+//!   has nothing to show: a loud PRECONDITION.
+//! - **NOT covered: unoccupied slots.** Nothing answers there; their
+//!   ConfigMaps' uniqueness is the structural half's.
+//! - A steady-state claim at the moment of the check, like every probe.
 //!
 //! # Tokens
 //!
-//! Every violation starts `R28 <token>:` with a token from [`TOKENS`]; the
-//! vacuity cases (no pods, no slot ConfigMaps, an empty policy selector) are
-//! PRECONDITIONs in the caller and the parse helpers, never violations, so a
-//! "nothing to check" result cannot be triaged as a content bug.
+//! Every structural violation starts `R28 <token>:` with a token from
+//! [`TOKENS`]; the vacuity cases (no pods, no slot ConfigMaps, an empty policy
+//! selector) are PRECONDITIONs in the caller and the parse helpers, never
+//! violations, so a "nothing to check" result cannot be triaged as a content
+//! bug. The dial proof's failures carry the caller's verdict prefix and one
+//! of [`SLOT_NOT_PLACED`] / [`FOREIGN_SET_ADDRESS`], or the caller's own
+//! design-failure text.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use proto_gen::dark_tower::signaling::v1::MhCloseCode;
 use serde_json::Value;
 
 use crate::cluster::ClusterConnection;
-use crate::eventual::ConsistencyCategory;
-use crate::fixtures::loki::{require_loki, Entry, Scope, ScopeKey, MH_STARTED};
+use crate::fixtures::mc_session::JoinDeclaration;
+use crate::fixtures::mc_session::{self, try_connect_wt};
+use crate::fixtures::meeting_end::EndProbe;
+use crate::fixtures::mh_close::{held_until, session_close, CLOSE_WITHIN, HELD_FOR};
 use crate::fixtures::mh_pool::{PoolSnapshot, SlotState};
+use crate::fixtures::owned_placement::{
+    placement_attempts, INITIAL_HANDLERS_KEY, PLACEMENT_MISS_CEILING,
+};
+use crate::fixtures::participant::{
+    try_dial_token_for, Participant, RegisteredUsers, TRIAGE_HANDLER_SET,
+};
+use crate::fixtures::{AuthClient, GcClient, PrometheusClient};
 
 /// The MH container (template invariant; also the restart-alert key).
 pub const MH_CONTAINER: &str = "mh-service";
@@ -86,10 +108,6 @@ pub const ADDRESS_KEY: &str = "MH_WEBTRANSPORT_ADVERTISE_ADDRESS";
 pub const HOST_PORT_KEY: &str = "MH_HOST_PORT";
 /// The label every slot ConfigMap and every pool pod carries.
 pub const SLOT_LABEL: &str = "dark-tower.io/mh-slot";
-/// The startup-log field (tracing JSON, under `fields`) carrying the address;
-/// pinned to MH's emitter by [`MH_STARTED`]'s `EMITTERS` row.
-pub const LOG_FIELD: &str = "webtransport_advertise_address";
-
 /// Every violation token, ONE list (a unit test pins that each fires).
 pub const TOKENS: &[&str] = &[
     "pod-set-mismatch",
@@ -100,7 +118,6 @@ pub const TOKENS: &[&str] = &[
     "ref-mismatch",
     "hostport-mismatch",
     "address-port",
-    "advertised-mismatch",
     "duplicate-address",
     "duplicate-hostport",
     "policy-labels",
@@ -221,189 +238,16 @@ pub fn address_port(address: &str) -> Result<u16, String> {
     address_authority(address).map(|(_, port)| port)
 }
 
-/// PURE: when the CURRENT `mh-service` container of `pod` (a kubectl pod
-/// object) started, as Loki nanoseconds: `status.containerStatuses[mh-service]
-/// .state.running.startedAt`. After an in-place restart this is the NEW
-/// container's start.
-///
-/// # Errors
-/// The container has no status, is not running, or `startedAt` is not RFC 3339.
-pub fn container_started_ns(pod: &Value) -> Result<u128, String> {
-    let name = pod_name(pod);
-    let started = pod
-        .pointer("/status/containerStatuses")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|c| c.get("name").and_then(Value::as_str) == Some(MH_CONTAINER))
-        .ok_or_else(|| format!("pod {name} has no {MH_CONTAINER} container status"))?
-        .pointer("/state/running/startedAt")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("pod {name}: the {MH_CONTAINER} container is not running"))?;
-    chrono::DateTime::parse_from_rfc3339(started)
-        .ok()
-        .and_then(|t| t.timestamp_nanos_opt())
-        .and_then(|ns| u128::try_from(ns).ok())
-        .ok_or_else(|| format!("pod {name}: startedAt {started:?} is not an RFC 3339 instant"))
-}
-
-/// PURE: the one value of `fields.<field>` across `startup` — the
-/// [`MH_STARTED`] lines of ONE container incarnation ([`startup_lines`]; a
-/// process logs the line once, so they must agree).
-fn startup_field(startup: &[Entry], field: &str) -> Result<String, String> {
-    let values: BTreeSet<&str> = startup.iter().filter_map(|e| e.field(field)).collect();
-    match values.len() {
-        1 => Ok(values.into_iter().next().expect("one").to_string()),
-        0 => Err(format!(
-            "startup-line-missing: {} `{}` line(s) (the MH startup line, \
-             crates/mh-service/src/main.rs) and none carries fields.{field}: the line changed \
-             shape (its pin: MH_STARTED in crates/env-tests/src/fixtures/loki.rs)",
-            startup.len(),
-            MH_STARTED.message
-        )),
-        n => Err(format!(
-            "startup-line-ambiguous: {n} distinct {field} values ({values:?}) in the startup \
-             line(s) of one container incarnation"
-        )),
-    }
-}
-
-/// PURE: the address the MH process logged at startup:
-/// `fields.webtransport_advertise_address` of its [`MH_STARTED`] line(s)
-/// (`startup`, as [`startup_lines`] read them).
-///
-/// # Errors
-/// `startup-line-missing` (no line, or it no longer carries the field) or
-/// `startup-line-ambiguous` (two values) — distinct from an address MISMATCH,
-/// which is a violation.
-pub fn advertised_in_log(startup: &[Entry]) -> Result<String, String> {
-    startup_field(startup, LOG_FIELD)
-}
-
-/// The startup line's field naming the process's own handler id; pinned to
-/// MH's emitter by [`MH_STARTED`]'s `EMITTERS` row.
-pub const HANDLER_ID_FIELD: &str = "handler_id";
-
-/// PURE: the handler id the MH process logged at startup: `fields.handler_id`
-/// of the SAME [`MH_STARTED`] line(s) [`advertised_in_log`] reads. It is the
-/// id MH registers with at GC and answers MC with, generated per process, so
-/// an in-place restart has a NEW one.
-///
-/// # Errors
-/// `startup-line-missing` (no startup line, or it carries no handler id) or
-/// `startup-line-ambiguous` (two values in one incarnation's lines).
-pub fn handler_id_in_log(startup: &[Entry]) -> Result<String, String> {
-    startup_field(startup, HANDLER_ID_FIELD)
-}
-
-/// How long [`startup_lines`] waits for the line: the log-ingest bound. The
-/// line is already WRITTEN when it is asked for (the pod is Ready, and MH logs
-/// it before it serves), so only ingestion is waited for; on a long-lived pod
-/// the first read answers.
-#[must_use]
-pub fn startup_line_ingest() -> Duration {
-    ConsistencyCategory::LogAggregation.timeout()
-}
-
-/// How often [`startup_lines`] re-reads Loki while it waits (a cadence).
-const STARTUP_LINE_POLL: Duration = Duration::from_secs(1);
-
-/// THE one reader of the MH startup line: the [`MH_STARTED`] line(s) of the
-/// process CURRENTLY running in `pod` (a kubectl pod object), from LOKI — the
-/// pod's own stream, at or after its current container's
-/// [`container_started_ns`]. See the module doc ("The startup line") for why
-/// Loki, and what bounds it. Never empty.
-///
-/// # Panics
-/// `PRECONDITION (mh-container-start)` if the pod names no running MH
-/// container; `startup-line-missing` if Loki holds no such line for that pod
-/// within [`startup_line_ingest`]; `loki-query-failed` on a query failure
-/// (never read as "missing").
-pub async fn startup_lines(cluster: &ClusterConnection, loki: &str, pod: &Value) -> Vec<Entry> {
-    let name = pod_name(pod);
-    let since_ns = container_started_ns(pod)
-        .unwrap_or_else(|e| panic!("PRECONDITION (mh-container-start): {e}"));
-    let ingest = startup_line_ingest();
-    let scope = Scope {
-        cluster,
-        loki: loki.to_string(),
-        key: ScopeKey::pod(name).unwrap_or_else(|e| panic!("PRECONDITION (loki-scope): {e}")),
-        since_ns,
-    };
-    scope
-        .poll_until(
-            MH_STARTED,
-            Instant::now() + ingest,
-            STARTUP_LINE_POLL,
-            |es| (!es.is_empty()).then(|| es.to_vec()),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "startup-line-missing: Loki holds no `{}` line (target `{}`; the MH startup \
-                 line, crates/mh-service/src/main.rs) in pod {name}'s stream at or after its \
-                 {MH_CONTAINER} container's start ({since_ns} ns) within {ingest:?} \
-                 (LogQL `{}`). Loki deletes nothing by age but stores on \
-                 an emptyDir (infra/kubernetes/observability/loki-config.yaml), so either the \
-                 loki-0 pod was replaced AFTER this MH started (compare `kubectl get pod loki-0 \
-                 -n dark-tower-observability` with the MH pod's age) — then re-incarnate that MH \
-                 so it logs the line again (`$DT_MH_SH upgrade` after a template change, or \
-                 drain + up its slot) — or promtail is not shipping this pod, or the line was \
-                 reworded (its pin: MH_STARTED in crates/env-tests/src/fixtures/loki.rs). This \
-                 is NOT an address mismatch",
-                MH_STARTED.message,
-                MH_STARTED.target,
-                scope.key.logql(MH_STARTED)
-            )
-        })
-}
-
-/// The handler id of the mh-service process CURRENTLY running in `pod`
-/// ([`handler_id_in_log`] of its [`startup_lines`]): how a test learns the id
-/// its own MH registered with, to scope log evidence to that handler
-/// ([`crate::fixtures::loki::HandlerScope`]). Re-read after an in-place
-/// restart: the new process has a new id, and the read is bounded below by
-/// the new container's start, so the predecessor's line cannot answer.
-///
-/// Works for a long-lived BASELINE MH too (Loki holds the line kubelet
-/// rotated out of the pod's log). A leg that wants the id of the handler
-/// behind a `handler_ref` of ITS meeting still takes it from MC's own lines
-/// (`resilience_legs::handler_id_of_ref`): that is per-meeting evidence.
-///
-/// # Panics
-/// `PRECONDITION-loki-unavailable`; PRECONDITION if the pod cannot be read;
-/// as [`startup_lines`]; PRECONDITION if its lines name no single handler id.
-pub async fn live_handler_id(cluster: &ClusterConnection, pod: &str) -> String {
-    let loki = require_loki(cluster).await;
-    let name = pod.to_string();
-    let object = crate::fixtures::kube::blocking(move || {
-        crate::fixtures::kube::kubectl_get_json(&["pod", &name, "-n", crate::NAMESPACE])
-            .unwrap_or_else(|e| panic!("PRECONDITION (mh-pod): {e}"))
-    })
-    .await;
-    let startup = startup_lines(cluster, &loki, &object).await;
-    handler_id_in_log(&startup)
-        .unwrap_or_else(|e| panic!("PRECONDITION (mh-handler-id): {e} (pod {pod})"))
-}
-
-/// A live pool pod, with the process-observed address.
-#[derive(Clone, Debug)]
-pub struct ObservedPod {
-    /// The pod object as kubectl returned it.
-    pub pod: Value,
-    /// [`advertised_in_log`] of its current container's [`startup_lines`].
-    pub logged_address: String,
-}
-
-/// PURE R-28 verdict. `pods` are EVERY non-terminating `app=mh-service` pod
-/// (kubectl), `pool` is `mh.sh list --json`, `cms` the slot ConfigMaps
+/// PURE R-28 structural verdict. `pods` are EVERY non-terminating
+/// `app=mh-service` pod object (kubectl), `pool` is `mh.sh list --json`, `cms`
+/// the slot ConfigMaps
 /// (kubectl), `policy_labels` the live `networkpolicy/mh-service`
 /// `podSelector.matchLabels`. Returns every violation (empty = holds) and the
 /// number of pods fully checked (the caller asserts it equals `pods.len()`).
 #[must_use]
 pub fn check_address_invariant(
     pool: &PoolSnapshot,
-    pods: &[ObservedPod],
+    pods: &[Value],
     cms: &BTreeMap<u32, SlotConfigMap>,
     policy_labels: &BTreeMap<String, String>,
 ) -> (Vec<String>, usize) {
@@ -411,7 +255,7 @@ pub fn check_address_invariant(
     let mut checked = 0usize;
 
     // (a) The pool mh.sh reports IS the set of MH pods kubectl sees.
-    let kube_names: BTreeSet<&str> = pods.iter().map(|p| pod_name(&p.pod)).collect();
+    let kube_names: BTreeSet<&str> = pods.iter().map(pod_name).collect();
     let list_names: BTreeSet<&str> = pool.slots.iter().filter_map(|s| s.pod.as_deref()).collect();
     if kube_names != list_names {
         v.push(format!(
@@ -452,25 +296,17 @@ pub fn check_address_invariant(
         &mut v,
     );
 
-    let mut logged: Vec<(String, String)> = Vec::new();
     let mut host_bindings: Vec<(String, String)> = Vec::new();
     for p in pods {
         let before = v.len();
         if let Some(seen) = check_pod(pool, p, cms, policy_labels, &mut v) {
-            logged.push((p.logged_address.clone(), seen.name.clone()));
             host_bindings.push((seen.host_binding, seen.name));
         }
         if v.len() == before {
             checked += 1;
         }
     }
-    // (d) process-observed addresses and (node, hostPort) bindings are unique.
-    duplicates(
-        logged.into_iter(),
-        "duplicate-address",
-        "advertised address",
-        &mut v,
-    );
+    // (d) (node, hostPort) bindings are unique.
     duplicates(
         host_bindings.into_iter(),
         "duplicate-hostport",
@@ -492,14 +328,14 @@ struct PodSeen {
 /// ConfigMap): nothing slot-relative can then be checked.
 fn check_pod(
     pool: &PoolSnapshot,
-    p: &ObservedPod,
+    pod: &Value,
     cms: &BTreeMap<u32, SlotConfigMap>,
     policy_labels: &BTreeMap<String, String>,
     v: &mut Vec<String>,
 ) -> Option<PodSeen> {
-    let name = pod_name(&p.pod).to_string();
+    let name = pod_name(pod).to_string();
     // (b) slot label -> exactly that slot's ConfigMap.
-    let Some(slot) = label(&p.pod, SLOT_LABEL).and_then(|s| s.parse::<u32>().ok()) else {
+    let Some(slot) = label(pod, SLOT_LABEL).and_then(|s| s.parse::<u32>().ok()) else {
         v.push(format!(
             "R28 slot-label: pod {name} has no numeric {SLOT_LABEL} label"
         ));
@@ -513,7 +349,7 @@ fn check_pod(
         return None;
     };
     if let Some(entry) = pool.slots.iter().find(|s| s.slot == slot) {
-        let ip = p.pod.pointer("/status/podIP").and_then(Value::as_str);
+        let ip = pod.pointer("/status/podIP").and_then(Value::as_str);
         if entry.pod.as_deref() != Some(name.as_str()) || entry.pod_ip.as_deref() != ip {
             v.push(format!(
                 "R28 list-mismatch: pod {name} (ip {ip:?}) is labelled slot {slot}, but mh.sh \
@@ -522,7 +358,7 @@ fn check_pod(
             ));
         }
     }
-    let c = container(&p.pod);
+    let c = container(pod);
     let env_ref = c
         .and_then(|c| c.get("env"))
         .and_then(Value::as_array)
@@ -568,18 +404,12 @@ fn check_pod(
         )),
         Err(e) => v.push(format!("R28 address-port: slot {slot}: {e}")),
     }
-    // (c) the PROCESS advertises its slot's address.
-    if p.logged_address != cm.address {
-        v.push(format!(
-            "R28 advertised-mismatch: pod {name} (slot {slot}) process advertises {}, but \
-             its slot ConfigMap {} carries {}",
-            p.logged_address, cm.name, cm.address
-        ));
-    }
+    // (c) that the PROCESS advertises its slot's address is the dial proof's
+    // (`assert_each_address_reaches_its_own_handler`), not a structural read.
     // S1: the live MH NetworkPolicy selects this pod.
     let missing: Vec<String> = policy_labels
         .iter()
-        .filter(|(k, val)| label(&p.pod, k) != Some(val.as_str()))
+        .filter(|(k, val)| label(pod, k) != Some(val.as_str()))
         .map(|(k, val)| format!("{k}={val}"))
         .collect();
     if !missing.is_empty() {
@@ -588,8 +418,7 @@ fn check_pod(
              labels {missing:?}: the MH policy does not govern it"
         ));
     }
-    let host_ip = p
-        .pod
+    let host_ip = pod
         .pointer("/status/hostIP")
         .and_then(Value::as_str)
         .unwrap_or("?");
@@ -724,33 +553,36 @@ pub async fn live_mh_addresses_by_pod() -> BTreeMap<String, String> {
 pub const MH_POLICY: &str = "mh-service";
 
 /// R-28 on the live cluster: every live MH pod's client-facing address is
-/// UNIQUE and is ITS SLOT's. THE one live gather for [`check_address_invariant`]
-/// (hoisted from `tests/42_mh_address_invariant.rs`, its first caller; every
-/// resilience leg calls it after the leg, so the invariant is re-proved across
-/// drain / crash restart / freeze). It reads:
+/// UNIQUE and is ITS SLOT's, and each address reaches exactly the handler
+/// advertised there. THE one live gather for [`check_address_invariant`]
+/// plus the dial proof ([`assert_each_address_reaches_its_own_handler`]);
+/// `tests/42_mh_address_invariant.rs` and every pool leg call it (after the
+/// leg, so the invariant is re-proved across drain / crash restart / freeze).
+/// It reads:
 ///
 /// - every non-terminating `app=mh-service` pod (kubectl), after the pool has
 ///   settled (every MH pod Ready, none Terminating) — a steady-state claim;
 /// - the pool, `mh.sh list --json` (enumeration only, never the evidence);
 /// - the slot ConfigMaps, by label (kubectl, not mh.sh);
-/// - each pod's current process's startup line, from Loki ([`startup_lines`]),
-///   for the address the PROCESS advertises;
-/// - `networkpolicy/mh-service`'s podSelector.
+/// - `networkpolicy/mh-service`'s podSelector;
+/// - and, for the address each PROCESS advertises, the handler sets of
+///   meetings it creates itself (module doc, evidence 3).
+///
+/// It CREATES meetings (and ends each, proved): a caller holding a live
+/// meeting of its own is unaffected, but the serving MHs briefly carry one
+/// more.
 ///
 /// Returns `(pods checked, slot ConfigMaps)` for the caller's PASS line.
 ///
 /// # Panics
-/// `PRECONDITION-loki-unavailable` before anything is read; PRECONDITION on
-/// an unreadable input or a vacuous pool (baseline 0, fewer pods than the
-/// baseline, an unserving pod); `R28 startup-line-missing` /
-/// `R28 startup-line-ambiguous` ([`startup_lines`], [`advertised_in_log`]);
-/// `R28 <token>:` violations from [`check_address_invariant`]; and if any pod
-/// skipped a per-pod check.
+/// PRECONDITION on an unreadable input or a vacuous pool (baseline 0, fewer
+/// pods than the baseline, an unserving pod); `R28 <token>:` violations from
+/// [`check_address_invariant`]; if any pod skipped a per-pod check; and as
+/// [`assert_each_address_reaches_its_own_handler`] under the `R28` verdict.
 pub async fn assert_addresses_unique(cluster: &ClusterConnection) -> (usize, usize) {
     use crate::fixtures::kube::{
         kubectl_get_json, settled_serving_pods, MH_POD_SETTLE, MH_SELECTOR,
     };
-    let loki = require_loki(cluster).await;
     // Settle first, then read the pool: the invariant is a steady-state claim.
     let (doc, serving) =
         settled_serving_pods(MH_SELECTOR, MH_POD_SETTLE.timeout(), "mh-pods-unserving").await;
@@ -789,33 +621,347 @@ pub async fn assert_addresses_unique(cluster: &ClusterConnection) -> (usize, usi
     )
     .unwrap_or_else(|e| panic!("PRECONDITION (policy-selector): {e}"));
 
-    let mut observed: Vec<ObservedPod> = Vec::with_capacity(pods.len());
-    for pod in pods {
-        let startup = startup_lines(cluster, &loki, &pod).await;
-        let logged_address = advertised_in_log(&startup)
-            .unwrap_or_else(|e| panic!("R28 {e} (pod {})", pod_name(&pod)));
-        observed.push(ObservedPod {
-            pod,
-            logged_address,
-        });
-    }
-
-    let (violations, checked) = check_address_invariant(&pool, &observed, &cms, &policy_labels);
+    let (violations, checked) = check_address_invariant(&pool, &pods, &cms, &policy_labels);
     assert!(
         violations.is_empty(),
         "R-28 address invariant violated ({} slot ConfigMaps, {} MH pods):\n  {}",
         cms.len(),
-        observed.len(),
+        pods.len(),
         violations.join("\n  ")
     );
     // Positive control: every pod went through every per-pod check.
     assert_eq!(
         checked,
-        observed.len(),
+        pods.len(),
         "only {checked} of {} MH pods were fully checked",
-        observed.len()
+        pods.len()
     );
-    (observed.len(), cms.len())
+
+    // The dial proof, over the pods just checked: each pod's address is its
+    // slot ConfigMap's (the structural verdict above), read by kubectl.
+    let targets: Vec<SlotTarget> = pods
+        .iter()
+        .map(|pod| {
+            let slot: u32 = label(pod, SLOT_LABEL)
+                .and_then(|s| s.parse().ok())
+                .expect("checked above: every pod carries a numeric slot label");
+            SlotTarget {
+                slot,
+                address: cms
+                    .get(&slot)
+                    .expect("checked above: every pod's slot has a ConfigMap")
+                    .address
+                    .clone(),
+                pod: pod_name(pod).to_string(),
+            }
+        })
+        .collect();
+    assert_each_address_reaches_its_own_handler(&R28_DIAL, cluster, &targets).await;
+    (pods.len(), cms.len())
+}
+
+/// One serving slot the dial proof covers: its address and its pod (for
+/// messages).
+#[derive(Clone, Debug)]
+pub struct SlotTarget {
+    pub slot: u32,
+    pub address: String,
+    pub pod: String,
+}
+
+/// How a caller names the dial proof's failures: its requirement, the token
+/// for "the address does not reach the handler advertised there", and what a
+/// reader must do about it.
+#[derive(Clone, Copy, Debug)]
+pub struct DialVerdict {
+    /// The requirement id every message starts with (`R27`, `R28`).
+    pub requirement: &'static str,
+    /// The token for a handshake / own-token / peer-token failure.
+    pub token: &'static str,
+    /// Appended to each such failure.
+    pub action: &'static str,
+}
+
+/// R-28's reading of a dial failure.
+pub const R28_DIAL: DialVerdict = DialVerdict {
+    requirement: "R28",
+    token: "address-not-own-handler",
+    action: "The MH answering on a slot's address is not the one advertised there (a crossed \
+             slot mapping, or GC handing out a dead incarnation's id for the address)",
+};
+
+/// Reason token: a serving slot never appeared in a handler set within the
+/// derived number of meetings, so its address could not be dialled with its
+/// own handler's token.
+pub const SLOT_NOT_PLACED: &str = "slot-not-placed";
+/// Reason token: a handler set names an address no serving slot owns.
+pub const FOREIGN_SET_ADDRESS: &str = "foreign-set-address";
+
+/// Bound on one client handshake (a lost Initial is retransmitted well
+/// inside it).
+const HANDSHAKE_BOUND: Duration = Duration::from_secs(15);
+
+/// THE dial proof (module doc, evidence 3): UDP to each of `targets`'
+/// addresses is answered by THAT slot's own handler and no other member of
+/// the meeting's set. One home for R-27 (`tests/43_mh_slot_publish_udp.rs`),
+/// R-28 ([`assert_addresses_unique`]) and every pool leg's post-leg invariant.
+///
+/// It creates meetings — one participant each, the SAME user every time
+/// (registered once: [`RegisteredUsers`]), joined through GC and MC —
+/// until every target appeared in a received `MediaHandlerSet`; the attempt
+/// count is derived ([`placement_attempts`] over the targets and GC's live
+/// [`INITIAL_HANDLERS_KEY`]). Per meeting, for every member of its set not
+/// yet proven: a bare handshake (so a transport failure is reported as one),
+/// then a session with the member's OWN `media_dial` token, then every other
+/// member's token at the same address, each closed `WRONG_HANDLER`; the own
+/// sessions must still be open [`HELD_FOR`] after the last of those closes.
+/// Each meeting is ended and its end proved ([`EndProbe`]) before the next
+/// — and before any FAILURE is raised: a failed proof leaves its meeting
+/// first (the orphan class of `meeting_end`), then panics with its own
+/// message unchanged; a failed end is appended to it ([`after_meeting_end`]).
+/// Everything observed is on the fixture's own meetings and sessions.
+///
+/// Returns the number of meetings it used.
+///
+/// # Panics
+/// PRECONDITION (`{TRIAGE_HANDLER_SET}`) with fewer than two targets or one
+/// handler per meeting; `<requirement> <token>` on a handshake, own-token or
+/// peer-token failure; `<requirement> foreign-set-address`;
+/// `<requirement> slot-not-placed`; the meeting-end tokens.
+pub async fn assert_each_address_reaches_its_own_handler(
+    verdict: &DialVerdict,
+    cluster: &ClusterConnection,
+    targets: &[SlotTarget],
+) -> u32 {
+    let req = verdict.requirement;
+    let gc_pods = crate::fixtures::gc_fleet::live_gc_pods().await;
+    let per_meeting = crate::fixtures::kube::blocking(move || {
+        crate::fixtures::kube::configmap_u64(&gc_pods.configmap, INITIAL_HANDLERS_KEY)
+    })
+    .await;
+    assert!(
+        targets.len() >= 2 && per_meeting >= 2,
+        "{TRIAGE_HANDLER_SET}: {req} PRECONDITION — {} serving slot(s), \
+         {INITIAL_HANDLERS_KEY}={per_meeting}: the dial proof needs a PEER handler in the same \
+         meeting (\"and no other\" is a peer's token being refused), so at least 2 serving \
+         slots and 2 handlers per meeting. Nothing was created",
+        targets.len()
+    );
+    let attempts = placement_attempts(
+        targets.len(),
+        usize::try_from(per_meeting).unwrap_or(usize::MAX),
+        PLACEMENT_MISS_CEILING,
+    )
+    .unwrap_or_else(|e| panic!("{req} PRECONDITION (dial-proof-attempts): {e}"));
+
+    let auth = AuthClient::new(&cluster.ac_base_url);
+    let gc = GcClient::new(&cluster.gc_base_url);
+    let prom = PrometheusClient::new(&cluster.prometheus_base_url);
+    // No pod changes while this runs (a steady-state check), so one probe —
+    // its forwards — serves every meeting below.
+    let end = EndProbe::open(cluster, &prom).await;
+
+    // Registered ONCE: this proof runs after most pool legs with an attempt
+    // count that grows with the pool, and AC limits registrations per IP.
+    let title = format!("{req} address dial proof");
+    let user = RegisteredUsers::register(&auth, &title, 1).await;
+
+    let mut proven: BTreeSet<u32> = BTreeSet::new();
+    let mut observed: Vec<Vec<String>> = Vec::new();
+    let mut meetings = 0;
+    while proven.len() < targets.len() && meetings < attempts {
+        meetings += 1;
+        let a = user
+            .invite(&gc, &title)
+            .await
+            .join(0, "A", &JoinDeclaration::default())
+            .await;
+        // `a` is joined from here to the leave below, and NOTHING in between
+        // panics: every failure of the proof is a value, so the meeting is
+        // ended on every path before anything is raised.
+        let offered = a.offered();
+        let dialled = match set_members(req, &offered, targets) {
+            Ok(members)
+                if members.len() >= 2 && members.iter().any(|t| !proven.contains(&t.slot)) =>
+            {
+                dial_members(verdict, &a, &members)
+                    .await
+                    .map(|()| members.iter().map(|t| t.slot).collect())
+            }
+            Ok(_) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        };
+        let ended = end
+            .try_leave_and_await_ended(&format!("{req} DIAL-PROOF END"), vec![a])
+            .await;
+        match after_meeting_end(dialled, ended) {
+            Ok(slots) => proven.extend(slots),
+            Err(failure) => panic!("{failure}"),
+        }
+        observed.push(offered);
+    }
+    let missing: Vec<(u32, &str, &str)> = targets
+        .iter()
+        .filter(|t| !proven.contains(&t.slot))
+        .map(|t| (t.slot, t.address.as_str(), t.pod.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{TRIAGE_HANDLER_SET}: {req} {SLOT_NOT_PLACED}: serving slot(s) {missing:?} (slot, \
+         address, pod) appeared with a peer in none of {meetings} meeting(s)' handler sets \
+         (derived for a miss probability <= {PLACEMENT_MISS_CEILING} over {} serving slots at \
+         {INITIAL_HANDLERS_KEY}={per_meeting}); observed sets {observed:?}. That MH is Ready but \
+         GC does not place meetings on it under its slot's address: not registered, not \
+         selectable, or registered under another address — the dial proof cannot say which, \
+         because nothing can be dialled with its token (`$DT_MH_SH list`; gc_mh_available)",
+        targets.len()
+    );
+    eprintln!(
+        "{req}: each of {} serving slot(s)' addresses reaches its own handler (own dial token \
+         held, every set peer's refused WRONG_HANDLER), over {meetings} meeting(s): {:?}",
+        targets.len(),
+        targets
+            .iter()
+            .map(|t| (t.slot, &t.address))
+            .collect::<Vec<_>>()
+    );
+    meetings
+}
+
+/// PURE: the serving slots a meeting's handler set (`offered`) names, in set
+/// order.
+///
+/// # Errors
+/// `<req> foreign-set-address`: the set names an address no target owns.
+pub fn set_members<'t>(
+    req: &str,
+    offered: &[String],
+    targets: &'t [SlotTarget],
+) -> Result<Vec<&'t SlotTarget>, String> {
+    offered
+        .iter()
+        .map(|url| {
+            targets.iter().find(|t| t.address == *url).ok_or_else(|| {
+                format!(
+                    "{req} {FOREIGN_SET_ADDRESS}: this meeting's MediaHandlerSet {offered:?} \
+                     names {url}, which no serving slot owns (serving: {:?}): a client was \
+                     handed an address no live MH pod advertises",
+                    targets
+                        .iter()
+                        .map(|t| (t.slot, &t.address))
+                        .collect::<Vec<_>>()
+                )
+            })
+        })
+        .collect()
+}
+
+/// PURE: what one dial-proof meeting reports once it has been ended. The
+/// proof's own failure (`dialled`) is reported UNCHANGED when the meeting
+/// ended cleanly; a failure to end it is appended after it, never put in its
+/// place. With the proof passed, a failed end is the failure.
+///
+/// # Errors
+/// The message the fixture panics with.
+pub fn after_meeting_end<T>(
+    dialled: Result<T, String>,
+    ended: Result<(), String>,
+) -> Result<T, String> {
+    match (dialled, ended) {
+        (Ok(v), Ok(())) => Ok(v),
+        (Ok(_), Err(end)) => Err(end),
+        (Err(original), Ok(())) => Err(original),
+        (Err(original), Err(end)) => Err(format!(
+            "{original}\n  ALSO, ending this dial-proof meeting afterwards failed (a \
+             consequence or a second fault; the failure above came first): {end}"
+        )),
+    }
+}
+
+/// The dial proof on ONE meeting's set: `a` holds one token per member.
+///
+/// # Errors
+/// `<requirement> <token>` on a handshake, own-token or peer-token failure.
+/// It never panics: the caller must end `a`'s meeting before it reports.
+async fn dial_members(
+    verdict: &DialVerdict,
+    a: &Participant,
+    members: &[&SlotTarget],
+) -> Result<(), String> {
+    let (req, token, action) = (verdict.requirement, verdict.token, verdict.action);
+    let mut own = Vec::new();
+    for t in members {
+        let (slot, address, pod) = (t.slot, &t.address, &t.pod);
+        // Handshake first, alone, so a transport failure is reported as one.
+        let handshake = tokio::time::timeout(HANDSHAKE_BOUND, try_connect_wt(address))
+            .await
+            .map_err(|_| {
+                format!(
+                    "{req} {token}: slot {slot} ({address}, pod {pod}): no handshake within \
+                     {HANDSHAKE_BOUND:?}. {action}"
+                )
+            })?;
+        drop(handshake.map_err(|e| {
+            format!(
+                "{req} {token}: slot {slot} ({address}, pod {pod}): the client handshake \
+                 failed: {e}. UDP from the runner to this slot's address did not complete a \
+                 round trip. {action}"
+            )
+        })?);
+        // The slot's OWN token, dialled first and held.
+        let own_token = try_dial_token_for(req, a, address)?;
+        let session = mc_session::try_mh_connect(address, own_token.expose())
+            .await
+            .map_err(|e| {
+                format!(
+                    "{req} {token}: slot {slot} ({address}, pod {pod}): the handshake \
+                     completed a moment ago but the media dial failed: {e}. {action}"
+                )
+            })?;
+        own.push((t, session));
+    }
+    // Every PEER member's token, dialled at each slot's address, is refused
+    // as another handler's.
+    for t in members {
+        for peer in members.iter().filter(|p| p.slot != t.slot) {
+            let ctx = format!(
+                "{req} {token}: slot {} ({}, pod {}) dialled with the token MC minted for slot \
+                 {}'s handler ({}, pod {}) — anything but WRONG_HANDLER means the MH answering \
+                 on this slot's address is not this slot's own, or does not hold this meeting. \
+                 {action}",
+                t.slot, t.address, t.pod, peer.slot, peer.address, peer.pod
+            );
+            let peer_token = try_dial_token_for(req, a, &peer.address)?;
+            let wrong = mc_session::try_mh_connect(&t.address, peer_token.expose())
+                .await
+                .map_err(|e| format!("{ctx}: the dial itself failed: {e}"))?;
+            session_close(
+                wrong.connection(),
+                MhCloseCode::WrongHandler,
+                CLOSE_WITHIN,
+                &ctx,
+            )
+            .await?;
+        }
+    }
+    // The own-token sessions, opened before those, are ADMITTED: still open
+    // one admission window after the last peer close (one home for that
+    // window: `mh_close`; ONE window for all of them, they are all older).
+    let until = std::time::Instant::now() + HELD_FOR;
+    for (t, session) in &own {
+        held_until(
+            session.connection(),
+            until,
+            &format!(
+                "{req} {token}: slot {} ({}, pod {}): the MH answering on this slot's address \
+                 ended the session dialled with this slot's OWN handler's token, so it is not \
+                 the handler registered at this address. {action}",
+                t.slot, t.address, t.pod
+            ),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// The pod names serving the handler urls in `set` (a participant's
@@ -880,13 +1026,6 @@ mod tests {
                              {"name": WT_PORT_NAME, "containerPort": 4434, "protocol": "UDP", "hostPort": host_port}]}]}})
     }
 
-    fn observed(pod: Value, addr: &str) -> ObservedPod {
-        ObservedPod {
-            pod,
-            logged_address: addr.to_string(),
-        }
-    }
-
     fn entry(slot: u32, port: u16, addr: &str, pod: Option<(&str, &str)>) -> Value {
         json!({"slot": slot, "host_port": port, "address": addr,
                "pod_ip": pod.map(|p| p.1), "pod_uid": pod.map(|_| "u"),
@@ -913,40 +1052,106 @@ mod tests {
         .expect("valid")
     }
 
-    fn good_pods() -> Vec<ObservedPod> {
+    fn good_pods() -> Vec<Value> {
         vec![
-            observed(
-                pod(
-                    "mh-s0-a",
-                    0,
-                    "10.0.0.1",
-                    "mh-slot-0-config-aaaaaaaaaa",
-                    24420,
-                ),
-                ADDR0,
+            pod(
+                "mh-s0-a",
+                0,
+                "10.0.0.1",
+                "mh-slot-0-config-aaaaaaaaaa",
+                24420,
             ),
-            observed(
-                pod(
-                    "mh-s1-b",
-                    1,
-                    "10.0.0.2",
-                    "mh-slot-1-config-bbbbbbbbbb",
-                    24421,
-                ),
-                ADDR1,
+            pod(
+                "mh-s1-b",
+                1,
+                "10.0.0.2",
+                "mh-slot-1-config-bbbbbbbbbb",
+                24421,
             ),
         ]
     }
 
-    fn verdict(pods: &[ObservedPod]) -> (Vec<String>, usize) {
+    fn verdict(pods: &[Value]) -> (Vec<String>, usize) {
         check_address_invariant(&pool(), pods, &cms(), &policy())
     }
 
-    fn fires(pods: &[ObservedPod], token: &str) -> bool {
+    fn fires(pods: &[Value], token: &str) -> bool {
         verdict(pods)
             .0
             .iter()
             .any(|m| m.starts_with(&format!("R28 {token}:")))
+    }
+
+    fn targets() -> Vec<SlotTarget> {
+        [
+            (0, "https://172.18.0.1:24420"),
+            (1, "https://172.18.0.1:24421"),
+        ]
+        .into_iter()
+        .map(|(slot, address)| SlotTarget {
+            slot,
+            address: address.to_string(),
+            pod: format!("mh-s{slot}-x"),
+        })
+        .collect()
+    }
+
+    #[test]
+    fn set_members_resolves_serving_addresses_in_set_order() {
+        let t = targets();
+        let offered = vec![t[1].address.clone(), t[0].address.clone()];
+        let slots: Vec<u32> = set_members("R28", &offered, &t)
+            .unwrap()
+            .iter()
+            .map(|m| m.slot)
+            .collect();
+        assert_eq!(slots, [1, 0]);
+    }
+
+    /// The foreign-set-address failure, verbatim: this is the text the test
+    /// reports when the meeting then ends cleanly.
+    const FOREIGN: &str = "R28 foreign-set-address: this meeting's MediaHandlerSet \
+        [\"https://172.18.0.1:24420\", \"https://172.18.0.1:24429\"] names \
+        https://172.18.0.1:24429, which no serving slot owns (serving: \
+        [(0, \"https://172.18.0.1:24420\"), (1, \"https://172.18.0.1:24421\")]): a client was \
+        handed an address no live MH pod advertises";
+
+    fn foreign() -> Result<Vec<u32>, String> {
+        let t = targets();
+        let offered = vec![t[0].address.clone(), "https://172.18.0.1:24429".to_string()];
+        set_members("R28", &offered, &t).map(|m| m.iter().map(|t| t.slot).collect())
+    }
+
+    #[test]
+    fn a_foreign_set_address_is_reported_unchanged_after_a_clean_end() {
+        assert_eq!(foreign().unwrap_err(), FOREIGN);
+        assert_eq!(after_meeting_end(foreign(), Ok(())).unwrap_err(), FOREIGN);
+    }
+
+    #[test]
+    fn a_failed_end_is_appended_to_the_proofs_failure_never_put_in_its_place() {
+        let end = "R28 DIAL-PROOF END meeting-not-ended: meeting m: still held";
+        let both = after_meeting_end(foreign(), Err(end.to_string())).unwrap_err();
+        let rest = both
+            .strip_prefix(FOREIGN)
+            .expect("the original failure leads, unchanged");
+        assert!(
+            rest.starts_with("\n  ALSO, ending this dial-proof meeting"),
+            "{rest}"
+        );
+        assert!(rest.ends_with(end), "{rest}");
+    }
+
+    #[test]
+    fn with_the_proof_passed_the_end_decides() {
+        assert_eq!(
+            after_meeting_end(Ok(vec![0_u32, 1]), Ok(())),
+            Ok(vec![0, 1])
+        );
+        assert_eq!(
+            after_meeting_end(Ok(vec![0_u32]), Err("end failed".to_string())),
+            Err("end failed".to_string())
+        );
     }
 
     #[test]
@@ -959,7 +1164,7 @@ mod tests {
     #[test]
     fn each_violation_token_fires_on_its_adverse_input() {
         let mut fired: BTreeSet<&str> = BTreeSet::new();
-        let mut expect = |pods: Vec<ObservedPod>, token: &'static str| {
+        let mut expect = |pods: Vec<Value>, token: &'static str| {
             assert!(
                 fires(&pods, token),
                 "{token} did not fire: {:?}",
@@ -969,14 +1174,17 @@ mod tests {
         };
         // A rogue MH outside the pool.
         let mut p = good_pods();
-        p.push(observed(
-            pod("rogue", 2, "10.0.0.9", "mh-slot-2-config-cccccccccc", 24422),
-            "https://172.18.0.1:24422",
+        p.push(pod(
+            "rogue",
+            2,
+            "10.0.0.9",
+            "mh-slot-2-config-cccccccccc",
+            24422,
         ));
         expect(p, "pod-set-mismatch");
         // Crossed ConfigMap ref: slot 1's pod reads slot 0's address.
         let mut p = good_pods();
-        p[1].pod = pod(
+        p[1] = pod(
             "mh-s1-b",
             1,
             "10.0.0.2",
@@ -986,7 +1194,7 @@ mod tests {
         expect(p, "ref-mismatch");
         // hostPort is another slot's.
         let mut p = good_pods();
-        p[1].pod = pod(
+        p[1] = pod(
             "mh-s1-b",
             1,
             "10.0.0.2",
@@ -994,39 +1202,34 @@ mod tests {
             24420,
         );
         expect(p, "hostport-mismatch");
-        // The process advertises something else (and two share one address).
-        let mut p = good_pods();
-        p[1].logged_address = ADDR0.to_string();
-        expect(p.clone(), "advertised-mismatch");
-        expect(p, "duplicate-address");
         // Two pods on one node hostPort.
         let mut p = good_pods();
-        p[0].pod["spec"]["containers"][0]["ports"][1]["hostPort"] = json!(24421);
+        p[0]["spec"]["containers"][0]["ports"][1]["hostPort"] = json!(24421);
         expect(p, "duplicate-hostport");
         // No slot label.
         let mut p = good_pods();
-        p[0].pod["metadata"]["labels"]
+        p[0]["metadata"]["labels"]
             .as_object_mut()
             .unwrap()
             .remove(SLOT_LABEL);
         expect(p, "slot-label");
         // Labelled into a slot with no ConfigMap.
         let mut p = good_pods();
-        p[0].pod["metadata"]["labels"][SLOT_LABEL] = json!("7");
+        p[0]["metadata"]["labels"][SLOT_LABEL] = json!("7");
         expect(p, "slot-configmap-missing");
         // Labelled into the wrong slot vs mh.sh's report.
         let mut p = good_pods();
-        p[0].pod["metadata"]["labels"][SLOT_LABEL] = json!("2");
+        p[0]["metadata"]["labels"][SLOT_LABEL] = json!("2");
         expect(p, "list-mismatch");
         // Not selected by the MH NetworkPolicy.
         let mut p = good_pods();
-        p[0].pod["metadata"]["labels"]
+        p[0]["metadata"]["labels"]
             .as_object_mut()
             .unwrap()
             .remove("component");
         expect(p, "policy-labels");
         // Every token is exercised here or in the dedicated tests below.
-        fired.extend(["not-serving", "address-port"]);
+        fired.extend(["not-serving", "address-port", "duplicate-address"]);
         assert_eq!(fired, TOKENS.iter().copied().collect::<BTreeSet<_>>());
     }
 
@@ -1042,9 +1245,7 @@ mod tests {
     fn an_address_on_a_port_the_slot_does_not_own_fires() {
         let mut c = cms();
         c.get_mut(&0).unwrap().address = "https://172.18.0.1:4434".to_string();
-        let mut p = good_pods();
-        p[0].logged_address = "https://172.18.0.1:4434".to_string();
-        let (v, _) = check_address_invariant(&pool(), &p, &c, &policy());
+        let (v, _) = check_address_invariant(&pool(), &good_pods(), &c, &policy());
         assert!(
             v.iter().any(|m| m.starts_with("R28 address-port:")),
             "{v:?}"
@@ -1133,114 +1334,6 @@ mod tests {
                 "{var} drifted between mh.sh and mh_address.rs"
             );
         }
-    }
-
-    /// Raw Loki lines -> the startup entries, through THE matcher the live
-    /// read uses ([`ScopeKey::pod`] + [`MH_STARTED`]).
-    fn startup(lines: &[Value]) -> Vec<Entry> {
-        use crate::fixtures::loki::LokiEntry;
-        let raw = lines
-            .iter()
-            .enumerate()
-            .map(|(i, v)| LokiEntry {
-                ts_ns: i as u128,
-                line: v.to_string(),
-            })
-            .chain([LokiEntry {
-                ts_ns: 99,
-                line: "not json".to_string(),
-            }])
-            .collect();
-        ScopeKey::pod("mh-s0-a")
-            .expect("a pod name")
-            .matching(MH_STARTED, raw)
-    }
-
-    fn startup_line(fields: Value) -> Value {
-        let mut fields = fields;
-        fields["message"] = json!(MH_STARTED.message);
-        json!({"level": "INFO", "target": MH_STARTED.target, "fields": fields})
-    }
-
-    #[test]
-    fn the_startup_line_is_read_from_json_fields_and_absence_is_its_own_token() {
-        let lines = startup(&[
-            // The line before it, and another service's line of the same
-            // message, are not the MH startup line.
-            json!({"level": "INFO", "target": MH_STARTED.target,
-                   "fields": {"message": "Starting Media Handler", LOG_FIELD: ADDR1}}),
-            json!({"level": "INFO", "target": "mc_service",
-                   "fields": {"message": MH_STARTED.message, LOG_FIELD: ADDR1}}),
-            startup_line(json!({LOG_FIELD: ADDR0, "region": "kind"})),
-        ]);
-        assert_eq!(lines.len(), 1);
-        assert_eq!(advertised_in_log(&lines), Ok(ADDR0.to_string()));
-        // No line at all, and a line that lost the field: both "missing".
-        assert!(advertised_in_log(&[])
-            .unwrap_err()
-            .starts_with("startup-line-missing"));
-        assert!(advertised_in_log(&startup(&[startup_line(json!({}))]))
-            .unwrap_err()
-            .starts_with("startup-line-missing"));
-        let two = startup(&[
-            startup_line(json!({LOG_FIELD: ADDR0})),
-            startup_line(json!({LOG_FIELD: ADDR1})),
-        ]);
-        assert!(advertised_in_log(&two)
-            .unwrap_err()
-            .starts_with("startup-line-ambiguous"));
-        // The same line shipped twice is one value.
-        let twice = startup(&[
-            startup_line(json!({LOG_FIELD: ADDR0})),
-            startup_line(json!({LOG_FIELD: ADDR0})),
-        ]);
-        assert_eq!(advertised_in_log(&twice), Ok(ADDR0.to_string()));
-    }
-
-    #[test]
-    fn the_handler_id_is_read_from_the_startup_line_only() {
-        let lines = startup(&[
-            // Another line naming a handler id (a peer's) is not the startup line.
-            json!({"target": MH_STARTED.target,
-                   "fields": {"message": "x", HANDLER_ID_FIELD: "mh-other-1"}}),
-            startup_line(json!({LOG_FIELD: ADDR0, HANDLER_ID_FIELD: "mh-pod-0a1b2c3d"})),
-        ]);
-        assert_eq!(handler_id_in_log(&lines), Ok("mh-pod-0a1b2c3d".to_string()));
-        let none = startup(&[startup_line(json!({LOG_FIELD: ADDR0}))]);
-        assert!(handler_id_in_log(&none)
-            .unwrap_err()
-            .starts_with("startup-line-missing"));
-        let two = startup(&[
-            startup_line(json!({LOG_FIELD: ADDR0, HANDLER_ID_FIELD: "mh-a"})),
-            startup_line(json!({LOG_FIELD: ADDR0, HANDLER_ID_FIELD: "mh-b"})),
-        ]);
-        assert!(handler_id_in_log(&two)
-            .unwrap_err()
-            .starts_with("startup-line-ambiguous"));
-    }
-
-    #[test]
-    fn the_current_containers_start_bounds_the_read_and_is_refused_when_unknown() {
-        let running = |at: &str| {
-            json!({"metadata": {"name": "mh-s0-a"}, "status": {"containerStatuses": [
-                {"name": "sidecar", "state": {"running": {"startedAt": "2020-01-01T00:00:00Z"}}},
-                {"name": MH_CONTAINER, "state": {"running": {"startedAt": at}}}]}})
-        };
-        assert_eq!(
-            container_started_ns(&running("2026-11-28T03:55:23Z")),
-            Ok(1_795_838_123_000_000_000)
-        );
-        assert!(container_started_ns(&running("yesterday"))
-            .unwrap_err()
-            .contains("RFC 3339"));
-        let waiting = json!({"metadata": {"name": "mh-s0-a"}, "status": {"containerStatuses": [
-            {"name": MH_CONTAINER, "state": {"waiting": {"reason": "CrashLoopBackOff"}}}]}});
-        assert!(container_started_ns(&waiting)
-            .unwrap_err()
-            .contains("not running"));
-        assert!(container_started_ns(&json!({"metadata": {"name": "p"}}))
-            .unwrap_err()
-            .contains("no mh-service container status"));
     }
 
     #[test]

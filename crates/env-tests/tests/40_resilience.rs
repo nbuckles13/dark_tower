@@ -29,20 +29,23 @@
 //!
 //! No leg waits on or asserts on a Prometheus counter, pinned to a pod or not
 //! (operator ruling: a counter is process-wide, so it is not evidence about a
-//! leg's meeting or handler; the legs read MC/GC/MH log lines scoped to their
-//! own meeting id or handler id instead, `fixtures::loki`). A meeting that could be handed a leg's
+//! leg's meeting or handler), and none reads a log line: a leg asserts only
+//! what its own clients and probes observe (the handler sets and stream
+//! assignments a participant received, frames, dials, the wrong-owner
+//! `EndMeeting` probe). A meeting that could be handed a leg's
 //! run-owned MH as a replacement is one whose MHs were released behind MC's
 //! back; the suites that do that (the injection suites 26 and 38) prove
 //! their OWN meeting ended before returning (`fixtures::meeting_end`), and the
-//! binaries that run right before the pool-leg binaries (38 before the 40s; 41-43,
-//! which open no MC meeting, before 44) either do so or open none — keep that
-//! in mind when renumbering. 27 before 28 is safe for a different reason: 27
+//! binaries that run right before the pool-leg binaries (38 before the 40s;
+//! 41-43 before 44) either do so (42 and 43 end and prove every meeting their
+//! dial proof creates) or open none — keep that in mind when renumbering. 27
+//! before 28 is safe for a different reason: 27
 //! releases nothing behind MC's back, so its meetings (ended by MC's
 //! disconnect grace) keep their baseline handlers and are never offered 28's
 //! run-owned MH. BACKSTOP: a suite that PANICS before its end path
 //! still orphans its meeting for MC's disconnect grace; a later leg then fails
-//! LOUDLY as `foreign-mh-activity` (`assert_baseline`, and the zombie leg's
-//! re-assert just before the freeze), never with corrupted evidence.
+//! LOUDLY as `foreign-mh-activity` (`assert_baseline`), never with corrupted
+//! evidence.
 //!
 //! Every pool leg uses only FIXTURE-OWNED MHs (owner = the run token), tears
 //! down explicitly and asserts it (`MhPool::run_leg`: `teardown_and_settle`,
@@ -57,9 +60,9 @@
 //! Handler-loss legs (crash with replacement, zombie, stranded pair): see
 //! `40_resilience_handler_loss.rs`. Since MC-C, MC asks GC for a replacement after EVERY
 //! removal, so each such leg ends its participants INSIDE the leg — graceful
-//! leaves, then THAT meeting (and every placement miss) proved ended and
-//! released on MC from per-meeting Loki lines
-//! (`meeting_end::leave_and_await_ended`) — before `run_leg` tears the owned
+//! leaves, then THAT meeting proved ended (held by a serving MH before the
+//! leave, by none after: `meeting_end::leave_and_await_ended`; every placement
+//! miss is proved the same way when it misses) — before `run_leg` tears the owned
 //! MH down; otherwise MC would react to the teardown by placing the
 //! still-live meeting on a baseline MH and perturb later baselines.
 //!

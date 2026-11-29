@@ -21,7 +21,6 @@ import {
   FOREIGN_MH_ACTIVITY,
   FREEZE_BUDGET_EXCEEDED,
   MH_RUN_LEAK,
-  MH_SCRAPE_UP_TIMEOUT,
   MH_TOKENS,
   RESTART_COUNT_CHANGED,
   RESTART_NOT_OBSERVED,
@@ -681,7 +680,6 @@ describe('drift pins (one home each)', () => {
       FREEZE_BUDGET_EXCEEDED,
       RESTART_COUNT_CHANGED,
       RESTART_NOT_OBSERVED,
-      MH_SCRAPE_UP_TIMEOUT,
     };
     const theirs = Object.fromEntries(
       [...mhPoolRs.matchAll(/pub const ([A-Z_]+): &str = "([a-z-]+)";/g)].map((m) => [m[1], m[2]]),

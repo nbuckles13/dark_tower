@@ -158,8 +158,10 @@
 //!
 //! The meeting ends INSIDE the leg, before the scaffold tears the owned MH
 //! down: every participant leaves gracefully (one at a time, AFTER-REMOVAL)
-//! and MC's end and release of THIS meeting (and of every placement miss) are
-//! proved from per-meeting Loki lines (`meeting_end::await_ended`). A meeting still live at
+//! and THIS meeting's end is proved by asking the handlers about it
+//! (`meeting_end::EndProbe`: held by a serving MH before the first leave, by
+//! none after the last; every placement miss was proved the same way when it
+//! missed). A meeting still live at
 //! teardown would be re-placed by MC onto a baseline MH — the load this test
 //! exists to keep off them (`40_resilience.rs` header). A panic before that
 //! point still tears the owned MH down (`run_leg`), and the pool's Drop prints
@@ -192,10 +194,9 @@ use env_tests::fixtures::kube::{
     configmap_key, configmap_name_for_all, configmap_name_for_selector, configmap_u64,
     live_mh_pods, MC_INSTANCES, MH_SELECTOR, REDEPLOY_HINT,
 };
-use env_tests::fixtures::loki::require_loki;
 use env_tests::fixtures::mc_session::{JoinDeclaration, MhSession};
 use env_tests::fixtures::media::{assert_relayed_on_slot, bind_until_received};
-use env_tests::fixtures::meeting_end::await_ended;
+use env_tests::fixtures::meeting_end::EndProbe;
 use env_tests::fixtures::metrics::{
     gauge_by_pods, gauge_on_live_pod, instance_for_pod_ip, instance_is_pod,
 };
@@ -358,8 +359,6 @@ async fn test_a_meeting_sized_past_the_deployed_stream_ceiling_loses_that_handle
 async fn leg(pool: Arc<MhPool>, prom_url: &str) {
     let prom = PrometheusClient::new(prom_url);
     let cluster = connected_cluster().await;
-    // The leg ends through the Loki-proved meeting end: fail now without Loki.
-    require_loki(&cluster).await;
     let auth = AuthClient::new(&cluster.ac_base_url);
     let gc = GcClient::new(&cluster.gc_base_url);
 
@@ -441,6 +440,8 @@ async fn leg(pool: Arc<MhPool>, prom_url: &str) {
     let attempts = live_placement_attempts(&pool).await;
     let users = usize::try_from(participants).expect("participant count fits usize");
     let (first, meeting) = place_on_owned(
+        &cluster,
+        &prom,
         &auth,
         &gc,
         "Egress Admission",
@@ -685,17 +686,20 @@ async fn leg(pool: Arc<MhPool>, prom_url: &str) {
     // slot (there must be none: `check_view`). The first to leave gets no such
     // round (module doc).
     drop(media);
-    let mut departures = meeting.missed;
+    // The meeting-end proof's positive control, taken while everyone is
+    // still joined (no pod changes from here on).
+    let end = EndProbe::open(&cluster, &prom).await;
+    let witness = end.witness("S9 END", &ps).await;
     while let Some(leaver) = ps.pop() {
         let departed_label = leaver.label;
         let departed_id = leaver.join.participant_id.clone();
-        departures.push(leaver.leave());
+        leaver.leave();
         for (i, p) in ps.iter_mut().enumerate() {
             read_checked_until_left(i, p, &owned, (departed_label, &departed_id), &mut observed)
                 .await;
         }
     }
-    // THIS meeting (and every placement miss) proved ended and released on MC
-    // (module doc §Cleanup).
-    await_ended("S9 END", &cluster, &prom, departures).await;
+    // THIS meeting proved ended: no serving MH holds it any more (module doc
+    // §Cleanup).
+    end.await_ended("S9 END", &[witness]).await;
 }
