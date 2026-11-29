@@ -32,7 +32,7 @@ use gc_test_utils::{
     TEST_GRPC_PORT, TEST_WT_EXACT_HOST, TEST_WT_PORTS,
 };
 use proto_gen::dark_tower::internal::v1::media_handler_registry_service_server::MediaHandlerRegistryService;
-use proto_gen::dark_tower::internal::v1::RegisterMhRequest;
+use proto_gen::dark_tower::internal::v1::{RegisterMhRequest, SendLoadReportRequest};
 use sqlx::PgPool;
 use test_common::mh_registry::{
     freshness_registry, ms, row_count, seed_with_endpoints, stored_row,
@@ -351,6 +351,88 @@ async fn arm2a_both_match_supersedes_fresh_row(pool: PgPool) {
         "old row deleted"
     );
     assert_eq!(stored_row(&pool, "mh-new").await.unwrap().2, "pending");
+    assert_eq!(row_count(&pool).await, 1);
+}
+
+/// A restarted MH (new id, same endpoints) is the registry's only holder of
+/// those endpoints from its first registration: its load reports are accepted
+/// and none is counted against an unknown handler. A LATE report from the
+/// incarnation it superseded is refused as unknown (NOT_FOUND, counted once)
+/// and changes nothing. That refusal is what makes a still-running old process
+/// re-register; it never happens for a real restart because the old process is
+/// gone.
+#[sqlx::test(migrations = "../../migrations")]
+async fn restarted_mh_load_reports_are_accepted_and_the_old_incarnation_is_unknown(pool: PgPool) {
+    let svc = service(&pool);
+    let (wt, grpc) = (test_wt_endpoint("slot0"), test_grpc_endpoint(2, 1));
+    let report = |id: &str| {
+        Request::new(SendLoadReportRequest {
+            handler_id: id.to_string(),
+            current_streams: 3,
+            health: 1,
+            ..Default::default()
+        })
+    };
+    let reports = |snap: &MetricSnapshot, outcome: &'static str, delta: u64| {
+        let q = snap
+            .counter("gc_mh_load_reports_total")
+            .with_labels(&[("outcome", outcome)]);
+        if delta == 0 {
+            q.assert_unobserved();
+        } else {
+            q.assert_delta(delta);
+        }
+    };
+
+    assert!(
+        svc.register_mh(req("mh-old", &wt, &grpc))
+            .await
+            .unwrap()
+            .into_inner()
+            .accepted
+    );
+    assert!(
+        svc.send_load_report(report("mh-old"))
+            .await
+            .unwrap()
+            .into_inner()
+            .acknowledged
+    );
+
+    // The restart: a new id on the same endpoints, then its reports.
+    let snap = MetricAssertion::snapshot();
+    assert!(
+        svc.register_mh(req("mh-new", &wt, &grpc))
+            .await
+            .unwrap()
+            .into_inner()
+            .accepted
+    );
+    assert_outcome(
+        &snap,
+        MhRegistrationOutcome::Superseded(MhSupersedeMatch::Both),
+    );
+    for _ in 0..2 {
+        assert!(
+            svc.send_load_report(report("mh-new"))
+                .await
+                .unwrap()
+                .into_inner()
+                .acknowledged
+        );
+    }
+    reports(&snap, "accepted", 2);
+    reports(&snap, "unknown_handler", 0);
+    assert_eq!(stored_row(&pool, "mh-new").await.unwrap().2, "healthy");
+
+    // A late report from the superseded incarnation.
+    let snap = MetricAssertion::snapshot();
+    let status = svc.send_load_report(report("mh-old")).await.unwrap_err();
+    assert_eq!(status.code(), Code::NotFound);
+    reports(&snap, "unknown_handler", 1);
+    reports(&snap, "accepted", 0);
+    assert!(stored_row(&pool, "mh-old").await.is_none());
+    assert_eq!(stored_row(&pool, "mh-new").await.unwrap().2, "healthy");
     assert_eq!(row_count(&pool).await, 1);
 }
 

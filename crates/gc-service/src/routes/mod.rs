@@ -80,6 +80,7 @@ fn build_cors_layer(allowed_origins: &[HeaderValue]) -> CorsLayer {
 /// - `/ready` - Readiness probe (checks DB + AC JWKS) - public, unversioned
 /// - `/metrics` - Prometheus metrics endpoint (ADR-0011) - public, unversioned
 /// - `/api/v1/me` - Current user endpoint - requires service authentication
+/// - `/api/v1/media-handlers/selectable` - Handlers placement can select (service authenticated, `service.write.gc`)
 /// - `/api/v1/meetings` - Create meeting (user authenticated)
 /// - `/api/v1/meetings/{code}` - Join meeting (user authenticated)
 /// - `/api/v1/meetings/{code}/guest-token` - Get guest token (public)
@@ -176,6 +177,11 @@ pub fn build_routes(
     let protected_routes = Router::new()
         // Current user endpoint
         .route("/api/v1/me", get(handlers::get_me))
+        // Selectable media handlers (scope-checked in the handler)
+        .route(
+            "/api/v1/media-handlers/selectable",
+            get(handlers::list_selectable_media_handlers),
+        )
         .route_layer(middleware::from_fn_with_state(
             auth_state.clone(),
             require_auth,

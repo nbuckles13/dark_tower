@@ -53,6 +53,7 @@ struct TestAuthServer {
     _server_handle: JoinHandle<()>,
     mock_server: MockServer,
     keypair: TestKeypair,
+    config: Config,
 }
 
 impl TestAuthServer {
@@ -139,6 +140,7 @@ impl TestAuthServer {
             _server_handle: server_handle,
             mock_server,
             keypair,
+            config,
         })
     }
 
@@ -814,5 +816,112 @@ async fn r15_aud_claim_alone_is_rejected(pool: PgPool) -> Result<()> {
         result.err()
     );
     assert_eq!(server.user_route_status(&token).await.0, 401);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/v1/media-handlers/selectable
+// ---------------------------------------------------------------------------
+
+const SELECTABLE_PATH: &str = "/api/v1/media-handlers/selectable";
+
+impl TestAuthServer {
+    fn create_service_token_with_scope(&self, scope: &str) -> String {
+        let now = Utc::now().timestamp();
+        self.keypair.sign_service_token(&TestServiceClaims {
+            sub: "test-client".to_string(),
+            exp: now + 3600,
+            iat: now,
+            scope: scope.to_string(),
+            service_type: Some("media-handler".to_string()),
+        })
+    }
+
+    async fn get_selectable(&self, token: Option<&str>) -> reqwest::Response {
+        let mut req = reqwest::Client::new().get(format!("{}{SELECTABLE_PATH}", self.url()));
+        if let Some(token) = token {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        req.send().await.expect("request")
+    }
+}
+
+/// No token: 401, and the registry is not read out.
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_selectable_handlers_requires_auth(pool: PgPool) -> Result<()> {
+    let server = TestAuthServer::spawn(pool).await?;
+    assert_eq!(server.get_selectable(None).await.status(), 401);
+    Ok(())
+}
+
+/// A valid service token WITHOUT `service.write.gc`: 403 and no handler list,
+/// even though a selectable handler exists.
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_selectable_handlers_requires_gc_scope(pool: PgPool) -> Result<()> {
+    test_common::mh_registry::seed(&pool, "mh-ok", "test-region", "healthy", 0).await;
+    let server = TestAuthServer::spawn(pool).await?;
+    for scope in ["", "service.write.mc", "service.write.gcx read"] {
+        let token = server.create_service_token_with_scope(scope);
+        let response = server.get_selectable(Some(&token)).await;
+        assert_eq!(response.status(), 403, "scope {scope:?}");
+        let body = response.text().await?;
+        assert!(!body.contains("mh-ok"), "scope {scope:?} leaked: {body}");
+    }
+    Ok(())
+}
+
+/// With the scope: EVERY selectable handler (more than the placement cut), as
+/// id + client-facing address only, and none of the rows placement would
+/// refuse (draining, stale, full, another region).
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_selectable_handlers_lists_every_eligible_handler(pool: PgPool) -> Result<()> {
+    use gc_service::repositories::LOAD_BALANCING_CANDIDATE_COUNT;
+    use test_common::mc_grpc::set_load;
+    use test_common::mh_registry::{ms, seed};
+
+    let server = TestAuthServer::spawn(pool.clone()).await?;
+    let bound = server.config.mh_registry.staleness_bound();
+    let eligible = usize::try_from(LOAD_BALANCING_CANDIDATE_COUNT)? + 2;
+    for i in 0..eligible {
+        seed(&pool, &format!("ok-{i}"), "test-region", "healthy", 0).await;
+    }
+    seed(&pool, "draining", "test-region", "draining", 0).await;
+    seed(&pool, "unhealthy", "test-region", "unhealthy", 0).await;
+    seed(&pool, "elsewhere", "other-region", "healthy", 0).await;
+    seed(&pool, "full", "test-region", "healthy", 0).await;
+    set_load(&pool, "full", 1000, 1000).await;
+    let stale_ms = ms(bound + std::time::Duration::from_secs(1));
+    seed(&pool, "stale", "test-region", "healthy", stale_ms).await;
+
+    let token = server.create_service_token_with_scope("service.write.gc");
+    let response = server.get_selectable(Some(&token)).await;
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await?;
+    let handlers = body["handlers"].as_array().expect("handlers array");
+
+    let mut got: Vec<(String, String)> = handlers
+        .iter()
+        .map(|h| {
+            let object = h.as_object().expect("handler object");
+            assert_eq!(
+                object.keys().collect::<Vec<_>>(),
+                ["handlerId", "webtransportEndpoint"],
+                "exactly the two public fields (no gRPC pod address)"
+            );
+            (
+                h["handlerId"].as_str().expect("handlerId").to_string(),
+                h["webtransportEndpoint"]
+                    .as_str()
+                    .expect("webtransportEndpoint")
+                    .to_string(),
+            )
+        })
+        .collect();
+    got.sort();
+    let mut expected: Vec<(String, String)> = (0..eligible)
+        .map(|i| (format!("ok-{i}"), format!("https://ok-{i}:443")))
+        .collect();
+    expected.sort();
+    assert_eq!(got, expected);
     Ok(())
 }

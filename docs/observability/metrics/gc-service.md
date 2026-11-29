@@ -19,7 +19,7 @@ All GC service metrics follow ADR-0011 naming conventions with the `gc_` prefix.
   - `endpoint`: Normalized endpoint path (e.g., `/api/v1/meetings/{code}`)
   - `status_code`: HTTP response status code — raw code as a string
     (`"200"`, `"400"`, `"401"`, `"403"`, `"404"`, `"500"`, etc.)
-- **Cardinality**: nominal worst-case ~1,260 combinations (7 methods × 12 `normalize_endpoint` outputs — `/`, `/health`, `/ready`, `/metrics`, `/api/v1/me`, `/api/v1/meetings`, the two telemetry paths, the three meeting templates, `/other` —
+- **Cardinality**: nominal worst-case ~1,365 combinations (7 methods × 13 `normalize_endpoint` outputs — `/`, `/health`, `/ready`, `/metrics`, `/api/v1/me`, `/api/v1/media-handlers/selectable`, `/api/v1/meetings`, the two telemetry paths, the three meeting templates, `/other` —
   × ~15 realistic status codes) notionally nudges the ADR-0011 §62-63 1,000/metric
   ceiling, but observed series stay well under 300 because no single
   (method, endpoint) pair surfaces more than ~3 codes in practice (e.g., `POST

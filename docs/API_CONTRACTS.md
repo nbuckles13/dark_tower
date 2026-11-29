@@ -908,6 +908,33 @@ The fence rules (who mints `assignment_id`, the invariant, what GC ends, MC's
 retry rule, why `controller_id` is not authorization) live once, in
 `proto/dark_tower/internal/v1/internal.proto` at those messages.
 
+## 6. Service ↔ Global Controller (HTTP)
+
+### 6.1 Selectable Media Handlers
+
+**Endpoint**: `GET /api/v1/media-handlers/selectable`
+
+**Auth**: service token with scope `service.write.gc` (401 without a valid token, 403 without the scope).
+
+Every media handler that placement could hand to a meeting in this GC's region at the moment of the
+request: healthy, below its stream ceiling, and heard from within the staleness bound. It evaluates
+the placement predicate itself against the shared registry, so any replica's answer is authoritative.
+Placement draws from the least-loaded few of this list; a handler absent from it cannot be placed on.
+
+**Response** (200 OK), least loaded first:
+```json
+{
+  "handlers": [
+    {
+      "handlerId": "mh-0-7f3a",
+      "webtransportEndpoint": "https://mh-0.example.com:443"
+    }
+  ]
+}
+```
+
+The handler's internal gRPC address is deliberately not returned.
+
 ## Error Handling
 
 All APIs use standard error responses:

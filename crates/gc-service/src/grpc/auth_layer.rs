@@ -44,7 +44,7 @@ use tower::{Layer, Service};
 /// Required scope for GC service tokens (ADR-0003).
 ///
 /// All callers (MC, MH) must present a token with this scope to call GC gRPC.
-const REQUIRED_SCOPE: &str = "service.write.gc";
+pub(crate) const REQUIRED_SCOPE: &str = "service.write.gc";
 
 /// Map a `JwtError` to a bounded `failure_reason` label for the
 /// `gc_jwt_validations_total` metric.
