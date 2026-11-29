@@ -1,7 +1,9 @@
-//! The live GC replica set and GC's deployed config keys: the ONE home for both,
-//! shared by `tests/03_gc_deployment_config.rs` (config wiring, config gauges,
-//! availability) and `tests/44_gc_mh_registration.rs` (the RegisterMH rule
-//! against real slot addresses).
+//! The live GC replica set, GC's deployed config keys, and GC's own answer to
+//! "which media handlers can placement select right now": the ONE home for all
+//! three, shared by `tests/03_gc_deployment_config.rs` (config wiring, config
+//! gauges, availability), `tests/44_gc_mh_registration.rs` (the RegisterMH rule
+//! against real slot addresses) and the MH pool fixture (`mh_pool.rs`: a pool
+//! waits until the MHs it added are selectable and the ones it removed are not).
 //!
 //! GC has one Deployment with N replicas and no `instance` label, so pods are
 //! found by [`GC_SELECTOR`], and every serving replica is checked on its own.
@@ -11,11 +13,13 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::eventual::ConsistencyCategory;
+use crate::cluster::ClusterConnection;
+use crate::fixtures::auth_client::{AuthClient, OwnedClient};
 use crate::fixtures::deployment_config::{cm_value, parse_positive, LivePod};
+use crate::fixtures::gc_client::GcClient;
 use crate::fixtures::kube::{
-    is_terminating, max_termination_grace, pods_json, resolve_generation, settled_serving_pods,
-    REDEPLOY_HINT,
+    is_terminating, kubectl_get_json, max_termination_grace, pods_json, resolve_generation,
+    settled_serving_pods, REDEPLOY_HINT,
 };
 use crate::fixtures::metrics::{
     agreed_value, format_instance_map, instance_for_pod_ip, PrometheusClient,
@@ -170,78 +174,15 @@ pub fn deployed_bound_and_interval_ms(cm: &Value) -> (u64, u64, u64) {
 pub const HEALTHY_PER_REPLICA_PROMQL: &str =
     "sum by (instance) (gc_mh_available{state=\"healthy\"})";
 
-// ANCHOR (DRY): the removed-MH settle predicate has two homes that cannot share
-// code: this fixture (Rust, through Prometheus) and
-// `infra/kind/scripts/deploy.sh:wait_removed_mh_unselectable` (bash, through the
-// apiserver proxy). The tokens both must use are the `SETTLE_*` constants below.
-// `tests::settle_predicate_matches_deploy_sh` reads deploy.sh and fails on drift.
-
-/// The registry-count series.
-pub const SETTLE_HEALTHY_SERIES: &str = "gc_mh_available";
-/// The `gc_mh_available` states a FRESH row can hold while it is, or can
-/// become, selectable. `pending` must be included: a just-registered
-/// replacement sits in `pending` until its first load report, and counting only
-/// `healthy` would let a removed MH's still-healthy dead row hide behind it
-/// (healthy == live while the dead row is selectable). `draining` is never
-/// selectable (and after MH-3 it is what a removed MH reports); `unhealthy` is
-/// a row past B, or one marked unhealthy.
-pub const SETTLE_STATES: &str = "pending|healthy|degraded";
-/// The positive-control series: a SUCCESSFUL `gc_mh_available` recompute.
-pub const SETTLE_RECOMPUTE_SERIES: &str = "gc_db_queries_total";
-pub const SETTLE_RECOMPUTE_OPERATION: &str = "count_available_mh";
-pub const SETTLE_RECOMPUTE_SUCCESS: &str = "status=\"success\"";
-/// The `mh.sh list` slot state counted as LIVE. Only `serving`: MH is Ready
-/// (= Available) only after GC accepted its registration, so serving is the
-/// population that can be healthy. A `starting` MH can't be healthy yet, and
-/// counting it would let a still-selectable removed row hide behind it.
-pub const SETTLE_LIVE_STATE: &str = "serving";
-
-/// Successful recomputes the wait must observe past its first read. GC records
-/// the success counter BEFORE it sets the gauge, so one recompute can be in
-/// flight at the baseline read; +2 guarantees a WHOLE recompute that started
-/// after the baseline.
-pub const SETTLE_RECOMPUTES: f64 = 2.0;
-
-/// Per-replica count of rows in [`SETTLE_STATES`] (summed over `region` within a
-/// replica).
-#[must_use]
-pub fn selectable_per_replica_promql() -> String {
-    format!("sum by (instance) ({SETTLE_HEALTHY_SERIES}{{state=~\"{SETTLE_STATES}\"}})")
-}
-
-/// Per-replica count of successful `gc_mh_available` recomputes.
-#[must_use]
-pub fn recompute_success_per_replica_promql() -> String {
-    format!(
-        "sum by (instance) ({SETTLE_RECOMPUTE_SERIES}{{operation=\"{SETTLE_RECOMPUTE_OPERATION}\",{SETTLE_RECOMPUTE_SUCCESS}}})"
-    )
-}
-
-/// PURE: the baseline to compare against this poll. A counter BELOW its
-/// baseline means the GC process restarted (Prometheus counters reset to ~0),
-/// so the baseline becomes 0 and the restarted process must itself recompute
-/// [`SETTLE_RECOMPUTES`] times. Without this a container restart mid-wait is a
-/// false red until the deadline. An unseen baseline adopts the first present
-/// sample (never 0: the counter is a lifetime total).
-#[must_use]
-pub fn rebaseline(base: Option<f64>, now: Option<f64>) -> Option<f64> {
-    match (base, now) {
-        (Some(b), Some(n)) if n < b => Some(0.0),
-        (None, n) => n,
-        (b, _) => b,
-    }
-}
-
 /// The staleness bound each running GC publishes (the process value; 03 pins
 /// it equal to the live ConfigMap's k x I).
 pub const STALENESS_PER_REPLICA_PROMQL: &str =
     "max by (instance) (gc_mh_staleness_threshold_seconds)";
 
 /// GC's health-checker tick: its ONE home is this source constant (the GC
-/// image is built from this tree; deploy.sh reads the same line).
+/// image is built from this tree; deploy.sh reads the same line). Read by
+/// `tests/33_alert_rules_loaded.rs` for an alert-window derivation.
 pub const GC_HEALTH_TICK_SRC: &str = "crates/gc-service/src/tasks/generic_health_checker.rs";
-
-const SETTLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// PURE: `DEFAULT_CHECK_INTERVAL_SECONDS` from the health checker's source.
 ///
@@ -265,81 +206,15 @@ pub fn gc_health_tick(source: &str) -> Result<Duration, String> {
         })
 }
 
-/// One replica's view at one poll.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ReplicaSettle {
-    /// `gc_mh_available` over [`SETTLE_STATES`], summed over regions, or `None`
-    /// if absent.
-    pub selectable: Option<f64>,
-    /// Successful recomputes at the first read of this replica's series, or
-    /// `None` if that series has not been seen yet. Never defaulted to 0: the
-    /// counter is a lifetime total, so a 0 baseline would pass on the first
-    /// present sample with no recompute after the teardown.
-    pub recompute_baseline: Option<f64>,
-    /// Successful recomputes now, or `None` if absent.
-    pub recompute_now: Option<f64>,
-}
-
-/// PURE: is this replica settled? It must have run a WHOLE recompute since the
-/// wait started: a success counter at least [`SETTLE_RECOMPUTES`] past its
-/// baseline. That is the positive control; without it, a frozen zero-init
-/// gauge (0 <= live) would pass having observed nothing. And its count of
-/// [`SETTLE_STATES`] rows must be at most `live`.
-#[must_use]
-pub fn replica_settled(r: ReplicaSettle, live: f64) -> bool {
-    let recomputed = r
-        .recompute_now
-        .zip(r.recompute_baseline)
-        .is_some_and(|(now, base)| now > 0.0 && now >= base + SETTLE_RECOMPUTES);
-    recomputed && r.selectable.is_some_and(|n| n <= live)
-}
-
-/// The FAILURE-ONLY budget for a pool change to settle end to end, as GC
-/// sees it: B (the largest `gc_mh_staleness_threshold_seconds` the live GC
-/// replicas publish) + two GC health-checker ticks (read from
-/// [`GC_HEALTH_TICK_SRC`]) + the MetricsScrape ceiling. ONE home: the
-/// removal-settle wait below and `mh_pool::MhPool::assert_baseline` both use
-/// it, so neither re-derives GC's staleness.
-///
-/// # Errors
-/// The tick source is unreadable, or a GC replica publishes no staleness
-/// bound.
-pub async fn removal_settle_budget(prom: &PrometheusClient) -> Result<Duration, String> {
-    removal_settle_budget_for(prom, &live_gc_pods().await).await
-}
-
-async fn removal_settle_budget_for(
-    prom: &PrometheusClient,
-    gc: &GcPods,
-) -> Result<Duration, String> {
-    let tick_path = crate::repo_root().join(GC_HEALTH_TICK_SRC);
-    let tick = std::fs::read_to_string(&tick_path)
-        .map_err(|e| {
-            format!(
-                "SETTLE (removed-mh-still-selectable): read {}: {e}",
-                tick_path.display()
-            )
-        })
-        .and_then(|src| gc_health_tick(&src))?;
-
-    let bound_s = gc_replica_values(prom, STALENESS_PER_REPLICA_PROMQL, gc)
-        .await
-        .map_err(|e| format!("SETTLE (removed-mh-still-selectable): {e}"))?
-        .into_iter()
-        .map(|(_, b)| b)
-        .fold(0.0_f64, f64::max);
-    Ok(Duration::from_secs_f64(bound_s) + 2 * tick + ConsistencyCategory::MetricsScrape.timeout())
-}
-
 /// The load-report interval each running GC publishes (story 4 GC-1;
 /// `GC_MH_LOAD_REPORT_INTERVAL_MS`), per replica.
 pub const LOAD_REPORT_INTERVAL_PER_REPLICA_PROMQL: &str =
     "max by (instance) (gc_mh_load_report_interval_seconds)";
 
 /// `promql` (a `max by (instance) (...)` per-replica read) for EVERY serving
-/// GC replica in `gc`, as `(pod name, value)`. The ONE per-replica GC reader:
-/// [`removal_settle_budget_for`] takes the max of it, and
-/// [`gc_config_gauge_agreed`] requires agreement.
+/// GC replica in `gc`, as `(pod name, value)`. The ONE per-replica GC reader
+/// (config gauges, read as VALUES): [`gc_config_gauge_agreed`] requires
+/// agreement.
 ///
 /// # Errors
 /// A serving replica publishes no series for `promql` (a scrape/startup fault,
@@ -388,130 +263,315 @@ pub async fn gc_config_gauge_agreed(
     Ok(Duration::from_secs_f64(v))
 }
 
-/// After a test REMOVED an MH (owner teardown), wait until no GC replica still
-/// counts it as selectable, so a later suite is never handed a dead handler.
+// ---------------------------------------------------------------------------
+// GC's selectable media handlers (`GET /api/v1/media-handlers/selectable`,
+// `GcClient::selectable_media_handlers`).
+//
+// GC evaluates its placement predicate at request time against the shared
+// registry, so ONE answer from any replica is authoritative: no per-replica
+// loop, no Prometheus, no recompute tick. Every wait below is scoped to
+// addresses the CALLER owns (operator ruling): concurrent tests add and remove
+// their own MHs, so a fleet-wide condition ("as many selectable as serving",
+// "every listed address is a serving slot") is never asked.
+// ---------------------------------------------------------------------------
+
+/// Reason token: an MH the caller removed is still in GC's selectable list.
+pub const REMOVED_MH_STILL_SELECTABLE: &str = "removed-mh-still-selectable";
+/// Reason token: an MH the caller added never appeared in GC's selectable list.
+pub const OWNED_MH_NOT_SELECTABLE: &str = "owned-mh-not-selectable";
+
+/// The service type of the fleet-reader client: one whose default scopes
+/// include [`FLEET_READER_SCOPE`].
+const FLEET_READER_SERVICE_TYPE: &str = "media-handler";
+/// The ONE scope of the fleet-reader client: the scope GC's handler requires
+/// (`gc-service/src/handlers/media_handlers.rs` `SELECTABLE_SCOPE`, whose home
+/// is [`GC_REQUIRED_SCOPE_SRC`]). A MIRROR (the suite links no service crate,
+/// ADR-0028); `tests::fleet_reader_scope_matches_gc` fails on drift.
+pub const FLEET_READER_SCOPE: &str = "service.write.gc";
+/// The source file of GC's `REQUIRED_SCOPE`.
+pub const GC_REQUIRED_SCOPE_SRC: &str = "crates/gc-service/src/grpc/auth_layer.rs";
+
+const SELECTABLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The ONE process-wide service client the selectable-list reads use, created
+/// on first use through AC's admin API (`AuthClient::create_owned_client`).
+///
+/// DELIBERATELY CACHED, unlike a test's own `OwnedClient`: the pool fixture
+/// reads the list before and after every leg, and the client is used only with
+/// its own correct secret (never for a deliberate bad login), so sharing it
+/// inside one process cannot couple tests through AC's per-credential lockout.
+/// It is never handed to a test. A fresh TOKEN is issued per wait, so no wait
+/// can outlive its credential.
+static FLEET_READER: tokio::sync::OnceCell<OwnedClient> = tokio::sync::OnceCell::const_new();
+
+/// A task that did not complete, as text: the panic's own message when it
+/// panicked (never just "task panicked"), so a fault collected as an `Err`
+/// still says what went wrong.
+#[must_use]
+pub fn task_failure(e: tokio::task::JoinError) -> String {
+    if !e.is_panic() {
+        return e.to_string();
+    }
+    let payload = e.into_panic();
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .unwrap_or_else(|| "task panicked with a non-text payload".to_string())
+}
+
+/// A fresh token for the cached [`FLEET_READER`] client.
+///
+/// # Panics
+/// As `create_owned_client` (PRECONDITION on the bootstrap admin variables).
+/// [`SelectableView::open`] runs this in its own task and returns the panic
+/// as an `Err`.
+async fn fleet_reader_token(auth: &AuthClient) -> Result<String, String> {
+    let client = FLEET_READER
+        .get_or_init(|| auth.create_owned_client(FLEET_READER_SERVICE_TYPE, &[FLEET_READER_SCOPE]))
+        .await;
+    auth.issue_token(client.token_request())
+        .await
+        .map(|t| t.access_token)
+        .map_err(|e| format!("AC did not issue the fleet-reader token ({FLEET_READER_SCOPE}): {e}"))
+}
+
+/// GC's view of what placement can select, read for one wait: the clients and
+/// ONE token (issued at [`SelectableView::open`]).
+pub struct SelectableView {
+    gc: GcClient,
+    token: String,
+}
+
+impl SelectableView {
+    /// Issue the fleet-reader token against `cluster`'s AC.
+    ///
+    /// # Errors
+    /// AC refused the token, or the fleet-reader client could not be created
+    /// (a missing or refused bootstrap admin credential): every fault is an
+    /// `Err`, never a panic, so a settle step inside a leg scaffold cannot
+    /// replace the leg's own failure.
+    pub async fn open(cluster: &ClusterConnection) -> Result<Self, String> {
+        let ac_base_url = cluster.ac_base_url.clone();
+        let token =
+            tokio::spawn(async move { fleet_reader_token(&AuthClient::new(ac_base_url)).await })
+                .await
+                .map_err(task_failure)??;
+        Ok(Self {
+            gc: GcClient::new(&cluster.gc_base_url),
+            token,
+        })
+    }
+
+    /// The `webtransportEndpoint` of EVERY handler placement could select
+    /// right now. It equals the slot `address` `mh.sh list` reports
+    /// (`mh_pool::SlotEntry::address`).
+    ///
+    /// # Errors
+    /// GC's answer was not a 200 with the expected body (never an empty list).
+    pub async fn addresses(&self) -> Result<Vec<String>, String> {
+        self.gc
+            .selectable_media_handlers(&self.token)
+            .await
+            .map(|handlers| {
+                handlers
+                    .into_iter()
+                    .map(|h| h.webtransport_endpoint)
+                    .collect()
+            })
+            .map_err(|e| format!("GET /api/v1/media-handlers/selectable: {e}"))
+    }
+}
+
+/// PURE: the members of `mine` that ARE in `listed` (exact match, in `mine`'s
+/// order). For the removed-MH wait: what is still selectable.
+#[must_use]
+pub fn listed_of(mine: &[String], listed: &[String]) -> Vec<String> {
+    mine.iter()
+        .filter(|a| listed.contains(a))
+        .cloned()
+        .collect()
+}
+
+/// PURE: the members of `mine` that are NOT in `listed`. For the owned-MH
+/// wait: what is not selectable yet.
+#[must_use]
+pub fn unlisted_of(mine: &[String], listed: &[String]) -> Vec<String> {
+    mine.iter()
+        .filter(|a| !listed.contains(a))
+        .cloned()
+        .collect()
+}
+
+/// GC's staleness bound `B = k × I`, from the ConfigMap generation the serving
+/// GC replicas run ([`deployed_bound_and_interval_ms`]). The FAILURE-ONLY
+/// ceiling of every selectable-list wait, and of
+/// `mh_pool::MhPool::assert_baseline`:
+///
+/// - a removed MH whose DRAINING report never landed stays selectable until
+///   its last heartbeat is older than B, and no longer: the list is the
+///   placement predicate evaluated at request time, so no health-checker tick
+///   and no scrape sits between that moment and the read;
+/// - an added MH that has not become selectable within B of registering has
+///   not reported inside the staleness bound, so it never will be.
+///
+/// # Panics
+/// PRECONDITION: the GC pod set or its ConfigMap is unreadable, or a key is
+/// invalid.
+pub async fn staleness_bound() -> Duration {
+    let gc = live_gc_pods().await;
+    let cm = tokio::task::spawn_blocking(move || {
+        kubectl_get_json(&["configmap", &gc.configmap, "-n", crate::NAMESPACE])
+            .unwrap_or_else(|e| panic!("PRECONDITION (gc-staleness-bound): {e}"))
+    })
+    .await
+    .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
+    let (bound_ms, _, _) = deployed_bound_and_interval_ms(&cm);
+    Duration::from_millis(bound_ms)
+}
+
+/// [`staleness_bound`] with every fault as an `Err` (the selectable-list
+/// waits run inside leg scaffolds, where a panic would replace the leg's own
+/// failure).
+///
+/// # Errors
+/// The PRECONDITION text [`staleness_bound`] would have panicked with.
+pub async fn try_staleness_bound() -> Result<Duration, String> {
+    tokio::spawn(staleness_bound()).await.map_err(task_failure)
+}
+
+/// THE selectable-list poll: read `mine` and the list, until `pending` (the
+/// addresses that still fail the caller's condition) is empty. One read is
+/// always taken AFTER the deadline, so the whole `budget` is really waited.
+///
+/// # Errors
+/// The addresses still pending at the deadline, with everything GC listed.
+async fn poll_selectable<M, Fut>(
+    view: &SelectableView,
+    budget: Duration,
+    mut mine: M,
+    pending: fn(&[String], &[String]) -> Vec<String>,
+) -> Result<(), (Vec<String>, Vec<String>)>
+where
+    M: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<String>, String>>,
+{
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        let past_deadline = std::time::Instant::now() > deadline;
+        // A failed read (of the caller's own addresses, or of GC's list) is
+        // retried inside the budget and reported at its end: it is never
+        // "nothing owned" and never "nothing listed".
+        let (left, listed) = match mine().await {
+            Err(e) => (vec![format!("<own addresses unreadable: {e}>")], Vec::new()),
+            Ok(mine_now) if mine_now.is_empty() => return Ok(()),
+            Ok(mine_now) => match view.addresses().await {
+                Ok(listed) => (pending(&mine_now, &listed), listed),
+                Err(e) => (mine_now, vec![format!("<read failed: {e}>")]),
+            },
+        };
+        if left.is_empty() {
+            return Ok(());
+        }
+        if past_deadline {
+            return Err((left, listed));
+        }
+        tokio::time::sleep(SELECTABLE_POLL_INTERVAL).await;
+    }
+}
+
+/// After a pool ADDED MHs: wait until every address in `owned` is in GC's
+/// selectable list, so the next meeting CAN be placed on them. `mh.sh up`
+/// returns at Ready (= RegisterMH accepted), but a just-registered MH is not
+/// selectable until GC has its first load report.
+///
+/// Scoped to `owned`: nothing is asked about any other handler in the list.
+///
+/// # Errors
+/// [`OWNED_MH_NOT_SELECTABLE`], naming the missing addresses, what GC listed
+/// and the budget ([`staleness_bound`]).
+pub async fn wait_owned_mh_selectable(
+    cluster: &ClusterConnection,
+    owned: &[String],
+) -> Result<(), String> {
+    if owned.is_empty() {
+        return Ok(());
+    }
+    let fault = |e: String| format!("SETTLE ({OWNED_MH_NOT_SELECTABLE}): {e}");
+    let budget = try_staleness_bound().await.map_err(fault)?;
+    let view = SelectableView::open(cluster).await.map_err(fault)?;
+    poll_selectable(
+        &view,
+        budget,
+        || std::future::ready(Ok(owned.to_vec())),
+        unlisted_of,
+    )
+    .await
+    .map_err(|(missing, listed)| {
+        format!(
+            "SETTLE ({OWNED_MH_NOT_SELECTABLE}): within {budget:?} (GC's staleness bound B = \
+             {MULTIPLIER_KEY} x {INTERVAL_KEY}) GC's selectable list never held this pool's own \
+             MH address(es) {missing:?}; GC listed {listed:?}. `mh.sh up` returned (RegisterMH \
+             accepted), so the MH registered but placement cannot select it: check that it sends \
+             load reports and reports healthy"
+        )
+    })
+}
+
+/// After a pool REMOVED MHs (owner teardown, a drained baseline MH): wait
+/// until none of the addresses it removed is in GC's selectable list, so a
+/// later meeting is never handed a dead handler.
 ///
 /// # Why this wait exists
 ///
 /// An MH reports DRAINING to GC on SIGTERM (story 4 MH-3), which excludes its
-/// row from selection at once, so this wait is normally about one
-/// health-checker tick plus a scrape. It still bounds the case where that
-/// report never lands (an MH killed before it could send it): GC's row then
-/// stays `healthy` with a fresh heartbeat, and `get_candidate_mhs` still
-/// selects it, until the heartbeat ages past `B = k × I`. The window is the
-/// ADR-0039 design, not a bug, but a test that removes an MH must not leak it
-/// to the next suite.
+/// row from selection at once, so this normally returns on the first read. It
+/// bounds the case where that report never lands (an MH killed before it
+/// could send it): GC's row then stays `healthy` with a fresh heartbeat and
+/// placement still selects it until the heartbeat ages past `B = k × I`. The
+/// window is the ADR-0039 design, not a bug, but a test that removes an MH
+/// must not leak it to the next suite.
 ///
-/// # Evidence (GC's own view, never a re-derivation of its selection rule)
+/// # Scope
 ///
-/// On EVERY live GC replica, never summed across replicas ([`replica_settled`]):
-/// - a whole successful `gc_mh_available` recompute ran after the wait started
-///   (the positive control, [`SETTLE_RECOMPUTES`]);
-/// - the count of fresh rows in [`SETTLE_STATES`] is at most the number of
-///   [`SETTLE_LIVE_STATE`] slots in `mh.sh list`.
-///
-/// Residual: an unhealthy serving MH could hide the removed row. 03's
-/// `healthy >= live` check covers that state.
-///
-/// # Bound (FAILURE-ONLY)
-///
-/// B, the largest `gc_mh_staleness_threshold_seconds` the live replicas publish,
-/// plus two GC health-checker ticks (read from [`GC_HEALTH_TICK_SRC`]), plus
-/// the MetricsScrape ceiling, because this reads through Prometheus.
+/// `removed` is asked at EVERY poll for the addresses the caller removed and
+/// that are STILL nobody's (a slot address is reused by whoever brings the
+/// next MH up in that slot, and that MH is rightly selectable). Nothing is
+/// asked about any other handler in the list.
 ///
 /// # Errors
-/// `removed-mh-still-selectable`, naming each replica's state.
-pub async fn wait_removed_mh_unselectable(prom: &PrometheusClient) -> Result<(), String> {
-    let gc = live_gc_pods().await;
-    let budget = removal_settle_budget_for(prom, &gc).await?;
-
-    let live_slots = tokio::task::spawn_blocking(crate::fixtures::mh_pool::list)
-        .await
-        .map_err(|e| format!("SETTLE (removed-mh-still-selectable): mh.sh list task: {e}"))?;
-    let live = live_slots
-        .slots
-        .iter()
-        .filter(|s| s.state == crate::fixtures::mh_pool::SlotState::Serving)
-        .count();
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "an MH slot count is far below 2^53"
-    )]
-    let ceiling = live as f64;
-
-    let selectable_promql = selectable_per_replica_promql();
-    let recompute_promql = recompute_success_per_replica_promql();
-    let baseline = prom.instance_counter_map(&recompute_promql).await;
-    // Per replica, the first PRESENT sample is the baseline. A series absent at
-    // wait start (scrape gap, not yet scraped) is baselined at its first
-    // appearance, never at 0, and still needs +SETTLE_RECOMPUTES past that.
-    let mut bases: Vec<Option<f64>> = gc
-        .serving
-        .iter()
-        .map(|p| instance_for_pod_ip(&baseline, &p.ip).map(|(_, v)| v))
-        .collect();
-
-    let deadline = std::time::Instant::now() + budget;
-    loop {
-        let selectable = prom.instance_counter_map(&selectable_promql).await;
-        let recompute = prom.instance_counter_map(&recompute_promql).await;
-        let views: Vec<(&str, ReplicaSettle)> = gc
-            .serving
-            .iter()
-            .zip(bases.iter_mut())
-            .map(|(p, base)| {
-                let now = instance_for_pod_ip(&recompute, &p.ip).map(|(_, v)| v);
-                // A reset counter (process restart) re-baselines at 0 BEFORE
-                // the comparison; an unseen baseline is adopted AFTER it, so
-                // the first present sample never settles on its own.
-                let seen = base.is_some();
-                if seen {
-                    *base = rebaseline(*base, now);
-                }
-                let view = ReplicaSettle {
-                    selectable: instance_for_pod_ip(&selectable, &p.ip).map(|(_, v)| v),
-                    recompute_baseline: *base,
-                    recompute_now: now,
-                };
-                if !seen {
-                    *base = rebaseline(None, now);
-                }
-                (p.name.as_str(), view)
-            })
-            .collect();
-        let pending: Vec<String> = views
-            .iter()
-            .filter(|(_, v)| !replica_settled(*v, ceiling))
-            .map(|(name, v)| {
-                format!(
-                    "{name}: {SETTLE_STATES}={} recompute_success={}->{}",
-                    v.selectable
-                        .map_or_else(|| "ABSENT".to_string(), |h| h.to_string()),
-                    v.recompute_baseline
-                        .map_or_else(|| "ABSENT".to_string(), |b| b.to_string()),
-                    v.recompute_now
-                        .map_or_else(|| "ABSENT".to_string(), |r| r.to_string()),
-                )
-            })
-            .collect();
-        if pending.is_empty() {
-            return Ok(());
-        }
-        if std::time::Instant::now() > deadline {
-            return Err(format!(
-                "SETTLE (removed-mh-still-selectable): after the owner teardown, within \
-                 {budget:?} (removal_settle_budget: B + 2 GC health ticks + the scrape ceiling), GC replica(s) either \
-                 still count more {SETTLE_STATES} rows than the {live} {SETTLE_LIVE_STATE} MH \
-                 slot(s), or never completed a gc_mh_available recompute: [{}]. A removed MH may still be \
-                 selectable, so the next meeting may land on a dead handler. A recompute counter \
-                 that never advanced means a frozen gauge: check \
-                 gc_db_queries_total{{operation=\"count_available_mh\",status=\"error\"}} and GC's \
-                 `MH registry tick step failed` log lines.",
-                pending.join("; "),
-            ));
-        }
-        tokio::time::sleep(SETTLE_POLL_INTERVAL).await;
+/// [`REMOVED_MH_STILL_SELECTABLE`], naming the addresses still listed, what
+/// GC listed and the budget ([`staleness_bound`]). EVERY fault of the wait
+/// itself (the budget read, the fleet-reader credential, `removed` failing
+/// until the deadline) is returned under the same token, never panicked.
+pub async fn wait_removed_mh_unselectable<M, Fut>(
+    cluster: &ClusterConnection,
+    mut removed: M,
+) -> Result<(), String>
+where
+    M: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<String>, String>>,
+{
+    // Nothing removed: nothing to ask GC, and no credential needed. A FAILED
+    // first read is not "nothing": the poll below retries it.
+    if removed().await.is_ok_and(|r| r.is_empty()) {
+        return Ok(());
     }
+    let fault = |e: String| format!("SETTLE ({REMOVED_MH_STILL_SELECTABLE}): {e}");
+    let budget = try_staleness_bound().await.map_err(fault)?;
+    let view = SelectableView::open(cluster).await.map_err(fault)?;
+    poll_selectable(&view, budget, removed, listed_of)
+        .await
+        .map_err(|(still, listed)| {
+            format!(
+                "SETTLE ({REMOVED_MH_STILL_SELECTABLE}): within {budget:?} (GC's staleness bound \
+                 B = {MULTIPLIER_KEY} x {INTERVAL_KEY}) GC's selectable list still held the \
+                 address(es) this pool removed: {still:?}; GC listed {listed:?}. The next meeting \
+                 may be placed on a dead handler. A removed MH is unselectable at once when its \
+                 DRAINING report lands, and after B when it does not, so this is GC not ageing \
+                 the row out: check GC's `last_heartbeat_at` for that handler"
+            )
+        })
 }
 
 /// PURE: the string literals of the `pub const <name>: [&str; N] = [ ... ];`
@@ -620,45 +680,6 @@ mod tests {
         assert!(const_duration_secs("const X: Duration = Duration::from_secs(0);", "X").is_err());
     }
 
-    #[test]
-    fn rebaseline_handles_counter_reset_and_unseen_baseline() {
-        assert_eq!(rebaseline(Some(40.0), Some(3.0)), Some(0.0), "reset -> 0");
-        assert_eq!(
-            rebaseline(Some(40.0), Some(41.0)),
-            Some(40.0),
-            "advance keeps base"
-        );
-        assert_eq!(
-            rebaseline(Some(40.0), None),
-            Some(40.0),
-            "absent keeps base"
-        );
-        assert_eq!(
-            rebaseline(None, Some(7.0)),
-            Some(7.0),
-            "unseen adopts first sample"
-        );
-        assert_eq!(rebaseline(None, None), None);
-        // After a reset, the restarted process must itself recompute twice.
-        let base = rebaseline(Some(40.0), Some(1.0));
-        let at = |now| ReplicaSettle {
-            selectable: Some(1.0),
-            recompute_baseline: base,
-            recompute_now: Some(now),
-        };
-        assert!(!replica_settled(at(1.0), 2.0));
-        assert!(replica_settled(at(2.0), 2.0));
-    }
-
-    #[test]
-    fn recompute_query_is_built_from_the_pinned_constants() {
-        let q = recompute_success_per_replica_promql();
-        assert_eq!(
-            q,
-            "sum by (instance) (gc_db_queries_total{operation=\"count_available_mh\",status=\"success\"})"
-        );
-    }
-
     /// [`MH_ENDPOINT_ALLOWLIST_KEYS`] == the reader's list in
     /// `crates/gc-service/src/config.rs` (its ONE home), read from the tree.
     #[test]
@@ -728,50 +749,56 @@ mod tests {
         assert_ne!(keys, MH_REGISTRY_KEYS, "an extra key must be detected");
     }
 
-    #[test]
-    fn replica_settled_needs_a_recompute_and_a_bounded_count() {
-        let r = |selectable, base: f64, now| ReplicaSettle {
-            selectable,
-            recompute_baseline: Some(base),
-            recompute_now: now,
-        };
-        // Positive: a whole recompute since the start (+2), count <= live.
-        assert!(replica_settled(r(Some(2.0), 5.0, Some(7.0)), 2.0));
-        assert!(replica_settled(r(Some(1.0), 0.0, Some(2.0)), 2.0));
-        // +1 only: that recompute may have been in flight at the baseline read.
-        assert!(!replica_settled(r(Some(2.0), 5.0, Some(6.0)), 2.0));
-        // A frozen zero-init gauge with no recompute must NOT pass (vacuity).
-        assert!(!replica_settled(r(Some(0.0), 5.0, Some(5.0)), 2.0));
-        assert!(!replica_settled(r(Some(0.0), 0.0, None), 2.0));
-        assert!(!replica_settled(r(Some(0.0), 0.0, Some(0.0)), 2.0));
-        // The dead row still fresh: a just-registered PENDING replacement plus
-        // the removed MH's HEALTHY row = live + 1 must NOT settle, though
-        // `healthy` alone would equal live.
-        assert!(!replica_settled(r(Some(3.0), 5.0, Some(9.0)), 2.0));
-        // Absent series.
-        assert!(!replica_settled(r(None, 5.0, Some(9.0)), 2.0));
-        // Absent BASELINE: a lifetime total of 1000 must not pass as "+1000".
-        let no_base = ReplicaSettle {
-            selectable: Some(0.0),
-            recompute_baseline: None,
-            recompute_now: Some(1000.0),
-        };
-        assert!(!replica_settled(no_base, 2.0));
+    #[tokio::test]
+    async fn task_failure_carries_the_panic_message() {
+        let e = tokio::spawn(async { panic!("PRECONDITION (x): {}", 7) })
+            .await
+            .unwrap_err();
+        assert_eq!(task_failure(e), "PRECONDITION (x): 7");
+        let e = tokio::spawn(async { panic!("plain") }).await.unwrap_err();
+        assert_eq!(task_failure(e), "plain");
     }
 
     #[test]
-    fn selectable_promql_counts_exactly_the_settle_states() {
-        let q = selectable_per_replica_promql();
+    fn listed_and_unlisted_are_scoped_to_the_callers_addresses() {
+        let v = |a: &[&str]| a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let mine = v(&["https://h:1", "https://h:2"]);
+        let listed = v(&["https://h:2", "https://h:9"]);
+        assert_eq!(listed_of(&mine, &listed), v(&["https://h:2"]));
+        assert_eq!(unlisted_of(&mine, &listed), v(&["https://h:1"]));
+        // A handler the caller does not own never enters either verdict: the
+        // list may hold any number of other tests' MHs.
+        assert!(listed_of(&v(&["https://h:1"]), &listed).is_empty());
+        assert!(unlisted_of(&v(&["https://h:2"]), &listed).is_empty());
+        // Exact match only: a prefix of a listed address is not it.
+        assert!(listed_of(&v(&["https://h:"]), &listed).is_empty());
+        // Nothing owned: nothing pending, whatever is listed.
+        assert!(listed_of(&[], &listed).is_empty());
+        assert!(unlisted_of(&[], &listed).is_empty());
+        // An empty list: every owned address is missing, none is listed.
+        assert_eq!(unlisted_of(&mine, &[]), mine);
+        assert!(listed_of(&mine, &[]).is_empty());
+    }
+
+    /// [`FLEET_READER_SCOPE`] == GC's `REQUIRED_SCOPE` (its ONE home), read
+    /// from the tree.
+    #[test]
+    fn fleet_reader_scope_matches_gc() {
+        let path = crate::repo_root().join(GC_REQUIRED_SCOPE_SRC);
+        let text = std::fs::read_to_string(&path).expect("read GC's auth_layer.rs");
+        let scope = text
+            .lines()
+            .find_map(|l| {
+                l.trim()
+                    .strip_prefix("pub(crate) const REQUIRED_SCOPE: &str = \"")?
+                    .strip_suffix("\";")
+            })
+            .unwrap_or_else(|| panic!("no REQUIRED_SCOPE declaration in {}", path.display()));
+        assert!(!scope.is_empty(), "extraction produced an empty scope");
         assert_eq!(
-            q,
-            "sum by (instance) (gc_mh_available{state=~\"pending|healthy|degraded\"})"
+            scope, FLEET_READER_SCOPE,
+            "GC's REQUIRED_SCOPE drifted from this mirror"
         );
-        for state in ["pending", "healthy", "degraded"] {
-            assert!(SETTLE_STATES.split('|').any(|s| s == state), "{state}");
-        }
-        for state in ["draining", "unhealthy"] {
-            assert!(!SETTLE_STATES.split('|').any(|s| s == state), "{state}");
-        }
     }
 
     #[test]
@@ -784,62 +811,6 @@ mod tests {
             .unwrap_err()
             .contains("DEFAULT_CHECK_INTERVAL_SECONDS"));
         assert!(gc_health_tick("pub const DEFAULT_CHECK_INTERVAL_SECONDS: u64 = 0;").is_err());
-    }
-
-    /// The two settle waits (this fixture, deploy.sh) use ONE predicate: every
-    /// shared token appears in deploy.sh's `wait_removed_mh_unselectable` and its
-    /// caller, and deploy.sh counts exactly [`SETTLE_LIVE_STATE`] as live.
-    #[test]
-    fn settle_predicate_matches_deploy_sh() {
-        let path = crate::repo_root().join("infra/kind/scripts/deploy.sh");
-        let text = std::fs::read_to_string(&path).expect("read deploy.sh");
-        // Vacuity control: the wait exists, so the token checks below look at it.
-        assert!(
-            text.contains("wait_removed_mh_unselectable()"),
-            "deploy.sh has no wait_removed_mh_unselectable(); the guard would check nothing"
-        );
-        for token in [
-            SETTLE_HEALTHY_SERIES,
-            SETTLE_RECOMPUTE_SERIES,
-            SETTLE_RECOMPUTE_OPERATION,
-            SETTLE_RECOMPUTE_SUCCESS,
-            GC_HEALTH_TICK_SRC,
-        ] {
-            assert!(
-                text.contains(token),
-                "deploy.sh's settle wait lacks {token:?}"
-            );
-        }
-        let live_decl = text
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("readonly MH_SETTLE_LIVE_STATE="))
-            .expect("deploy.sh declares `readonly MH_SETTLE_LIVE_STATE=...` (one named home)");
-        assert_eq!(
-            live_decl.trim_matches('"'),
-            SETTLE_LIVE_STATE,
-            "deploy.sh counts a different slot state as live"
-        );
-        let states_decl = text
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("readonly MH_SETTLE_STATES="))
-            .expect("deploy.sh declares `readonly MH_SETTLE_STATES=...` (one named home)");
-        assert_eq!(
-            states_decl.trim_matches(['\'', '"']),
-            SETTLE_STATES,
-            "deploy.sh counts a different gc_mh_available state set as selectable"
-        );
-        let recomputes_decl = text
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("readonly MH_SETTLE_RECOMPUTES="))
-            .expect("deploy.sh declares `readonly MH_SETTLE_RECOMPUTES=...` (one named home)");
-        let recomputes: f64 = recomputes_decl
-            .trim_matches(['\'', '"'])
-            .parse()
-            .expect("MH_SETTLE_RECOMPUTES is a number");
-        assert!(
-            (recomputes - SETTLE_RECOMPUTES).abs() < f64::EPSILON,
-            "deploy.sh requires a different number of recomputes ({recomputes}) than {SETTLE_RECOMPUTES}"
-        );
     }
 
     #[test]

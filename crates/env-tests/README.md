@@ -116,6 +116,42 @@ MHs are reclaimed with `DT_CLUSTER_NAME=<c> $DT_MH_SH drain --all --owner <run>`
 No leg waits on or asserts on a Prometheus counter (pinned to a pod or not);
 see the evidence rule and the meeting-end rule below.
 
+**"Has GC's view of the MH fleet settled" is asked of GC, about the caller's
+own MHs only.** `GET /api/v1/media-handlers/selectable` (service token with
+`service.write.gc`; `GcClient::selectable_media_handlers`) lists every handler
+placement could select at that moment, evaluated against the shared registry,
+so one answer from any replica is authoritative. The pool fixture builds two
+waits on it (`fixtures/gc_fleet.rs`), each bounded by GC's staleness bound B
+read from the live GC ConfigMap (a failure-only ceiling):
+
+- after `up`, `MhPool::up_selectable` waits until THAT MH's address is listed
+  (`owned-mh-not-selectable`): `mh.sh up` returns at Ready, but placement cannot
+  select the MH before its first load report;
+- after the owner teardown, `MhPool::teardown_and_settle` waits until none of
+  the addresses THAT pool removed is listed (`removed-mh-still-selectable`).
+  "Removed" is every slot the run owned just before the teardown (an MH whose
+  `up` failed and was left in place included), every address a successful `up`
+  reported and any baseline MH the leg drained, minus an address a live MH
+  holds again. Every fault of the settle itself is collected as an error
+  beside the leg's own failure, never a panic that replaces it.
+
+The same wait (`gc_fleet::wait_owned_mh_selectable`) runs wherever a leg needs
+meetings placed on an MH it disturbed: after an injected KILL or a
+freeze/resume before the R-28 dial proof, and on a restored baseline MH. No
+leg waits on Prometheus `up` for an MH: the injector's `kill` / `resume`
+return on mh.sh's own verdict.
+
+Before a leg, `MhPool::run_leg` also refuses to start when a slot is still
+owned by this run (`PRECONDITION (mh-run-leak)`, with the reclaim command):
+every binary of one Layer-7 run shares the run's owner token, so an MH left by
+a binary that was killed before its teardown would otherwise be inherited
+silently.
+
+Neither asks anything about the rest of the list (no "as many selectable as
+serving slots", no "every listed address is a serving slot"): other tests add
+and remove their own MHs. No test reads `gc_mh_available` or a recompute
+counter to answer this.
+
 ## Service Credentials
 
 No service client is seeded for tests. A test that needs a service token creates its own
@@ -191,7 +227,11 @@ Everything else is owned:
   valid service token will do). No client is seeded and none is shared: AC
   locks a credential after repeated failed attempts, so a shared one lets one
   test's deliberate wrong secrets lock out the rest. Clients are not cleaned
-  up (AC only soft-deletes).
+  up (AC only soft-deletes). The ONE cached client is the fixture's own
+  fleet reader (`gc_fleet.rs` `FLEET_READER`, a `media-handler` client holding
+  only `service.write.gc`, one per test process): it reads GC's selectable
+  list for the pool waits, is never handed to a test and is never used with a
+  wrong secret.
 
 ### Evidence rule: public APIs, per-entity evidence
 

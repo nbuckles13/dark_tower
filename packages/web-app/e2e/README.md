@@ -31,9 +31,12 @@ message either: the missing-sender (S1) and video failure diagnostics that read
 MH's and MC's counters were deleted (2026-11-28), and a failure carries what
 the pages themselves saw. What `e2e/mcMetrics.ts` — the one home of the suite's
 PromQL — still reads: the alert rule Prometheus LOADED (rule configuration, no
-series), and for the MH-replacement legs config-echo gauges, scrape health
-(`up`) and one counter delta that a GC API is to replace (the GC recompute tick
-in `mhLeg.ts`'s settle wait).
+series), and for the MH-replacement legs one config-echo gauge (MC's published
+replacement retry budget, read as a value over the MC instances `up` names).
+No Prometheus read is a wait or a pass condition. "Has GC's view of the MH
+fleet settled" is asked of GC itself (`e2e/gcFleet.ts`: `GET
+/api/v1/media-handlers/selectable`), and only about the MHs the leg itself
+added or removed (see the leg scaffold below).
 
 **Not asserted from a real browser any more**: that the SDK's post-join
 `MediaConnectionUpdate` reaches MC. MC writes no per-participant log line for
@@ -302,9 +305,14 @@ fixture-teardown slot, so they also run when the test times out:
      `the_last_leave_releases_every_handler_once_after_its_pushes_stopped`).
      The Rust legs additionally ask the handlers themselves
      (`fixtures/meeting_end.rs`);
-  3. `mh.sh drain --all --owner <run>` runs, with the leak check;
-  4. no GC replica still counts a removed MH as selectable (the
-     `gc_fleet::wait_removed_mh_unselectable` twin);
+  3. `mh.sh drain --all --owner <run>` runs, with the leak check. Just
+     before it, every slot the run owns is listed, so step 4 also covers an
+     MH whose `up` failed and was left in place;
+  4. GC's selectable list (`GET /api/v1/media-handlers/selectable`) holds
+     none of the addresses THIS leg removed (the
+     `gc_fleet::wait_removed_mh_unselectable` twin;
+     `removed-mh-still-selectable`). Nothing is asked about any other handler
+     in the list: other tests add and remove their own MHs;
   5. the baseline is asserted again.
 
   A teardown failure is the fixture's own error. Playwright reports it beside
@@ -315,8 +323,11 @@ fixture-teardown slot, so they also run when the test times out:
   until a meeting's join-time set names that MH. The attempt count is
   derived as in `owned_placement.rs`, and running out fails with
   `owned-mh-not-placed`, listing every observed set.
-- **Scrape health:** a leg waits until Prometheus scrapes the MH it brought
-  up (`up == 1`, pinned by pod IP) before it places a meeting there. No
+- **Selectable before placement:** `leg.pool.up()` returns only once GC's
+  selectable list (`GET /api/v1/media-handlers/selectable`, `gcFleet.ts`)
+  holds the new MH's address (`owned-mh-not-selectable` at GC's staleness
+  bound B): `mh.sh up` returns at Ready, but placement cannot select an MH
+  before its first load report. No Prometheus series is waited on and no
   metric baseline is taken, so nothing is re-read after the in-place restart.
 
 | Leg      | What is asserted                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
@@ -342,9 +353,11 @@ throws (`resilience-key-patched`) if any file there names one of the keys.
 
 The pool budgets follow the Rust twins:
 
-- the removal-settle budget is the max GC `gc_mh_staleness_threshold_seconds`
-  over the serving GC replicas, plus 2 × the GC health tick (read from
-  `generic_health_checker.rs`), plus the scrape ceiling;
+- the settle budget — the ceiling of the baseline polls and of both
+  selectable-list waits — is GC's staleness bound B =
+  `GC_MH_STALENESS_MULTIPLIER` × `GC_MH_LOAD_REPORT_INTERVAL_MS`, read from
+  deployed config like the other keys. Nothing is added for a GC health tick
+  or a scrape: GC's list is its placement predicate evaluated at request time;
 - the meetings-drain bound is MC's disconnect grace, plus the retry budget,
   plus the scrape ceiling.
 
@@ -377,14 +390,16 @@ token.
 **Wall clock (projected from current config, 2026-11-13).** One leg is the
 sum of: the BEFORE wait (two reads one scrape apart; before the
 meeting-end-safety devloop an earlier spec's meeting could also outlive MC's 30 s
-disconnect grace — a deliberate leave now removes at once); `mh.sh up` plus its scrape
-(about 1 min; PLANNED does it twice); the placement search (expected 1.5
+disconnect grace — a deliberate leave now removes at once); `mh.sh up` plus the wait
+until GC lists the new MH as selectable (`leg.pool.up()`, `owned-mh-not-selectable`;
+about 1 min; PLANNED does it twice); the placement search (expected 1.5
 attempts at m = 3, s = 2, derived maximum 13); the joins and pre-event hearing;
 the kill and in-place restart, or the drain (MH grace 35 s); resumption within
 the ceilings; then the AFTER steps (the meeting-end proof — one log-ingest
 latency since the meeting-end-safety devloop, no longer one MC grace — the
 owner drain, and the
-GC removal settle, whose budget is B 30 s + 2 × 5 s + 30 s). That comes to
+GC removal settle, whose budget is B 30 s and which normally returns on its
+first read). That comes to
 about 5–7 min per leg, about 20 min for the three, and about 30 min for the
 whole suite with the measured ~556 s. That is why `BROWSER_E2E_TIMEOUT`
 (`scripts/layer7.sh`, pinned by `scripts/layer7.test.sh` and
@@ -476,7 +491,7 @@ ports.json, so a pipeline run needs none of the manual env knobs below —
 | `E2E_BASE_URL`       | `http://${E2E_ORG_SUBDOMAIN}.localhost:5173`  | **Derived.** Vite-served app; the Host carries the org.            |
 | `E2E_AC_URL`         | `http://127.0.0.1:8443`                       | AC NodePort (health probe)                                         |
 | `E2E_GC_URL`         | `http://127.0.0.1:8444`                       | GC NodePort (health probe + `bootstrapMeeting`)                    |
-| `E2E_PROMETHEUS_URL` | `http://127.0.0.1:9090`                       | Loaded alert rule, config gauges, MH-leg scrape and settle reads   |
+| `E2E_PROMETHEUS_URL` | `http://127.0.0.1:9090`                       | Loaded alert rule, MC config gauge for the MH-leg bounds           |
 | `DT_MH_SH`           | **required by `mh-replacement` — no default** | Absolute path of `infra/kind/scripts/mh.sh` (Layer 7 exports it)   |
 | `DT_CLUSTER_NAME`    | **required by `mh-replacement` — no default** | The Kind cluster mh.sh targets (`kind-<name>`; Layer 7 exports it) |
 
@@ -830,8 +845,18 @@ There is no getUserMedia, no camera and no browser flag. Each WebCodecs step is 
 | `bootstrap-admin-secret-missing` | Phase 1h cannot read AC's bootstrap admin credential from the cluster. Decided pre-suite, so neither suite runs.      | PRECONDITION_FAILURE, exit 2 |
 
 Layer 7 exports that credential to this suite as `E2E_ADMIN_CLIENT_ID` /
-`E2E_ADMIN_CLIENT_SECRET` (the same values the Rust suite gets as `ENV_TEST_ADMIN_*`). No
-spec reads them yet: no spec uses a service token.
+`E2E_ADMIN_CLIENT_SECRET` (the same values the Rust suite gets as `ENV_TEST_ADMIN_*`).
+`env.ts:bootstrapAdminCredential` is their one reader, at call time: unset or empty is
+`PRECONDITION (bootstrap-admin-env-missing)` for the caller that needs a service token, and
+global-setup logs only whether each is set, never a value. The one consumer today is the
+MH-replacement legs' fleet reader (`gcFleet.ts`): it creates its own `media-handler` service
+client holding only `service.write.gc` through AC's admin API (`ownedClient.ts`, the twin of
+Rust `AuthClient::create_owned_client`: admin token → `POST /api/v1/admin/clients` → narrowing
+`PUT`) ONCE PER LEG, exchanges its secret for one token and drops the secret (the
+`no-retained-credentials` guard: the leg keeps the token, never the secret), then reads GC's
+selectable-handler list with that token for every wait of the leg. A failed read of the list
+is retried inside the wait's budget and reported at its end. No secret or token is logged or
+placed in an error.
 
 How an unsupported verdict is routed:
 

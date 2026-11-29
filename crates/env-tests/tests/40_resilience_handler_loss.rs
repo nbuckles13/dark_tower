@@ -15,6 +15,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use env_tests::fixtures::gc_fleet::wait_owned_mh_selectable;
 use env_tests::fixtures::kube::blocking;
 use env_tests::fixtures::mc_session::JoinDeclaration;
 use env_tests::fixtures::meeting_end::leave_and_await_ended;
@@ -121,7 +122,7 @@ async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
 
     let retry_budget = mc_replacement_retry_budget(&prom).await;
 
-    let mut slot = pool.up_scraped(&prom).await;
+    let mut slot = pool.up_selectable(&cluster).await;
     let owned = slot.address.clone();
     let attempts = live_placement_attempts(&pool).await;
 
@@ -175,9 +176,9 @@ async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
         .collect();
 
     // KILL (debug container, never a pod delete); `kill` waits for the
-    // in-place restart and the re-scrape.
+    // in-place restart.
     let (uid, restarts) = (slot.pod_uid.clone(), slot.restart_count);
-    slot.kill(&prom).await;
+    slot.kill().await;
     assert_eq!(
         slot.restart_count,
         restarts + 1,
@@ -221,6 +222,12 @@ async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
         drop(reach("CRASH replacement (token admits a dial)", p, &url).await);
     }
     // R-28 on the restarted incarnation (and whatever the replacement is).
+    // The dial proof needs a meeting placed on EVERY serving slot, this leg's
+    // disturbed MH included: wait until GC lists it as selectable again (GC's
+    // own answer for this leg's own address, never a metric).
+    wait_owned_mh_selectable(&cluster, std::slice::from_ref(&owned))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
     assert_addresses_unique(&cluster).await;
 
     // Hygiene: end the meeting INSIDE the leg (module doc).
@@ -281,7 +288,7 @@ async fn zombie_leg(pool: Arc<MhPool>, prom_url: &str) {
     let n = mc_heartbeat_deadline(&prom).await;
     let interval = heartbeat_interval_of(n);
 
-    let slot = pool.up_scraped(&prom).await;
+    let slot = pool.up_selectable(&cluster).await;
     let owned = slot.address.clone();
     let owned_pod = slot.pod.clone();
     // A config-published gauge (MH's own owner-silence timeout), read from
@@ -391,8 +398,8 @@ async fn zombie_leg(pool: Arc<MhPool>, prom_url: &str) {
         frozen.elapsed()
     );
 
-    // RESUME: same incarnation (asserted by the guard), re-scraped.
-    let slot = frozen.resume(&prom).await;
+    // RESUME: same incarnation (asserted by the guard).
+    let slot = frozen.resume().await;
     assert_eq!(
         slot.pod, owned_pod,
         "ZOMBIE: the resumed MH is the same pod"
@@ -433,6 +440,12 @@ async fn zombie_leg(pool: Arc<MhPool>, prom_url: &str) {
     // Every serving MH is asked again there, the resumed zombie included: the
     // meeting stayed gone from it.
     leave_and_await_ended("ZOMBIE END", &cluster, &prom, vec![z]).await;
+    // The dial proof needs a meeting placed on EVERY serving slot, this leg's
+    // disturbed MH included: wait until GC lists it as selectable again (GC's
+    // own answer for this leg's own address, never a metric).
+    wait_owned_mh_selectable(&cluster, std::slice::from_ref(&owned))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
     assert_addresses_unique(&cluster).await;
 }
 
@@ -465,7 +478,7 @@ async fn stranded_leg(pool: Arc<MhPool>, prom_url: &str) {
     let view_bound = settle_window(&cluster).await + VIEW_MARGIN;
     let retry_budget = mc_replacement_retry_budget(&prom).await;
 
-    let mut slot = pool.up_scraped(&prom).await;
+    let mut slot = pool.up_selectable(&cluster).await;
     let owned = slot.address.clone();
     let attempts = live_placement_attempts(&pool).await;
 
@@ -505,7 +518,7 @@ async fn stranded_leg(pool: Arc<MhPool>, prom_url: &str) {
     let survivor_ref = handler_ref_of("STRANDED pre-kill", &ps[0], &survivor);
 
     let (uid, restarts) = (slot.pod_uid.clone(), slot.restart_count);
-    slot.kill(&prom).await;
+    slot.kill().await;
     assert_eq!(
         slot.restart_count,
         restarts + 1,
@@ -569,6 +582,12 @@ async fn stranded_leg(pool: Arc<MhPool>, prom_url: &str) {
         );
     }
 
+    // The dial proof needs a meeting placed on EVERY serving slot, this leg's
+    // disturbed MH included: wait until GC lists it as selectable again (GC's
+    // own answer for this leg's own address, never a metric).
+    wait_owned_mh_selectable(&cluster, std::slice::from_ref(&owned))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
     assert_addresses_unique(&cluster).await;
     drop(sessions);
     leave_and_await_ended("STRANDED END", &cluster, &prom, ps).await;

@@ -370,67 +370,6 @@ pub async fn eventually_returns_series(prom: &PrometheusClient, promql: &str) ->
     .is_ok()
 }
 
-/// The settle for a stability wait over a series scraped by one of the four
-/// SERVICE jobs (`ac-service`, `gc-service`, `mc-service`, `mh-service`):
-/// their per-job `scrape_interval` plus [`SCRAPE_SETTLE_MARGIN`].
-///
-/// ANCHOR (DRY): the interval is the per-job `scrape_interval` on those four
-/// jobs in `infra/kubernetes/observability/prometheus.yml`. Rust cannot import
-/// YAML, so this is a COPY — which is why no caller should use it directly:
-/// [`service_job_scrape_settle`] returns it only after checking it against the
-/// LIVE Prometheus config, and fails loudly if it no longer exceeds the
-/// deployed interval. This is the one place a numeral for the cadence belongs;
-/// everywhere else cites the key.
-///
-/// # NOT valid for any other job class
-///
-/// The config carries three cadences, not one. This settle is correct ONLY for
-/// the service jobs. It is WRONG — too short, so a stability wait would compare
-/// two reads inside one scrape and pass having observed nothing — for:
-///
-/// - the `otel-collector` job (its own per-job `scrape_interval`, matched to
-///   the SDK export cadence), which carries every browser `dt_client_*` series.
-///   A live consumer of that class already exists:
-///   `tests/32_media_metric_hygiene.rs` reads `dt_client_*` beside the
-///   service jobs in one selector — the file a future author gating a client
-///   series is most likely to copy from;
-/// - the jobs on the GLOBAL `scrape_interval` (`prometheus`,
-///   `kube-state-metrics`, `node-exporter`, `kubelet`).
-///
-/// A caller gating either class must derive its own settle from that job's
-/// interval.
-pub const SERVICE_JOB_SCRAPE_SETTLE: Duration =
-    Duration::from_secs(SERVICE_JOB_SCRAPE_INTERVAL_SECS + SCRAPE_SETTLE_MARGIN_SECS);
-
-/// The service jobs' per-job `scrape_interval`, in seconds — the copy
-/// [`SERVICE_JOB_SCRAPE_SETTLE`] is derived from (see its ANCHOR).
-pub const SERVICE_JOB_SCRAPE_INTERVAL_SECS: u64 = 5;
-
-/// The margin added to one scrape interval, in seconds.
-///
-/// Its basis is ABSOLUTE: the time one scrape takes plus Prometheus ingestion
-/// latency, so the second read is guaranteed to come from a later scrape than
-/// the first. Neither shrinks when the interval does. **Do not scale this down
-/// with the interval** — the live-config precondition compares the settle
-/// against the CONFIGURED interval and structurally cannot see scrape
-/// duration, so a margin scaled into the noise would pass that check while the
-/// wait silently went vacuous.
-pub const SCRAPE_SETTLE_MARGIN_SECS: u64 = 1;
-
-/// [`SCRAPE_SETTLE_MARGIN_SECS`] as a `Duration`.
-pub const SCRAPE_SETTLE_MARGIN: Duration = Duration::from_secs(SCRAPE_SETTLE_MARGIN_SECS);
-
-/// Greppable token: the live config could not be read or did not have the
-/// expected shape. Deliberately distinct from [`SETTLE_NOT_ABOVE_INTERVAL`] —
-/// if the two looked alike, a parse failure would be triaged as a tuning bug
-/// and "fixed" by relaxing the extractor.
-pub const SCRAPE_CONFIG_UNREADABLE: &str = "scrape-config-unreadable";
-
-/// Greppable token: the deployed service-job scrape interval is at or above
-/// [`SERVICE_JOB_SCRAPE_SETTLE`], so every stability wait using it would be
-/// vacuous.
-pub const SETTLE_NOT_ABOVE_INTERVAL: &str = "settle-not-above-scrape-interval";
-
 /// Why the live scrape interval of the service jobs could not be determined.
 /// Never an empty success: every arm is a loud failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -528,56 +467,6 @@ pub fn parse_prometheus_duration(raw: &str) -> Option<Duration> {
         rest = rest.get(len..)?;
     }
     (!total.is_zero()).then_some(total)
-}
-
-static LIVE_SERVICE_JOB_INTERVAL: tokio::sync::OnceCell<Duration> =
-    tokio::sync::OnceCell::const_new();
-
-/// [`SERVICE_JOB_SCRAPE_SETTLE`], returned ONLY after the live Prometheus
-/// config proves it exceeds the deployed service-job scrape interval. The
-/// live config is read once per process.
-///
-/// This is the fail-CLOSED binding of the in-tree copy. A cluster still
-/// scraping at an older, slower cadence (an in-tree config change not yet
-/// applied) makes every stability wait compare two reads inside one scrape —
-/// passing, faster, having observed nothing. This turns that into a loud
-/// failure instead.
-///
-/// # Panics
-///
-/// With [`SCRAPE_CONFIG_UNREADABLE`] if the config cannot be read or parsed,
-/// and with [`SETTLE_NOT_ABOVE_INTERVAL`] if the settle does not exceed the
-/// live interval. Never with a message that suggests shortening the settle.
-pub async fn service_job_scrape_settle(prom: &PrometheusClient) -> Duration {
-    let live = *LIVE_SERVICE_JOB_INTERVAL
-        .get_or_init(|| async {
-            let body = prom.status_config().await.unwrap_or_else(|e| {
-                panic!(
-                    "{SCRAPE_CONFIG_UNREADABLE}: could not read Prometheus /api/v1/status/config \
-                     ({e}). Stability waits cannot be proved non-vacuous without the live \
-                     scrape interval; this is an environment/config fault, not a test failure."
-                )
-            });
-            max_service_job_scrape_interval(&body).unwrap_or_else(|e| {
-                panic!(
-                    "{SCRAPE_CONFIG_UNREADABLE}: the live Prometheus config has no readable \
-                     scrape interval for the service jobs ({e:?}). Do not relax the extractor \
-                     to make this pass: a parse that finds nothing is exactly the vacuous case."
-                )
-            })
-        })
-        .await;
-    assert!(
-        SERVICE_JOB_SCRAPE_SETTLE > live,
-        "{SETTLE_NOT_ABOVE_INTERVAL}: SERVICE_JOB_SCRAPE_SETTLE ({SERVICE_JOB_SCRAPE_SETTLE:?}) \
-         does not exceed the LIVE service-job scrape interval ({live:?}), so every stability \
-         wait would compare two reads inside one scrape and pass having observed nothing. The \
-         cluster is most likely running a Prometheus config older than the tree: \
-         {REDEPLOY_HINT} (the root composes observability; the generated ConfigMap hash \
-         rolls the pod). If the interval was raised on purpose, raise \
-         SERVICE_JOB_SCRAPE_INTERVAL_SECS to match. NEVER shorten the settle to make this pass."
-    );
-    SERVICE_JOB_SCRAPE_SETTLE
 }
 
 /// Read an EAGERLY-REGISTERED gauge per `instance`, polling until the series is
@@ -1244,26 +1133,6 @@ mod tests {
         assert_eq!(
             max_service_job_scrape_interval(&status_config_body(yaml)),
             Ok(Duration::from_secs(15))
-        );
-    }
-
-    /// FIRE: the stale-cluster case the precondition exists for.
-    #[test]
-    fn a_cluster_still_scraping_at_15s_is_not_below_the_settle() {
-        let yaml = PER_JOB.replace("scrape_interval: 5s", "scrape_interval: 15s");
-        let live = max_service_job_scrape_interval(&status_config_body(&yaml)).unwrap();
-        assert!(SERVICE_JOB_SCRAPE_SETTLE <= live, "would panic, as it must");
-    }
-
-    #[test]
-    fn the_settle_exceeds_the_in_tree_interval_by_the_margin() {
-        assert_eq!(
-            SERVICE_JOB_SCRAPE_SETTLE,
-            Duration::from_secs(SERVICE_JOB_SCRAPE_INTERVAL_SECS) + SCRAPE_SETTLE_MARGIN
-        );
-        assert!(
-            SCRAPE_SETTLE_MARGIN >= Duration::from_secs(1),
-            "margin is absolute"
         );
     }
 

@@ -13,9 +13,9 @@
 //   does not throw on import). Unset is a loud PRECONDITION; no fallback (mh.sh's
 //   own default cluster could be another one).
 // * BASELINE: `assertBaseline(ceilingMs)` takes a ceiling that MUST be derived
-//   like Rust `gc_fleet::removal_settle_budget` (live GC staleness gauge + 2
-//   health ticks + scrape ceiling), never a literal. C3 owns that TS read, with
-//   the post-teardown settle wait.
+//   like Rust `gc_fleet::staleness_bound` (GC's staleness bound B = k x I from
+//   deployed config), never a literal. C3 owns that TS read
+//   (`configEnv.ts:resilienceTimings`), with the selectable-list waits.
 // * OWNER: the per-run org subdomain (`e2eEnv.orgSubdomain`, E2E_ORG_SUBDOMAIN),
 //   the same token Rust's `MhPool::for_run` uses; read lazily.
 // * INJECTOR: kill / freeze / resume are `mh.sh signal <k> KILL|STOP|CONT`, the
@@ -28,8 +28,10 @@
 //
 // CALLERS: mh.sh's `up` bound is derived and can exceed Playwright's per-test
 // timeout, so a spec that calls `up` sets `test.setTimeout` above it. The
-// post-teardown "removed MH no longer GC-selectable" settle wait (Rust:
-// `MhPool::teardown_and_settle`) is NOT here: C3 owns it for the browser legs.
+// after-`up` "this MH is GC-selectable" wait (Rust: `MhPool::up_selectable`) and
+// the post-teardown "removed MH no longer GC-selectable" settle wait (Rust:
+// `MhPool::teardown_and_settle`) are NOT here: C3 owns both for the browser
+// legs (`mhLeg.ts`, over `gcFleet.ts`).
 // FreezeGuard: the tsconfig lib has no `esnext.disposable`, so callers MUST
 // `try { ... } finally { await frozen.dispose(); }` (dispose is a best-effort
 // CONT that never throws and logs the resume command).
@@ -574,9 +576,9 @@ export interface MhPool {
   freeze(slot: number): Promise<FreezeGuard>;
   /**
    * Poll the baseline predicate until clean, within `ceilingMs`. The ceiling
-   * MUST be derived like Rust `gc_fleet::removal_settle_budget` (live GC
-   * staleness gauge + 2 health ticks + the scrape ceiling), never a literal;
-   * C3 owns that read for the browser legs.
+   * MUST be derived like Rust `gc_fleet::staleness_bound` (GC's staleness
+   * bound B from deployed config), never a literal; C3 owns that read for the
+   * browser legs.
    */
   assertBaseline(ceilingMs: number): Promise<void>;
   reclaimCommand(): Promise<string>;

@@ -31,10 +31,11 @@
 #     exclusivity check (`foreign-mh-activity`). The pool's SHAPE is shared too: both suites
 #     assert "baseline slots only" around their legs, 42/43 judge every serving slot (43 needs
 #     them all to fit one meeting's handler set), and the slots are finite (`mh-no-free-slot`).
-#   * GC's VIEW OF THE POOL. After removing an MH each suite waits for every GC replica's
-#     selectable-MH count to fall to the serving slots (fixtures/gc_fleet.rs, e2e/mhLeg.ts: the
-#     `gc_mh_available` gauge plus the recompute tick). That is a fleet-wide read by nature;
-#     the other suite adding or removing an MH meanwhile moves it.
+#   * GC's VIEW OF THE POOL is NO LONGER shared evidence (2026-11-29): after adding or removing
+#     an MH each suite asks GC's `GET /api/v1/media-handlers/selectable` about ITS OWN MH
+#     addresses only (fixtures/gc_fleet.rs, e2e/mhLeg.ts), so the other suite adding or
+#     removing an MH meanwhile does not move the answer. (A slot address freed by one suite
+#     and reused by the other is excluded from the first one's wait.)
 #   * THE PER-RUN ORGANIZATION. One Layer-7 run provisions ONE org and hands it to both suites
 #     (Phase 1h), so everything keyed by org (the live-meeting cap) is one budget for both.
 #   * AC's REGISTRATION RATE WINDOW, keyed by source IP, above the org: the browser cohort is
@@ -300,9 +301,13 @@ __suite_selected() {
 # EVERY unit runs regardless of earlier failures or overruns (the no-fail-fast ruling: one red
 # binary must not hide the others' results). A budget kill is SIGTERM to the whole process
 # group, then SIGKILL after 10s, so a destructive binary (28, 40_resilience_*, 44: overloaded,
-# frozen or killed run-owned MHs) dies without its cleanup — later binaries then fail loudly
-# on `foreign-mh-activity`, which is the intended reading: the overrun is the first failure
-# to fix.
+# frozen or killed run-owned MHs) dies without its cleanup. Every binary of the run shares the
+# run's MH owner token, so the pool's baseline check alone would ACCEPT the leftover MH as
+# "this run's"; instead the next pool leg (`MhPool::run_leg`, any later 28 / 40_resilience_* /
+# 44 binary) refuses to start with `PRECONDITION (mh-run-leak)` naming the reclaim command
+# (`MhPool::assert_no_run_leak`, the twin of the browser legs' `beforeLeg`). That is the
+# intended reading: the overrun is the first failure to fix. (A binary that drives no pool leg
+# has no such check and runs beside the leftover MH.)
 #
 # The suite-wide ENV_TEST_TIMEOUT is enforced on the SUM (build included): each unit's limit
 # is clamped to the time remaining, and units that never got to run are named.

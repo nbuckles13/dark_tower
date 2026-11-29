@@ -101,7 +101,7 @@ async fn planned_with_target_leg(pool: Arc<MhPool>, prom_url: &str) {
     let view_bound = settle_window(&cluster).await + VIEW_MARGIN;
     let margin = mc_planned_transfer_margin(&prom).await;
 
-    let slot = pool.up_scraped(&prom).await;
+    let slot = pool.up_selectable(&cluster).await;
     let owned = slot.address.clone();
     let k = slot.slot;
     let grace = blocking(move || slot_termination_grace(k)).await;

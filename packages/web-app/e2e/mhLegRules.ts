@@ -4,8 +4,7 @@
 // `mh-replacement.spec.ts`). No `./env`, no Playwright, so the node tier
 // (`tests/mhLeg.test.ts`) exercises every kernel hermetically and pins every
 // twinned constant against its ONE Rust home (`owned_placement.rs`,
-// `gc_fleet.rs`, `eventual.rs`, `metrics.rs`), the same split as
-// `./instanceCounters` and `./cohort`.
+// `gc_fleet.rs`), the same split as `./instanceCounters` and `./cohort`.
 
 import type { BusHandlerSet } from '../src/lib/e2eBus.js';
 
@@ -17,20 +16,17 @@ import type { BusHandlerSet } from '../src/lib/e2eBus.js';
 export const OWNED_MH_NOT_PLACED = 'owned-mh-not-placed';
 /** `owned_placement.rs` PLACEMENT_MISS_CEILING: a flake budget, not a timing value. */
 export const PLACEMENT_MISS_CEILING = 1e-6;
-/** `gc_fleet.rs` SETTLE_RECOMPUTES: a WHOLE recompute after the wait started. */
-export const SETTLE_RECOMPUTES = 2;
-/** `eventual.rs` ConsistencyCategory::MetricsScrape: the scrape-visibility ceiling. */
-export const METRICS_SCRAPE_CEILING_MS = 30_000;
 /**
- * The Prometheus scrape jobs the legs read `up` and config gauges from — SSoT
- * the `job_name:` keys in `infra/kubernetes/observability/prometheus.yml`
+ * The Prometheus scrape job the legs read `up` and MC's config gauge from —
+ * SSoT the `job_name:` key in `infra/kubernetes/observability/prometheus.yml`
  * (drift-tested by `tests/scrapeJobNames.test.ts`: a rename would otherwise
  * empty every read keyed on the job).
  */
-export const GC_SCRAPE_JOB = 'gc-service';
 export const MC_SCRAPE_JOB = 'mc-service';
-/** Reason tokens of this file's own waits (the Rust legs use the same words). */
+/** `gc_fleet.rs` REMOVED_MH_STILL_SELECTABLE: an MH the leg removed is still in GC's list. */
 export const REMOVED_MH_STILL_SELECTABLE = 'removed-mh-still-selectable';
+/** `gc_fleet.rs` OWNED_MH_NOT_SELECTABLE: an MH the leg added never appeared in GC's list. */
+export const OWNED_MH_NOT_SELECTABLE = 'owned-mh-not-selectable';
 
 // ---------------------------------------------------------------------------
 // PURE kernels (node-tested)
@@ -70,28 +66,52 @@ export function placementHit(urls: readonly string[], owned: string, members: nu
   return urls.includes(owned) && urls.length === members;
 }
 
-/** Twin of `gc_fleet::rebaseline`: a counter below its baseline restarted (baseline 0). */
-export function rebaseline(base: number | undefined, now: number | undefined): number | undefined {
-  if (base !== undefined && now !== undefined && now < base) return 0;
-  if (base === undefined) return now;
-  return base;
+/**
+ * Twin of `gc_fleet::listed_of`: the members of `mine` that ARE in `listed`
+ * (exact match). For the removed-MH wait: what is still selectable. Scoped to
+ * the caller's own addresses — nothing is said about the rest of the list.
+ */
+export function listedOf(mine: readonly string[], listed: readonly string[]): string[] {
+  return mine.filter((a) => listed.includes(a));
 }
 
-/** One GC replica's view at one poll (twin of `gc_fleet::ReplicaSettle`). */
-export interface ReplicaSettle {
-  readonly selectable: number | undefined;
-  readonly recomputeBaseline: number | undefined;
-  readonly recomputeNow: number | undefined;
+/** Twin of `gc_fleet::unlisted_of`: the members of `mine` NOT in `listed` (not selectable yet). */
+export function unlistedOf(mine: readonly string[], listed: readonly string[]): string[] {
+  return mine.filter((a) => !listed.includes(a));
 }
 
-/** Twin of `gc_fleet::replica_settled`: a whole recompute ran AND selectable rows <= live slots. */
-export function replicaSettled(r: ReplicaSettle, live: number): boolean {
-  const recomputed =
-    r.recomputeNow !== undefined &&
-    r.recomputeBaseline !== undefined &&
-    r.recomputeNow > 0 &&
-    r.recomputeNow >= r.recomputeBaseline + SETTLE_RECOMPUTES;
-  return recomputed && r.selectable !== undefined && r.selectable <= live;
+/**
+ * Twin of `mh_pool::run_owned_addresses`: the address of EVERY slot `run` owns,
+ * whatever its state. Read just BEFORE the owner teardown, this is what the
+ * teardown is about to remove — including an MH whose `up` FAILED with
+ * `not-available-timeout` (mh.sh leaves that pod in place, and it may have
+ * registered with GC all the same), which no successful `up` ever reported.
+ */
+export function runOwnedAddresses(
+  slots: ReadonlyArray<{
+    readonly address: string;
+    readonly pod: string | null;
+    readonly owner: string | null;
+  }>,
+  run: string,
+): string[] {
+  return slots.filter((s) => s.pod !== null && s.owner === run).map((s) => s.address);
+}
+
+/**
+ * Twin of `mh_pool::removed_addresses`: of the addresses a leg `touched`
+ * (brought up), the ones REMOVED now — no MH is starting or serving in that
+ * slot. A slot address is reused by whoever brings the next MH up there, and
+ * that MH is rightly selectable. A draining or terminating pod still counts as
+ * removed; an address no slot carries is kept, never silently dropped.
+ */
+export function removedAddresses(
+  touched: readonly string[],
+  slots: ReadonlyArray<{ readonly address: string; readonly state: string }>,
+): string[] {
+  return touched.filter(
+    (a) => !slots.some((s) => s.address === a && (s.state === 'starting' || s.state === 'serving')),
+  );
 }
 
 /** The failure-only ceilings of one leg, in ms. */
@@ -203,13 +223,3 @@ export function makeBeforeBreak(
   }
   return { ok: true, madeAt, brokeAt, newRef };
 }
-
-/**
- * The removed-MH settle tokens: twins of `gc_fleet.rs` `SETTLE_*` (which
- * deploy.sh shares too). `mcMetrics.ts` composes its PromQL from these.
- */
-export const GC_SETTLE_HEALTHY_SERIES = 'gc_mh_available';
-export const GC_SETTLE_STATES = 'pending|healthy|degraded';
-export const GC_SETTLE_RECOMPUTE_SERIES = 'gc_db_queries_total';
-export const GC_SETTLE_RECOMPUTE_OPERATION = 'count_available_mh';
-export const GC_SETTLE_RECOMPUTE_SUCCESS = 'status="success"';

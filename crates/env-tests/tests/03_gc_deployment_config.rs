@@ -45,8 +45,7 @@
 //! config: the staleness bound `B = k × I` (a reporting MH is counted healthy
 //! within B of its first report) plus the `MetricsScrape` ceiling. The scrape
 //! ceiling (30 s) also absorbs GC's health-checker tick, a source constant
-//! (`DEFAULT_CHECK_INTERVAL_SECONDS`; `gc_fleet::gc_health_tick` reads it for the
-//! settle wait, which adds it explicitly).
+//! (`DEFAULT_CHECK_INTERVAL_SECONDS`).
 //! On a green run the poll returns at the first sample that holds.
 //!
 //! # Diagnostic output policy (PII)

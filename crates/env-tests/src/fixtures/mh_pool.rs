@@ -374,8 +374,6 @@ pub const FREEZE_BUDGET_EXCEEDED: &str = "freeze-budget-exceeded";
 pub const RESTART_COUNT_CHANGED: &str = "restart-count-changed";
 /// A KILL never produced an in-place restart (restart_count + 1, same pod_uid).
 pub const RESTART_NOT_OBSERVED: &str = "restart-not-observed";
-/// Prometheus never scraped the MH (`up == 1` by pod IP).
-pub const MH_SCRAPE_UP_TIMEOUT: &str = "mh-scrape-up-timeout";
 /// Every fixture-side token, for the Rust disjointness check against
 /// [`MH_TOKENS`] (the TS drift pin reads the individual consts above).
 pub const FIXTURE_TOKENS: &[&str] = &[
@@ -384,7 +382,6 @@ pub const FIXTURE_TOKENS: &[&str] = &[
     FREEZE_BUDGET_EXCEEDED,
     RESTART_COUNT_CHANGED,
     RESTART_NOT_OBSERVED,
-    MH_SCRAPE_UP_TIMEOUT,
 ];
 
 /// Failure-only ceiling for retrying [`REASON_BUSY`]. The Lease covers only a
@@ -1019,6 +1016,42 @@ pub fn run_leak_verdict(snapshot: &PoolSnapshot, run: &str) -> Result<(), String
     }
 }
 
+/// PURE: the address of EVERY slot `run` owns in `snapshot`, whatever its
+/// state. Read just BEFORE the owner teardown, this is what the teardown is
+/// about to remove — including an MH whose `up` FAILED with
+/// `not-available-timeout` (mh.sh leaves that pod in place, and it may have
+/// registered with GC all the same), which no successful `up` ever reported.
+#[must_use]
+pub fn run_owned_addresses(snapshot: &PoolSnapshot, run: &str) -> Vec<String> {
+    snapshot
+        .occupied()
+        .into_iter()
+        .filter(|s| s.owner.as_deref() == Some(run))
+        .map(|s| s.address.clone())
+        .collect()
+}
+
+/// PURE: of the addresses a pool `touched` (brought up, or drained from the
+/// baseline), the ones that are REMOVED now: no MH is starting or serving in
+/// that slot. A slot address is reused by whoever brings the next MH up there
+/// (another pool, or this leg's own baseline restore), and that MH is rightly
+/// selectable, so its address is nobody's removal. A draining or terminating
+/// pod still counts as removed: it is on its way out and must already be
+/// unselectable. An address no slot carries stays in the result (never
+/// silently dropped).
+#[must_use]
+pub fn removed_addresses(touched: &[String], snapshot: &PoolSnapshot) -> Vec<String> {
+    touched
+        .iter()
+        .filter(|a| {
+            !snapshot.slots.iter().any(|s| {
+                &s.address == *a && matches!(s.state, SlotState::Starting | SlotState::Serving)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// PURE: the ONE slot whose `address` is `url`. Exact match, because the two
 /// are byte-identical by construction: the set url is MC's projection of the
 /// WebTransport endpoint MH registered with GC, which is MH's
@@ -1082,6 +1115,10 @@ pub struct MhPool {
     /// Set once [`MhPool::restore_baseline`] ran clean. Until then the Drop
     /// backstop of a baseline-drain leg also prints the restore command.
     baseline_restored: bool,
+    /// The address of every MH THIS handle brought up or drained from the
+    /// baseline: what the removed-MH settle of [`MhPool::teardown_and_settle`]
+    /// is scoped to ([`removed_addresses`]). Never another pool's.
+    touched: std::sync::Mutex<Vec<String>>,
 }
 
 impl MhPool {
@@ -1113,7 +1150,27 @@ impl MhPool {
             torn_down: false,
             baseline_drain_leg: false,
             baseline_restored: false,
+            touched: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Remember `address` as one this handle added or removed.
+    fn touch(&self, address: &str) {
+        let mut touched = self
+            .touched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !touched.iter().any(|a| a == address) {
+            touched.push(address.to_string());
+        }
+    }
+
+    /// The addresses this handle touched, in first-touch order.
+    fn touched(&self) -> Vec<String> {
+        self.touched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     #[must_use]
@@ -1143,15 +1200,26 @@ impl MhPool {
     /// # Errors
     /// The contract-conforming FAIL result, for the caller to classify.
     pub fn up(&self) -> Result<MhSlot, MhShResult> {
-        up_with(&self.mh_sh, &self.cluster, &self.token)
+        let slot = up_with(&self.mh_sh, &self.cluster, &self.token)?;
+        self.touch(&slot.address);
+        Ok(slot)
     }
 
     /// Pool-mutating. [`MhPool::up`] (in `spawn_blocking`), panicking on any
-    /// FAIL with its REASON, then [`MhSlot::wait_scraped`].
+    /// FAIL with its REASON, then
+    /// [`gc_fleet::wait_owned_mh_selectable`](crate::fixtures::gc_fleet::wait_owned_mh_selectable)
+    /// for THIS MH's address: `up` returns at Ready (RegisterMH accepted),
+    /// but placement cannot select the MH until GC has its first load report,
+    /// so a leg that places a meeting on it calls this, not `up`.
+    ///
+    /// No scrape wait: a leg that reads a config gauge from the owned pod
+    /// polls for that series' presence itself (`gauge_on_live_pod`,
+    /// `poll_until_pinned_instance`).
     ///
     /// # Panics
-    /// `up` failed (`mh-no-free-slot` as a PRECONDITION), or the scrape wait.
-    pub async fn up_scraped(&self, prom: &crate::fixtures::metrics::PrometheusClient) -> MhSlot {
+    /// `up` failed (`mh-no-free-slot` as a PRECONDITION), or
+    /// `owned-mh-not-selectable` at GC's staleness bound.
+    pub async fn up_selectable(&self, gc: &crate::cluster::ClusterConnection) -> MhSlot {
         let (path, cluster, token) = (self.mh_sh.clone(), self.cluster.clone(), self.token.clone());
         let slot = tokio::task::spawn_blocking(move || up_with(&path, &cluster, &token))
             .await
@@ -1168,7 +1236,13 @@ impl MhPool {
                     self.reclaim_command()
                 )
             });
-        slot.wait_scraped(prom).await;
+        self.touch(&slot.address);
+        crate::fixtures::gc_fleet::wait_owned_mh_selectable(
+            gc,
+            std::slice::from_ref(&slot.address),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}. Reclaim with: {}", self.reclaim_command()));
         slot
     }
 
@@ -1187,22 +1261,77 @@ impl MhPool {
 
     /// Pool-mutating. [`MhPool::teardown`] (in `spawn_blocking`), then, only
     /// if it drained,
-    /// [`gc_fleet::wait_removed_mh_unselectable`](crate::fixtures::gc_fleet::wait_removed_mh_unselectable):
-    /// the run's removed MHs are no longer selectable by any GC replica before
-    /// this returns, so a later suite is never handed a dead handler.
+    /// [`gc_fleet::wait_removed_mh_unselectable`](crate::fixtures::gc_fleet::wait_removed_mh_unselectable)
+    /// over the addresses THIS handle removed: none of them is in GC's
+    /// selectable list before this returns, so a later suite is never handed
+    /// a dead handler. A handle that removed no MH waits for nothing.
+    ///
+    /// "The addresses this handle removed" is the union of
+    /// - every slot the run owns in a `list` taken just BEFORE the teardown
+    ///   ([`run_owned_addresses`]): what the teardown itself drains, an MH
+    ///   whose `up` failed and was left in place included;
+    /// - every address a successful `up` reported and every baseline MH this
+    ///   handle drained (already gone by then if the leg drained it itself);
+    ///
+    /// minus, at every poll, the addresses a live MH holds again
+    /// ([`removed_addresses`] over a fresh `list`).
     ///
     /// # Errors
     /// The teardown's error, or the settle wait's (`removed-mh-still-selectable`).
+    /// EVERY fault is an `Err` (a failed `mh.sh list`, an unreadable GC
+    /// ConfigMap, a refused credential), never a panic: the leg scaffold
+    /// collects it beside the leg's own failure.
     pub async fn teardown_and_settle(
         &mut self,
-        prom: &crate::fixtures::metrics::PrometheusClient,
+        gc: &crate::cluster::ClusterConnection,
     ) -> Result<(), String> {
+        use crate::fixtures::gc_fleet::{task_failure, REMOVED_MH_STILL_SELECTABLE};
         self.torn_down = true;
+        let path = self.mh_sh.clone();
+        let owned_before = tokio::task::spawn_blocking(move || snapshot_at(&path))
+            .await
+            .map(|snap| run_owned_addresses(&snap, &self.token))
+            .map_err(task_failure);
         let (path, cluster, token) = (self.mh_sh.clone(), self.cluster.clone(), self.token.clone());
         tokio::task::spawn_blocking(move || teardown_at(&path, &cluster, &token))
             .await
-            .map_err(|e| format!("TEARDOWN (mh-teardown-failed): teardown task: {e}"))??;
-        crate::fixtures::gc_fleet::wait_removed_mh_unselectable(prom).await
+            .map_err(|e| format!("TEARDOWN (mh-teardown-failed): {}", task_failure(e)))??;
+        // A failed pre-teardown list does not skip the settle of what IS
+        // known; it is reported after it.
+        let unknown = match owned_before {
+            Ok(addresses) => {
+                for address in &addresses {
+                    self.touch(address);
+                }
+                None
+            }
+            Err(e) => Some(format!(
+                "SETTLE ({REMOVED_MH_STILL_SELECTABLE}): the `mh.sh list` before the owner \
+                 teardown failed, so the run-owned slots it drained are unknown and were not \
+                 checked against GC's selectable list: {e}"
+            )),
+        };
+        let touched = self.touched();
+        let path = self.mh_sh.clone();
+        let settled = crate::fixtures::gc_fleet::wait_removed_mh_unselectable(gc, move || {
+            let (touched, path) = (touched.clone(), path.clone());
+            async move {
+                if touched.is_empty() {
+                    return Ok(touched);
+                }
+                tokio::task::spawn_blocking(move || {
+                    removed_addresses(&touched, &snapshot_at(&path))
+                })
+                .await
+                .map_err(task_failure)
+            }
+        })
+        .await;
+        match (settled, unknown) {
+            (Ok(()), None) => Ok(()),
+            (Err(e), None) | (Ok(()), Some(e)) => Err(e),
+            (Err(e), Some(u)) => Err(format!("{e}; ALSO: {u}")),
+        }
     }
 
     /// Pool-mutating. THE leg scaffold (40's legs, 44): a run-owned pool with
@@ -1227,9 +1356,10 @@ impl MhPool {
     /// BASELINE MH (story 4 MC-F, planned transfer without a target; contract
     /// §8 MC-F amendment). Same scaffold, plus, on EVERY exit path (body
     /// panic included) and BEFORE the owner teardown + GC settle: the
-    /// asserted, deficit-driven [`MhPool::restore_baseline`]; then
-    /// [`MhSlot::wait_scraped`] on every restored MH (later legs take MH metric
-    /// baselines), then [`MhPool::assert_baseline`], then the R-28 address
+    /// asserted, deficit-driven [`MhPool::restore_baseline`]; then, after the
+    /// teardown, GC lists every restored MH as selectable
+    /// (`gc_fleet::wait_owned_mh_selectable`), then
+    /// [`MhPool::assert_baseline`], then the R-28 address
     /// invariant (`assert_addresses_unique`): the body must NOT call it, since
     /// the baseline is short until the restore. A restore failure beside
     /// a body panic is printed first as `ALSO:`.
@@ -1254,11 +1384,11 @@ impl MhPool {
             .await
             .expect("Failed to connect to cluster - ensure port-forwards are running");
         let prom_url = cluster.prometheus_base_url.clone();
-        let prom = crate::fixtures::metrics::PrometheusClient::new(&prom_url);
         let mut pool = MhPool::for_run();
         pool.baseline_drain_leg = baseline_drain_leg;
         let pool = std::sync::Arc::new(pool);
-        pool.assert_baseline(&prom).await;
+        pool.assert_baseline().await;
+        pool.assert_no_run_leak().await;
         // No fleet-wide MC check here (operator ruling: env-tests never couple
         // through a shared counter). A suite whose meeting could be handed this
         // leg's run-owned MH proves its OWN meeting ended before it returns
@@ -1278,17 +1408,17 @@ impl MhPool {
                 Err(e) => errors.push(e),
             }
         }
-        if let Err(t) = pool.teardown_and_settle(&prom).await {
+        if let Err(t) = pool.teardown_and_settle(&cluster).await {
             errors.push(t);
         }
-        for slot in restored {
-            // wait_scraped panics on its ceiling; catch it so it cannot mask
-            // the body's own panic.
-            let prom =
-                crate::fixtures::metrics::PrometheusClient::new(&cluster.prometheus_base_url);
-            if let Err(e) = tokio::spawn(async move { slot.wait_scraped(&prom).await }).await {
-                errors.push(format!("RESTORE (restored-mh-not-scraped): {e}"));
-            }
+        // The restored baseline MHs must be PLACEABLE before the R-28 dial
+        // proof below (it needs a meeting on every serving slot) and before
+        // the next suite: wait until GC lists each one's address.
+        let restored: Vec<String> = restored.into_iter().map(|s| s.address).collect();
+        if let Err(e) =
+            crate::fixtures::gc_fleet::wait_owned_mh_selectable(&cluster, &restored).await
+        {
+            errors.push(format!("RESTORE (restored-mh-not-selectable): {e}"));
         }
         match outcome {
             Ok(()) => {
@@ -1309,7 +1439,7 @@ impl MhPool {
                 panic!("leg task did not complete: {e}");
             }
         }
-        pool.assert_baseline(&prom).await;
+        pool.assert_baseline().await;
         if baseline_drain_leg {
             // R-28 after the leg, at STEADY STATE: the leg deliberately left
             // the baseline short, so the address invariant (whose positive
@@ -1347,6 +1477,8 @@ impl MhPool {
             entry.owner
         );
         let args = baseline_drain_args(slot);
+        // Before the call: SIGTERM may land even when the call then fails.
+        self.touch(&entry.address);
         let result = run_mh_sh_in(&self.mh_sh, Some(&self.cluster), &as_strs(&args));
         if !result.is_ok() {
             let lane = if result.reason == "last-serving-mh" {
@@ -1364,7 +1496,8 @@ impl MhPool {
     /// Pool-mutating. Top the pool back up to B baseline MHs: one
     /// `mh.sh up --owner baseline` per [`baseline_deficit`] on a FRESH
     /// snapshot (0 = nothing to do), each asserted OK and baseline-owned.
-    /// Returns the restored MHs (for [`MhSlot::wait_scraped`]). On success the
+    /// Returns the restored MHs (the scaffold then waits until GC lists them
+    /// as selectable). On success the
     /// Drop backstop stops printing the restore command.
     ///
     /// # Errors
@@ -1380,18 +1513,16 @@ impl MhPool {
     }
 
     /// [`baseline_verdict`] as an eventual poll, before AND after every
-    /// destructive leg. The ceiling is GC's removal-settle budget
-    /// ([`gc_fleet::removal_settle_budget`](crate::fixtures::gc_fleet::removal_settle_budget):
-    /// the live staleness bound + health ticks + scrape), because a pool that
-    /// just changed takes that long to look settled end to end; a single read
-    /// flakes.
+    /// destructive leg. The FAILURE-ONLY ceiling is GC's staleness bound B
+    /// ([`gc_fleet::staleness_bound`](crate::fixtures::gc_fleet::staleness_bound),
+    /// from the live GC ConfigMap): the longest a pool change takes to be
+    /// settled as GC sees it, so a pool still off baseline after B is not a
+    /// change in flight; a single read flakes.
     ///
     /// # Panics
     /// [`FOREIGN_MH_ACTIVITY`] at the ceiling, with the last verdict.
-    pub async fn assert_baseline(&self, prom: &crate::fixtures::metrics::PrometheusClient) {
-        let ceiling = crate::fixtures::gc_fleet::removal_settle_budget(prom)
-            .await
-            .unwrap_or_else(|e| panic!("PRECONDITION (baseline-ceiling): {e}"));
+    pub async fn assert_baseline(&self) {
+        let ceiling = crate::fixtures::gc_fleet::staleness_bound().await;
         let path = self.mh_sh.clone();
         let cluster = self.cluster.clone();
         let run = self.token.clone();
@@ -1414,6 +1545,32 @@ impl MhPool {
         .await;
         if let Err(e) = verdict {
             panic!("{e} (polled for {ceiling:?})");
+        }
+    }
+
+    /// BEFORE a leg: nothing owned by this run is live ([`run_leak_verdict`]
+    /// on a fresh `list`). Every binary of one Layer-7 run shares the run's
+    /// owner token, and [`baseline_verdict`] accepts a run-owned slot, so an
+    /// MH left by an earlier binary that was killed before its teardown (the
+    /// per-binary budget's SIGKILL) would otherwise be silently inherited: a
+    /// leftover, possibly frozen or overloaded MH in this leg's pool. Twin of
+    /// the browser `mhLeg.ts:beforeLeg`.
+    ///
+    /// # Panics
+    /// PRECONDITION ([`MH_RUN_LEAK`]), naming the slots and the reclaim
+    /// command.
+    pub async fn assert_no_run_leak(&self) {
+        let (path, run) = (self.mh_sh.clone(), self.token.clone());
+        let verdict =
+            tokio::task::spawn_blocking(move || run_leak_verdict(&snapshot_at(&path), &run))
+                .await
+                .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
+        if let Err(leak) = verdict {
+            panic!(
+                "PRECONDITION ({leak}) BEFORE the leg: an earlier leg or binary of this run left \
+                 it (a budget kill or a killed runner), and it is not this leg's MH. Reclaim: {}",
+                self.reclaim_command()
+            );
         }
     }
 
@@ -1527,7 +1684,7 @@ fn up_with(path: &std::path::Path, cluster: &str, token: &str) -> Result<MhSlot,
 
 /// One run-owned MH (`mh.sh up`'s answer). Carries what a leg needs: the
 /// slot, its incarnation (`pod_uid`, `restart_count`), its `pod_ip` (the
-/// Prometheus pin) and its client-facing `address`.
+/// pin for a config-gauge read on this pod) and its client-facing `address`.
 #[derive(Clone, Debug)]
 pub struct MhSlot {
     pub slot: u32,
@@ -1579,60 +1736,6 @@ impl MhSlot {
             .unwrap_or_else(|| panic!("PRECONDITION (mh-sh-list): slot {} not listed", self.slot))
     }
 
-    /// Wait until Prometheus scrapes this MH: `up{job="mh-service"} == 1`
-    /// pinned by POD IP (`instance_for_pod_ip`; the job sets no `pod` label).
-    /// Call it before taking ANY MH metric baseline, and again after
-    /// [`MhSlot::kill`] / [`FreezeGuard::resume`]: a restarted process starts
-    /// its counters at zero, and a frozen one fails its scrapes (`up` 0 while
-    /// frozen is expected, never asserted). The ceiling is two
-    /// [`service_job_scrape_settle`](crate::fixtures::metrics::service_job_scrape_settle)s
-    /// of the live scrape config (a failure-only bound).
-    ///
-    /// # Panics
-    /// [`MH_SCRAPE_UP_TIMEOUT`] at the ceiling.
-    pub async fn wait_scraped(&self, prom: &crate::fixtures::metrics::PrometheusClient) {
-        let ceiling = 2 * crate::fixtures::metrics::service_job_scrape_settle(prom).await;
-        crate::fixtures::metrics::poll_until_pinned_instance(
-            prom,
-            MH_UP_PROMQL,
-            &self.pod_ip,
-            ceiling,
-            std::time::Duration::from_secs(1),
-            MH_SCRAPE_UP_TIMEOUT,
-            "== 1",
-            |v| (v - 1.0).abs() < f64::EPSILON,
-        )
-        .await;
-    }
-
-    /// [`MhSlot::wait_scraped`], but only once the pinned instance's `up`
-    /// sample was TAKEN at or after `since_unix_secs`: an in-place restart
-    /// keeps the pod IP (so the instance), and the pre-restart `up == 1`
-    /// sample would otherwise satisfy the wait before Prometheus ever scraped
-    /// the new process. Same failure-only ceiling and token.
-    ///
-    /// # Panics
-    /// [`MH_SCRAPE_UP_TIMEOUT`] at the ceiling.
-    pub async fn wait_scraped_since(
-        &self,
-        prom: &crate::fixtures::metrics::PrometheusClient,
-        since_unix_secs: f64,
-    ) {
-        let ceiling = 2 * crate::fixtures::metrics::service_job_scrape_settle(prom).await;
-        crate::fixtures::metrics::poll_until_pinned_instance(
-            prom,
-            MH_UP_TIMESTAMP_PROMQL,
-            &self.pod_ip,
-            ceiling,
-            std::time::Duration::from_secs(1),
-            MH_SCRAPE_UP_TIMEOUT,
-            "a sample taken after the restart",
-            |t| t >= since_unix_secs,
-        )
-        .await;
-        self.wait_scraped(prom).await;
-    }
-
     fn drain_with(self, no_wait: bool) {
         let slot = self.slot.to_string();
         let mut args = vec!["drain", slot.as_str(), "--owner", self.owner.as_str()];
@@ -1682,13 +1785,15 @@ impl MhSlot {
     /// Pool-mutating. SIGKILL the mh-service process (`mh.sh signal KILL`,
     /// never a pod delete), then wait for the IN-PLACE restart: same pod_uid,
     /// restart_count + 1, serving (ceiling: mh.sh's own derived `up` bound,
-    /// `restart_budget_seconds` on the KILL answer). Then
-    /// re-wait the scrape: the new process's counters start at zero, so
-    /// callers re-baseline any MH metric after this.
+    /// `restart_budget_seconds` on the KILL answer). No metric is waited on:
+    /// "serving" is mh.sh's Ready, i.e. the new process re-registered with
+    /// GC. A caller that then needs meetings PLACED on this MH waits for its
+    /// address in GC's selectable list
+    /// (`gc_fleet::wait_owned_mh_selectable`).
     ///
     /// # Panics
     /// The signal failed, or [`RESTART_NOT_OBSERVED`] at the ceiling.
-    pub async fn kill(&mut self, prom: &crate::fixtures::metrics::PrometheusClient) {
+    pub async fn kill(&mut self) {
         let me = self.clone();
         let (before, ceiling) = tokio::task::spawn_blocking(move || {
             let before = me.entry();
@@ -1731,14 +1836,6 @@ impl MhSlot {
         .await
         .unwrap_or_else(|e| panic!("{e} (polled for {ceiling:?})"));
         self.refresh(&after);
-        // The restart keeps the pod IP, so `up` for this instance may still be
-        // the PRE-KILL incarnation's sample: require a scrape taken after the
-        // restart was observed before anyone re-baselines (observability C3).
-        let since = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after the epoch")
-            .as_secs_f64();
-        self.wait_scraped_since(prom, since).await;
     }
 
     /// Pool-mutating. SIGSTOP the mh-service process (`mh.sh signal STOP`).
@@ -1812,13 +1909,6 @@ fn best_effort_cont(slot: &MhSlot) {
         .output();
 }
 
-/// `up` of the mh-service job, the scrape-liveness series.
-pub const MH_UP_PROMQL: &str = r#"up{job="mh-service"}"#;
-
-/// When each MH instance's `up` sample was taken (unix seconds): the
-/// freshness half of [`MhSlot::wait_scraped_since`].
-pub const MH_UP_TIMESTAMP_PROMQL: &str = r#"timestamp(up{job="mh-service"})"#;
-
 /// A SIGSTOPped run-owned MH. [`FreezeGuard::resume`] is the explicit,
 /// asserted end. Dropped while still frozen (a panicking leg), it sends a
 /// best-effort CONT and prints the exact resume command; it never panics.
@@ -1876,11 +1966,11 @@ impl FreezeGuard {
     /// span ([`freeze_overrun`], so an overrun is reported as itself, not as
     /// the kubelet restart it caused), the process left state `T`, and the
     /// same incarnation (restart_count, pod_uid). Returns the slot refreshed
-    /// from the post-resume `list`, after re-waiting the scrape.
+    /// from the post-resume `list`. No metric is waited on.
     ///
     /// # Panics
     /// [`FREEZE_BUDGET_EXCEEDED`], [`RESTART_COUNT_CHANGED`], or the signal.
-    pub async fn resume(mut self, prom: &crate::fixtures::metrics::PrometheusClient) -> MhSlot {
+    pub async fn resume(mut self) -> MhSlot {
         let slot = self.slot.clone();
         let after = tokio::task::spawn_blocking(move || {
             slot.signal(Signal::Cont);
@@ -1897,7 +1987,6 @@ impl FreezeGuard {
         }
         let mut slot = self.slot.clone();
         slot.refresh(&after);
-        slot.wait_scraped(prom).await;
         slot
     }
 
@@ -2245,6 +2334,76 @@ mod tests {
 
     fn hint(o: &str) -> String {
         format!("reclaim {o}")
+    }
+
+    #[test]
+    fn run_owned_addresses_are_every_slot_the_run_owns_in_any_state() {
+        let run = "e2e-0123456789abcdef";
+        let s = snap(
+            2,
+            vec![
+                slot_entry(0, "serving", Some("baseline")),
+                slot_entry(1, "serving", Some(run)),
+                // `up` failed with not-available-timeout: left in place, never
+                // reported by a successful `up`, drained by the owner teardown.
+                slot_entry(2, "starting", Some(run)),
+                slot_entry(3, "draining", Some(run)),
+                slot_entry(4, "serving", Some("e2e-other")),
+                slot_entry(5, "free", None),
+            ],
+        );
+        let addr = |i: usize| s.slots.get(i).map(|e| e.address.clone()).unwrap();
+        assert_eq!(
+            run_owned_addresses(&s, run),
+            vec![addr(1), addr(2), addr(3)]
+        );
+        // Scoped to the run: never the baseline's, another run's, a free slot.
+        assert!(run_owned_addresses(&s, "e2e-nobody").is_empty());
+        // After the teardown those slots are free, so the union taken BEFORE
+        // it is what the settle keeps: all three count as removed.
+        let after = snap(
+            2,
+            vec![
+                slot_entry(0, "serving", Some("baseline")),
+                slot_entry(1, "free", None),
+                slot_entry(2, "free", None),
+                slot_entry(3, "free", None),
+            ],
+        );
+        assert_eq!(
+            removed_addresses(&run_owned_addresses(&s, run), &after),
+            vec![addr(1), addr(2), addr(3)]
+        );
+    }
+
+    #[test]
+    fn removed_addresses_are_the_touched_ones_no_live_mh_holds() {
+        let s = snap(
+            2,
+            vec![
+                slot_entry(0, "serving", Some("baseline")),
+                slot_entry(1, "free", None),
+                slot_entry(2, "draining", Some("baseline")),
+                slot_entry(3, "terminating", Some("e2e-other")),
+                slot_entry(4, "starting", Some("e2e-other")),
+            ],
+        );
+        let addr = |i: usize| s.slots.get(i).map(|e| e.address.clone()).unwrap();
+        // Vacuity control: the fixture's slots have distinct addresses.
+        assert_ne!(addr(0), addr(1));
+        // Free, draining and terminating slots are removed; a slot with a
+        // serving or starting MH (the restore, or another pool's `up`) is not.
+        let touched = vec![addr(0), addr(1), addr(2), addr(3), addr(4)];
+        assert_eq!(
+            removed_addresses(&touched, &s),
+            vec![addr(1), addr(2), addr(3)]
+        );
+        // Scoped: an address this pool never touched is never returned.
+        assert_eq!(removed_addresses(&[addr(1)], &s), vec![addr(1)]);
+        assert!(removed_addresses(&[], &s).is_empty());
+        // An address no slot carries is kept, never silently dropped.
+        let unknown = vec!["https://nowhere:1".to_string()];
+        assert_eq!(removed_addresses(&unknown, &s), unknown);
     }
 
     #[test]
