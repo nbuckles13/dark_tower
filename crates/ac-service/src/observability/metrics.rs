@@ -262,7 +262,7 @@ pub fn record_error(operation: &str, error_category: &str, status_code: u16) {
 /// Metric: `ac_credential_operations_total`
 /// Labels: `operation`, `status`
 ///
-/// Operations: list, get, create, update, delete, rotate_secret
+/// Operations: list, get, create, update, delete, rotate_secret, revoke_ephemeral
 /// Status: success, error
 ///
 pub fn record_credential_operation(operation: &str, status: &str) {
@@ -320,6 +320,9 @@ pub(crate) fn normalize_path(path: &str) -> String {
         "/api/v1/auth/user/token" => "/api/v1/auth/user/token".to_string(),
         "/api/v1/admin/services/register" => "/api/v1/admin/services/register".to_string(),
         "/api/v1/admin/clients" => "/api/v1/admin/clients".to_string(),
+        "/api/v1/admin/clients/revoke-ephemeral" => {
+            "/api/v1/admin/clients/revoke-ephemeral".to_string()
+        }
         "/internal/rotate-keys" => "/internal/rotate-keys".to_string(),
         // For paths with dynamic segments (UUIDs), normalize them
         _ => normalize_dynamic_path(path),
@@ -441,8 +444,15 @@ const RATE_LIMIT_ACTIONS: &[&str] = &["allowed", "rejected"];
 /// `ac_jwks_requests_total{cache_status}` — literals at jwks_handler.rs:33 etc.
 const JWKS_CACHE_STATUSES: &[&str] = &["hit", "miss", "bypass"];
 /// `ac_credential_operations_total{operation}` — literals across admin_handler.rs.
-const CREDENTIAL_OPERATIONS: &[&str] =
-    &["list", "get", "create", "update", "delete", "rotate_secret"];
+const CREDENTIAL_OPERATIONS: &[&str] = &[
+    "list",
+    "get",
+    "create",
+    "update",
+    "delete",
+    "rotate_secret",
+    "revoke_ephemeral",
+];
 /// `ac_audit_log_failures_total{event_type, reason}` — the CLOSED prod pair set
 /// (the two labels are correlated, so only real pairs are touched, never the
 /// cross-product). Typed: every `event_type` is an `AuthEventType` variant, so
@@ -924,11 +934,20 @@ mod tests {
         record_credential_operation("update", "success");
         record_credential_operation("delete", "success");
         record_credential_operation("rotate_secret", "success");
+        record_credential_operation("revoke_ephemeral", "success");
         record_credential_operation("create", "error");
         record_credential_operation("update", "error");
         record_credential_operation("delete", "error");
 
-        for op in ["list", "get", "create", "update", "delete", "rotate_secret"] {
+        for op in [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete",
+            "rotate_secret",
+            "revoke_ephemeral",
+        ] {
             snap.counter("ac_credential_operations_total")
                 .with_labels(&[("operation", op), ("status", "success")])
                 .assert_delta(1);
@@ -1112,6 +1131,12 @@ mod tests {
                 "/api/v1/admin/clients/550e8400-e29b-41d4-a716-446655440000/rotate-secret"
             ),
             "/api/v1/admin/clients/{id}/rotate-secret"
+        );
+
+        // The ephemeral sweep is a static route beside `{id}`, with its own label.
+        assert_eq!(
+            normalize_path("/api/v1/admin/clients/revoke-ephemeral"),
+            "/api/v1/admin/clients/revoke-ephemeral"
         );
 
         // Different UUIDs should normalize to same path (cardinality bounded)

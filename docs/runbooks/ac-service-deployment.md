@@ -568,7 +568,7 @@ persisted depends on it.
 
 ### Bootstrap admin client
 
-`/api/v1/admin/*` (create, list, narrow, revoke and rotate service clients) requires the
+`/api/v1/admin/*` (create, list, narrow, revoke, rotate and sweep service clients) requires the
 `admin:services` scope, which no service type holds. The one credential that does is the
 **bootstrap admin**, which AC ensures at startup from `AC_BOOTSTRAP_ADMIN_CLIENT_ID` and
 `AC_BOOTSTRAP_ADMIN_CLIENT_SECRET`
@@ -589,6 +589,24 @@ row active (a revoked row would make every later AC start refuse to boot, and no
 reactivates a client). Only that row is protected: with both variables unset, no row is.
 It can rotate the bootstrap admin's secret like any other client's — see **Rotation**
 below before doing so.
+
+**Ephemeral clients.** `POST /api/v1/admin/clients` takes an optional `"ephemeral": true`
+(default `false`). It marks a client created for a bounded job — a test run, a deploy-time
+check — rather than for a deployed service. The flag is stored at creation
+(`service_credentials.ephemeral`, migration `20261129000002`), never changed afterwards, and
+reported by the create, detail and list responses. An ephemeral client is otherwise an
+ordinary client. `POST /api/v1/admin/clients/revoke-ephemeral` (same `admin:services`
+token, no body) deactivates **every active ephemeral client** and answers
+`{"revoked": <count>}`; a repeat answers `{"revoked": 0}`. It selects on the flag alone, so
+it cannot reach a client created without it — the credentials GC, MC and MH run on — nor
+the bootstrap admin, which a schema CHECK (`auth_admin_never_ephemeral`) forbids from
+carrying the flag. Each revocation writes one `service_deactivated` audit row with
+`metadata.reason = "ephemeral_sweep"`; tokens already issued stay valid until they expire.
+This is how test clients are cleaned up: the Rust env-tests, the browser harness and
+`deploy.sh`'s removed-MH wait all create their clients ephemeral, and every Layer 7 run
+starts with this sweep (`scripts/layer7.sh`, `__revoke_ephemeral_clients`). Never create a
+client a service will run on as ephemeral — the next Layer 7 run on that cluster revokes it.
+Metric: `ac_credential_operations_total{operation="revoke_ephemeral"}`.
 
 **Changing `AC_BOOTSTRAP_ADMIN_CLIENT_ID` leaves the old row active.** AC creates (or
 verifies) the row the new id names and never touches the previous one, so the previous

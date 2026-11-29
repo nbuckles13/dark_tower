@@ -38,6 +38,12 @@ pub fn build_routes(
             "/api/v1/admin/clients",
             get(admin_handler::handle_list_clients).post(admin_handler::handle_create_client),
         )
+        // A static segment beside `{id}`: the router prefers it, and `{id}` is
+        // a UUID, so the two can never name the same resource.
+        .route(
+            "/api/v1/admin/clients/revoke-ephemeral",
+            post(admin_handler::handle_revoke_ephemeral_clients),
+        )
         .route(
             "/api/v1/admin/clients/{id}",
             get(admin_handler::handle_get_client)

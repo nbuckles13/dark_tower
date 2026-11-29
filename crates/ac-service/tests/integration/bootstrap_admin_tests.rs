@@ -437,3 +437,55 @@ async fn admin_api_revokes_an_auth_admin_client_when_bootstrap_is_unset(
     assert!(!is_active(&server, ADMIN_ID).await?);
     Ok(())
 }
+
+/// The ephemeral sweep, run BY the bootstrap admin, never reaches the
+/// bootstrap admin: it revokes the ephemeral client it created and nothing
+/// else, and the admin credential keeps working afterwards.
+#[sqlx::test(migrations = "../../migrations")]
+async fn ephemeral_sweep_leaves_the_bootstrap_admin_alone(
+    pool: PgPool,
+) -> Result<(), anyhow::Error> {
+    let server = server_with_bootstrap_admin(pool, ADMIN_ID).await?;
+    let admin = admin_token(&server).await?;
+    let created: Value = server
+        .client()
+        .post(format!("{}/api/v1/admin/clients", server.url()))
+        .bearer_auth(&admin)
+        .json(&json!({ "service_type": "media-handler", "ephemeral": true }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let client_id = string_field(&created, "client_id")?;
+    let client_secret = string_field(&created, "client_secret")?;
+
+    let swept: Value = server
+        .client()
+        .post(format!(
+            "{}/api/v1/admin/clients/revoke-ephemeral",
+            server.url()
+        ))
+        .bearer_auth(&admin)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(swept, json!({ "revoked": 1 }));
+
+    assert!(!is_active(&server, &client_id).await?);
+    let response = token_response(&server, &client_id, &client_secret).await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(is_active(&server, ADMIN_ID).await?);
+    let ephemeral: bool =
+        sqlx::query_scalar("SELECT ephemeral FROM service_credentials WHERE client_id = $1")
+            .bind(ADMIN_ID)
+            .fetch_one(server.pool())
+            .await?;
+    assert!(!ephemeral, "the bootstrap admin row is never ephemeral");
+    // A fresh admin login still works, and so does the next boot.
+    admin_token(&server).await?;
+    bootstrap(&server).await?;
+    Ok(())
+}

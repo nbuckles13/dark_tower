@@ -281,6 +281,7 @@ async fn handle_create_client_invalid_service_type_emits_validation_category(poo
         Json(CreateClientRequest {
             service_type: "not-a-type".to_string(),
             region: None,
+            ephemeral: false,
         }),
     )
     .await
@@ -302,6 +303,7 @@ async fn handle_update_client_scope_not_permitted_emits_validation_category(pool
         Json(CreateClientRequest {
             service_type: "global-controller".to_string(),
             region: None,
+            ephemeral: false,
         }),
     )
     .await
@@ -337,6 +339,7 @@ async fn handle_rotate_client_secret_deactivated_emits_validation_409(pool: PgPo
         Json(CreateClientRequest {
             service_type: "global-controller".to_string(),
             region: None,
+            ephemeral: false,
         }),
     )
     .await

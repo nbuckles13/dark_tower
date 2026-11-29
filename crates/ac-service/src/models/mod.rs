@@ -37,6 +37,10 @@ pub struct ServiceCredential {
     pub region: Option<String>,
     pub scopes: Vec<String>,
     pub is_active: bool,
+    /// Created for a bounded job (a test run, a deploy-time check), not for a
+    /// deployed service. Fixed at creation; the only credentials
+    /// `POST /api/v1/admin/clients/revoke-ephemeral` deactivates.
+    pub ephemeral: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

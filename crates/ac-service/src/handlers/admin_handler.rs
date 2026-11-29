@@ -406,6 +406,7 @@ pub struct ClientListItem {
     pub service_type: String,
     pub scopes: Vec<String>,
     pub is_active: bool,
+    pub ephemeral: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -418,6 +419,7 @@ pub struct ClientDetailResponse {
     pub region: Option<String>,
     pub scopes: Vec<String>,
     pub is_active: bool,
+    pub ephemeral: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -427,6 +429,19 @@ pub struct ClientDetailResponse {
 pub struct CreateClientRequest {
     pub service_type: String,
     pub region: Option<String>,
+    /// `true` marks a client created for a bounded job (a test run, a
+    /// deploy-time check): `POST /api/v1/admin/clients/revoke-ephemeral`
+    /// revokes every such client at once. Default `false` — a client a
+    /// service runs on. Fixed at creation.
+    #[serde(default)]
+    pub ephemeral: bool,
+}
+
+/// Response of `POST /api/v1/admin/clients/revoke-ephemeral`.
+#[derive(Debug, Serialize)]
+pub struct RevokeEphemeralResponse {
+    /// How many clients this call deactivated (0 when none was active).
+    pub revoked: usize,
 }
 
 /// Create client response (ONLY time client_secret is returned)
@@ -441,6 +456,7 @@ pub struct CreateClientResponse {
     pub client_secret: common::secret::SecretString, // ONLY returned at creation time
     pub service_type: String,
     pub scopes: Vec<String>,
+    pub ephemeral: bool,
 }
 
 /// Custom Debug that redacts client_secret
@@ -452,6 +468,7 @@ impl std::fmt::Debug for CreateClientResponse {
             .field("client_secret", &"[REDACTED]")
             .field("service_type", &self.service_type)
             .field("scopes", &self.scopes)
+            .field("ephemeral", &self.ephemeral)
             .finish()
     }
 }
@@ -465,12 +482,13 @@ impl Serialize for CreateClientResponse {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("CreateClientResponse", 5)?;
+        let mut state = serializer.serialize_struct("CreateClientResponse", 6)?;
         state.serialize_field("id", &self.id)?;
         state.serialize_field("client_id", &self.client_id)?;
         state.serialize_field("client_secret", self.client_secret.expose_secret())?;
         state.serialize_field("service_type", &self.service_type)?;
         state.serialize_field("scopes", &self.scopes)?;
+        state.serialize_field("ephemeral", &self.ephemeral)?;
         state.end()
     }
 }
@@ -543,6 +561,7 @@ pub async fn handle_list_clients(
                     service_type: c.service_type,
                     scopes: c.scopes,
                     is_active: c.is_active,
+                    ephemeral: c.ephemeral,
                     created_at: c.created_at,
                 })
                 .collect();
@@ -660,11 +679,12 @@ pub async fn handle_create_client(
     }
 
     // Use existing registration service to create the client
-    let result = registration_service::register_service(
+    let result = registration_service::register_service_as(
         &state.pool,
         &payload.service_type,
         payload.region,
         state.config.bcrypt_cost,
+        payload.ephemeral,
     )
     .await;
 
@@ -685,6 +705,7 @@ pub async fn handle_create_client(
                 client_secret: registration.client_secret, // ONLY returned here
                 service_type: registration.service_type,
                 scopes: registration.scopes,
+                ephemeral: credential.ephemeral,
             };
 
             tracing::Span::current().record("status", "success");
@@ -696,6 +717,7 @@ pub async fn handle_create_client(
                 success = true,
                 credential_id = %credential.credential_id,
                 client_id = %registration.client_id,
+                ephemeral = credential.ephemeral,
                 "Client created successfully"
             );
 
@@ -756,6 +778,7 @@ fn client_detail(credential: ServiceCredential) -> ClientDetailResponse {
         region: credential.region,
         scopes: credential.scopes,
         is_active: credential.is_active,
+        ephemeral: credential.ephemeral,
         created_at: credential.created_at,
         updated_at: credential.updated_at,
     }
@@ -857,6 +880,59 @@ pub async fn handle_delete_client(
         }
         Err(e) => {
             record_client_op_failure("delete_client", "delete", "client_deleted", id, &e);
+            Err(e)
+        }
+    }
+}
+
+/// Revoke (deactivate) every ephemeral client
+///
+/// POST /api/v1/admin/clients/revoke-ephemeral
+///
+/// Deactivates every ACTIVE client that was created with `ephemeral: true`
+/// and returns how many: `{"revoked": <n>}`. A client created without the
+/// flag — every deployed service's credential, and the bootstrap admin — is
+/// never selected (`registration_service::deactivate_ephemeral_services`), so
+/// this takes no id and needs no confirmation. Idempotent: a repeat returns
+/// `{"revoked": 0}`. Tokens already issued remain valid until `exp` (ADR-0007).
+///
+/// ADR-0011: Handler instrumented with skip_all to prevent PII leakage.
+#[instrument(name = "ac.admin.revoke_ephemeral_clients", skip_all, fields(status))]
+pub async fn handle_revoke_ephemeral_clients(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<crypto::Claims>,
+) -> Result<Json<RevokeEphemeralResponse>, AcError> {
+    match registration_service::deactivate_ephemeral_services(&state.pool, &claims.sub).await {
+        Ok(deactivated) => {
+            tracing::Span::current().record("status", "success");
+            tracing::info!(
+                target: "audit",
+                event = "ephemeral_clients_revoked",
+                success = true,
+                count = deactivated.len(),
+                "Ephemeral clients deactivated successfully"
+            );
+            record_credential_operation("revoke_ephemeral", "success");
+            Ok(Json(RevokeEphemeralResponse {
+                revoked: deactivated.len(),
+            }))
+        }
+        Err(e) => {
+            tracing::Span::current().record("status", "error");
+            let category = ErrorCategory::from(&e);
+            record_error(
+                "revoke_ephemeral_clients",
+                category.as_str(),
+                e.status_code(),
+            );
+            record_credential_operation("revoke_ephemeral", "error");
+            tracing::warn!(
+                target: "audit",
+                event = "ephemeral_clients_revoked",
+                success = false,
+                error_category = category.as_str(),
+                "Failed to deactivate ephemeral clients"
+            );
             Err(e)
         }
     }
@@ -1165,6 +1241,7 @@ mod tests {
         let payload = CreateClientRequest {
             service_type: "global-controller".to_string(),
             region: Some("us-west-2".to_string()),
+            ephemeral: false,
         };
 
         let result = handle_create_client(State(state), Json(payload)).await;
@@ -1189,6 +1266,7 @@ mod tests {
         let payload = CreateClientRequest {
             service_type: "invalid-service".to_string(),
             region: None,
+            ephemeral: false,
         };
 
         let result = handle_create_client(State(state), Json(payload)).await;
@@ -1211,6 +1289,7 @@ mod tests {
         let payload = CreateClientRequest {
             service_type: "".to_string(),
             region: None,
+            ephemeral: false,
         };
 
         let result = handle_create_client(State(state), Json(payload)).await;
@@ -1246,6 +1325,7 @@ mod tests {
         let payload1 = CreateClientRequest {
             service_type: "global-controller".to_string(),
             region: Some("us-west-2".to_string()),
+            ephemeral: false,
         };
         let _ = handle_create_client(State(state.clone()), Json(payload1))
             .await
@@ -1254,6 +1334,7 @@ mod tests {
         let payload2 = CreateClientRequest {
             service_type: "meeting-controller".to_string(),
             region: None,
+            ephemeral: false,
         };
         let _ = handle_create_client(State(state.clone()), Json(payload2))
             .await
@@ -1288,6 +1369,7 @@ mod tests {
         let payload = CreateClientRequest {
             service_type: "global-controller".to_string(),
             region: Some("us-west-2".to_string()),
+            ephemeral: false,
         };
         let create_response = handle_create_client(State(state.clone()), Json(payload))
             .await
@@ -1339,6 +1421,7 @@ mod tests {
         let payload = CreateClientRequest {
             service_type: "global-controller".to_string(),
             region: None,
+            ephemeral: false,
         };
         let create_response = handle_create_client(State(state.clone()), Json(payload))
             .await
@@ -1404,6 +1487,7 @@ mod tests {
         let payload = CreateClientRequest {
             service_type: "global-controller".to_string(),
             region: None,
+            ephemeral: false,
         };
         let create_response = handle_create_client(State(state.clone()), Json(payload))
             .await
@@ -1447,6 +1531,7 @@ mod tests {
         let payload = CreateClientRequest {
             service_type: "global-controller".to_string(),
             region: None,
+            ephemeral: false,
         };
         let create_response = handle_create_client(State(state.clone()), Json(payload))
             .await
@@ -1491,6 +1576,7 @@ mod tests {
         let payload = CreateClientRequest {
             service_type: "global-controller".to_string(),
             region: None,
+            ephemeral: false,
         };
         let created = handle_create_client(State(state.clone()), Json(payload))
             .await
@@ -1540,6 +1626,7 @@ mod tests {
         let payload = CreateClientRequest {
             service_type: "global-controller".to_string(),
             region: None,
+            ephemeral: false,
         };
         let credential_id = handle_create_client(State(state.clone()), Json(payload))
             .await
@@ -1581,6 +1668,7 @@ mod tests {
         let payload = CreateClientRequest {
             service_type: "global-controller".to_string(),
             region: None,
+            ephemeral: false,
         };
         let create_response = handle_create_client(State(state.clone()), Json(payload))
             .await
@@ -1635,6 +1723,7 @@ mod tests {
         let payload = CreateClientRequest {
             service_type: "global-controller".to_string(),
             region: None,
+            ephemeral: false,
         };
         let create_response = handle_create_client(State(state.clone()), Json(payload))
             .await
