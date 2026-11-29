@@ -3,7 +3,7 @@
 // Story 2 R-30: the N+1 distinct-user COHORT for the multi-party browser specs,
 // and the AC auth-rate budget it must fit. Pure — no `./env`, no Playwright —
 // so the node unit tier (`tests/cohort.test.ts`) exercises it hermetically, the
-// same split as `./instanceCounters`.
+// same split as `./instanceValues`.
 //
 // ---------------------------------------------------------------------------
 // WHERE THE COHORT IS REGISTERED, AND WHY THERE

@@ -53,7 +53,7 @@
 - Vite proxy / cert fingerprints → `vite.config.ts`, `vite/fingerprints.ts`; prod-absence bundle scan → `tests/bundle-content.test.ts`
 
 ## Browser E2E Harness (`packages/web-app/e2e/`)
-- Fixtures + MC/MH metric read-backs; multi-party cohort (N+1 registered in global setup) → `fixtures.ts`, `mcMetrics.ts`, `instanceCounters.ts`, `cohort.ts`, `cohortContexts.ts`, `global-setup.ts`
+- Fixtures + MC/MH metric read-backs; multi-party cohort (N+1 registered in global setup) → `fixtures.ts`, `mcMetrics.ts`, `instanceValues.ts`, `cohort.ts`, `cohortContexts.ts`, `global-setup.ts`
 - Receive evidence + tone detection + window stop rule → `receiveEvidence.ts`, `toneDetector.ts`, `windowSampling.ts`; Credential scan, shared client metric names, config.env reader → `{credentialScan,clientMetricNames,configEnv}.ts`
 - Specs → `*.spec.ts` (story 2: multi-party-hear, partial-connectivity, server-mute, kek-rotation, over-subscription, solo-participant; story 3: multi-party-see, publish-mixes, video-over-subscription, client-mute-video, client-mute-roster, server-mute-video, late-joiner-video, kek-rotation-video, watched-only-video, video-codec-unavailable; story 4: mh-replacement, mc-token-rejection); video harness → `{videoScenario,videoPlan,videoBusShape,videoEvidence,failureDiagnostics}.ts`, `cohortContexts.ts:joinPlanMember`, `configEnv.ts:readMcReceiveCaps`
 - Env contract + catalog → `env.ts`, `README.md`; Playwright config → `packages/web-app/playwright.config.ts`; node-tier specs → `packages/web-app/tests/`; Layer 7 lane + per-run org provisioning → `scripts/layer7.sh`, `infra/kind/scripts/setup.sh:provision_run_org()`

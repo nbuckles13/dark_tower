@@ -178,24 +178,24 @@ impl PrometheusClient {
     /// Read a per-instance snapshot via a `... by (instance)(...)` PromQL
     /// query.
     ///
-    /// The returned [`InstanceCounters`] maps each scrape target's `instance`
+    /// The returned [`InstanceValues`] maps each scrape target's `instance`
     /// label (pod IP:port) to that instance's current value.
     ///
     /// FAIL-LOUDLY (docs/TODO.md §Env-Test Resilience, defect #2): a transport /
     /// HTTP-status / deserialization error PANICS, naming the PromQL and the
     /// underlying [`PrometheusError`], so triage lands on Prometheus rather than
     /// on the service under test. An EMPTY instant vector (a *successful* query
-    /// for a series that has not been observed yet — e.g. a failure-only counter
-    /// before its first occurrence) is legitimately zero and returns an EMPTY
-    /// map. The empty-vector and query-error cases are kept strictly distinct;
+    /// for a series that is not present) returns an EMPTY map — which callers
+    /// that expect an eagerly-published gauge treat as ABSENT, never as zero. The empty-vector and query-error cases are kept strictly distinct;
     /// they must never collapse into the same reading.
-    pub async fn instance_counter_map(&self, promql: &str) -> InstanceCounters {
+    pub async fn instance_value_map(&self, promql: &str) -> InstanceValues {
         instance_map_from_query(promql, self.query_promql(promql).await)
     }
 }
 
-/// A per-instance snapshot of a counter: `instance` label (pod IP:port) →
-/// current value.
+/// A per-instance snapshot of a series: `instance` label (pod IP:port) →
+/// current value. Read for config gauges and presence only — never to wait on
+/// or assert a counter (`crates/env-tests/README.md` §Counter rule).
 ///
 /// # Why `instance` (and not `pod`) — @paired-observability, confirmed against
 /// `infra/kubernetes/observability/prometheus.yml` (the file carrying `scrape_configs`):
@@ -225,9 +225,9 @@ impl PrometheusClient {
 /// `query.lookback-delta` default) then vanishes. During an assertion window
 /// both old and new instance series may be transiently present — the
 /// per-instance decision tolerates this by construction.
-pub type InstanceCounters = std::collections::HashMap<String, f64>;
+pub type InstanceValues = std::collections::HashMap<String, f64>;
 
-/// Build an [`InstanceCounters`] map from a Prometheus instant-query response.
+/// Build an [`InstanceValues`] map from a Prometheus instant-query response.
 ///
 /// Pure (no I/O): parses an already-`Ok` [`QueryResponse`] produced by a
 /// `sum by (instance)(...)` query. An empty `result` yields an empty map
@@ -250,7 +250,7 @@ pub type InstanceCounters = std::collections::HashMap<String, f64>;
 ///   collapse into that one bucket holding the cluster-wide sum, reverting this
 ///   fix to `sum(...) > baseline` with nothing failing. We refuse the grouping
 ///   key we cannot form, the same way we refuse a non-finite sample.
-pub fn results_to_instance_map(promql: &str, response: &QueryResponse) -> InstanceCounters {
+pub fn results_to_instance_map(promql: &str, response: &QueryResponse) -> InstanceValues {
     response
         .data
         .result
@@ -291,7 +291,7 @@ pub fn results_to_instance_map(promql: &str, response: &QueryResponse) -> Instan
 pub fn instance_map_from_query(
     promql: &str,
     result: Result<QueryResponse, PrometheusError>,
-) -> InstanceCounters {
+) -> InstanceValues {
     match result {
         Ok(response) => results_to_instance_map(promql, &response),
         Err(e) => panic!(
@@ -312,7 +312,7 @@ pub fn instance_map_from_query(
 /// Prometheus answered but has NO series for this selector — a different
 /// investigation from "instances present, none incremented". Mirrors the TS
 /// `formatInstanceMap`.
-pub fn format_instance_map(map: &InstanceCounters) -> String {
+pub fn format_instance_map(map: &InstanceValues) -> String {
     if map.is_empty() {
         return "{} (no instances — Prometheus returned an empty vector for this selector; \
                 check the MC/MH pods are up and scraped)"
@@ -474,9 +474,9 @@ pub fn parse_prometheus_duration(raw: &str) -> Option<Duration> {
 ///
 /// For gauges a service publishes from process start (the MH egress-admission
 /// gauges, for example): ABSENCE IS A FAILURE, never zero. That is the
-/// difference from [`PrometheusClient::instance_counter_map`], where an empty
+/// difference from [`PrometheusClient::instance_value_map`], where an empty
 /// vector legitimately means "not observed yet". A query error panics (via
-/// `instance_counter_map`), and a non-finite sample panics, so the three
+/// `instance_value_map`), and a non-finite sample panics, so the three
 /// readings — error, absent, value — never collapse.
 ///
 /// The poll is a scrape-convergence bound (a new pod is scraped within one
@@ -498,11 +498,11 @@ pub async fn gauge_by_instance_present(
     metric: &str,
     min_instances: usize,
     timeout: Duration,
-) -> InstanceCounters {
+) -> InstanceValues {
     let promql = format!("max by (instance) ({metric})");
     let deadline = Instant::now() + timeout;
     loop {
-        let current = prom.instance_counter_map(&promql).await;
+        let current = prom.instance_value_map(&promql).await;
         if current.len() >= min_instances {
             return current;
         }
@@ -577,9 +577,9 @@ pub async fn gauge_by_pods(
     metric: &str,
     pods: &[LivePod],
     timeout: Duration,
-) -> InstanceCounters {
+) -> InstanceValues {
     distinct_pod_ips(pods).unwrap_or_else(|e| panic!("PRECONDITION: `{metric}`: {e}"));
-    let mut values = InstanceCounters::new();
+    let mut values = InstanceValues::new();
     for pod in pods {
         let value = gauge_on_live_pod(prom, metric, pod, timeout).await;
         values.insert(format!("{} ({})", pod.display_id(), pod.ip), value);
@@ -622,7 +622,7 @@ pub fn instance_is_pod(instance: &str, pod_ip: &str) -> bool {
 
 /// The `instance` entry that belongs to the pod at `pod_ip`, if present.
 ///
-/// The metrics scrape's `instance` is `pod IP:port` (see [`InstanceCounters`]),
+/// The metrics scrape's `instance` is `pod IP:port` (see [`InstanceValues`]),
 /// so a pod is matched on the `"<ip>:"` PREFIX — the colon is load-bearing:
 /// without it `10.0.0.1` would also match `10.0.0.10:8083`, pinning the wrong
 /// pod.
@@ -632,10 +632,7 @@ pub fn instance_is_pod(instance: &str, pod_ip: &str) -> bool {
 /// When more than one instance matches: one pod exposes one metrics port, so
 /// two matches mean the pin is not identifying a single handler.
 #[must_use]
-pub fn instance_for_pod_ip<'a>(
-    map: &'a InstanceCounters,
-    pod_ip: &str,
-) -> Option<(&'a String, f64)> {
+pub fn instance_for_pod_ip<'a>(map: &'a InstanceValues, pod_ip: &str) -> Option<(&'a String, f64)> {
     let mut matches = map
         .iter()
         .filter(|(instance, _)| instance_is_pod(instance, pod_ip));
@@ -682,7 +679,7 @@ pub fn instance_for_pod_ip<'a>(
 /// never-observed rise triages differently from a missing fall), then the
 /// expectation, the pinned instance's last value — or ABSENT — and every
 /// instance present. A query error panics via
-/// [`PrometheusClient::instance_counter_map`].
+/// [`PrometheusClient::instance_value_map`].
 #[allow(clippy::too_many_arguments)]
 pub async fn poll_until_pinned_instance(
     prom: &PrometheusClient,
@@ -696,7 +693,7 @@ pub async fn poll_until_pinned_instance(
 ) -> f64 {
     let deadline = Instant::now() + timeout;
     loop {
-        let current = prom.instance_counter_map(promql).await;
+        let current = prom.instance_value_map(promql).await;
         let pinned = instance_for_pod_ip(&current, pod_ip).map(|(_, value)| value);
         if let Some(value) = pinned {
             if predicate(value) {
@@ -988,7 +985,7 @@ pub fn planned_margin_drift_verdict(
     Ok(())
 }
 
-/// Failure bound for a pinned-pod counter becoming visible
+/// Failure bound for a pinned-pod series becoming visible
 /// ([`poll_until_pinned_instance`]). Never a pass condition. One home.
 pub const PINNED_METRIC_BOUND: Duration = Duration::from_secs(90);
 
@@ -1192,8 +1189,7 @@ mod tests {
 
     /// PromQL literal used in the pure-parse tests (only names the query in
     /// diagnostics; parsing is content-driven, not query-driven).
-    const TEST_PROMQL: &str =
-        "sum by (instance) (mc_participant_mh_status_total{state=\"connected\"})";
+    const TEST_PROMQL: &str = "max by (instance) (mc_media_handler_heartbeat_deadline_seconds)";
 
     /// Build a `QueryResponse` shaped like a `sum by (instance)(...)` instant
     /// query: one result per `(instance, value)`.
@@ -1219,8 +1215,8 @@ mod tests {
 
     #[test]
     fn empty_result_is_an_empty_map_not_an_error() {
-        // A successful query for a not-yet-observed series (e.g. a failure-only
-        // counter) is legitimately zero, DISTINCT from a query error.
+        // A successful query for a series that is not present is an empty map,
+        // DISTINCT from a query error.
         let map = instance_map_from_query(TEST_PROMQL, Ok(instance_response(&[])));
         assert!(map.is_empty());
     }
@@ -1319,13 +1315,13 @@ mod tests {
             "{10.0.0.1:8081=5, 10.0.0.2:8081=3}"
         );
         // Empty is self-describing, not a bare `{}`.
-        let empty = InstanceCounters::new();
+        let empty = InstanceValues::new();
         assert!(format_instance_map(&empty).contains("no instances"));
     }
 
     #[test]
     fn instance_for_pod_ip_matches_on_the_ip_and_colon_only() {
-        let map: InstanceCounters = std::collections::HashMap::from([
+        let map: InstanceValues = std::collections::HashMap::from([
             ("10.0.0.10:8083".to_string(), 3.0),
             ("10.0.0.1:8083".to_string(), 7.0),
         ]);
@@ -1351,7 +1347,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "more than one instance matches pod IP")]
     fn instance_for_pod_ip_refuses_an_ambiguous_pin() {
-        let map: InstanceCounters = std::collections::HashMap::from([
+        let map: InstanceValues = std::collections::HashMap::from([
             ("10.0.0.1:8083".to_string(), 1.0),
             ("10.0.0.1:9090".to_string(), 2.0),
         ]);

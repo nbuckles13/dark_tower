@@ -227,7 +227,7 @@ pub async fn gc_replica_values(
     if gc.serving.is_empty() {
         return Err(format!("no serving GC replica to read `{promql}` from"));
     }
-    let map = prom.instance_counter_map(promql).await;
+    let map = prom.instance_value_map(promql).await;
     gc.serving
         .iter()
         .map(|p| {

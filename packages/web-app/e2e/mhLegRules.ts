@@ -4,7 +4,7 @@
 // `mh-replacement.spec.ts`). No `./env`, no Playwright, so the node tier
 // (`tests/mhLeg.test.ts`) exercises every kernel hermetically and pins every
 // twinned constant against its ONE Rust home (`owned_placement.rs`,
-// `gc_fleet.rs`), the same split as `./instanceCounters` and `./cohort`.
+// `gc_fleet.rs`), the same split as `./instanceValues` and `./cohort`.
 
 import type { BusHandlerSet } from '../src/lib/e2eBus.js';
 

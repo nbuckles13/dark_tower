@@ -743,7 +743,7 @@ pub fn response_to_series(response: &crate::fixtures::metrics::QueryResponse) ->
 /// The **parse** is what needed the always-on lane; the I/O is the thin part that
 /// could not be fixtured either way. That split is why a module whose header
 /// advertises purity now contains a network call — it is the seam
-/// `fixtures/metrics.rs` already models with `instance_counter_map` over
+/// `fixtures/metrics.rs` already models with `instance_value_map` over
 /// `results_to_instance_map`, not an erosion of it.
 ///
 /// Panics on a failed query, naming the PromQL: an unreachable cluster must not be

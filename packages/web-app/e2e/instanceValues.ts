@@ -1,16 +1,16 @@
-// File: packages/web-app/e2e/instanceCounters.ts
+// File: packages/web-app/e2e/instanceValues.ts
 //
 // Pure per-instance Prometheus result parsing for the browser E2E metrics
 // helpers — the TS mirror of the Rust `crates/env-tests/src/fixtures/metrics.rs`
 // parse functions. Kept in its OWN module with NO `./env` import so the vitest node
-// unit test (`packages/web-app/tests/instanceCounters.test.ts`) can exercise it
+// unit test (`packages/web-app/tests/instanceValues.test.ts`) can exercise it
 // hermetically, without resolving the E2E environment.
 //
 // Single source of truth WITHIN this language: `mcMetrics.ts` owns the PromQL
 // literals + the fetch / fail-loud transport layer and delegates the parsing
 // here (no counter delta is decided anywhere any more). ACROSS languages,
 // this is the deliberate mirror of the Rust `metrics.rs` functions — parity is
-// held by convention + the mirrored unit tests (`tests/instanceCounters.test.ts`
+// held by convention + the mirrored unit tests (`tests/instanceValues.test.ts`
 // and the Rust `#[cfg(test)]` module), NOT structurally. Nothing enforces that
 // the two stay identical; the parity tests (including the NaN/+Inf/empty-sample
 // cases, where the two runtimes' default coercions actually diverge) are what
@@ -33,8 +33,8 @@
 //     identity labels on client series anyway: per-participant evidence comes
 //     from each participant's own `window.__darktower_test__` bus.
 
-/** A per-instance snapshot of a counter: `instance` label (pod IP:port) → value. */
-export type InstanceCounters = ReadonlyMap<string, number>;
+/** A per-instance snapshot of a series: `instance` label (pod IP:port) → value. */
+export type InstanceValues = ReadonlyMap<string, number>;
 
 /** One row of a Prometheus instant-query `data.result` array. */
 export interface PromResultRow {
@@ -43,7 +43,7 @@ export interface PromResultRow {
 }
 
 /**
- * Build an {@link InstanceCounters} map from a `sum by (instance)(...)` instant
+ * Build an {@link InstanceValues} map from a `sum by (instance)(...)` instant
  * query's `data.result` rows (`promql` names the query in diagnostics). Pure
  * (no I/O): the caller has already performed the fetch and thrown on any
  * transport/status error, so an EMPTY `rows` here is the legitimately-zero,
@@ -61,7 +61,7 @@ export interface PromResultRow {
 export function resultsToInstanceMap(
   promql: string,
   rows: readonly PromResultRow[],
-): InstanceCounters {
+): InstanceValues {
   const map = new Map<string, number>();
   for (const row of rows) {
     // Rows without an instant `value` carry nothing to compare; skip them
@@ -101,7 +101,7 @@ export function resultsToInstanceMap(
 }
 
 /** Render a per-instance map for a diagnostic message: `{a=1, b=2}` (or `{}`). */
-export function formatInstanceMap(map: InstanceCounters): string {
+export function formatInstanceMap(map: InstanceValues): string {
   if (map.size === 0) {
     // Self-describing rather than a bare `{}` (which reads as a broken format
     // placeholder): an empty snapshot means Prometheus answered but has NO
@@ -122,7 +122,7 @@ export function formatInstanceMap(map: InstanceCounters): string {
  * `metrics::instance_for_pod_ip`: matches `<ip>:` exactly, so `10.0.0.1` never
  * pins `10.0.0.10`; two matches are an ambiguous pin and THROW).
  */
-export function instanceForPodIp(map: InstanceCounters, podIp: string): number | undefined {
+export function instanceForPodIp(map: InstanceValues, podIp: string): number | undefined {
   const hits = [...map.entries()].filter(([instance]) => instance.startsWith(`${podIp}:`));
   if (hits.length > 1) {
     throw new Error(

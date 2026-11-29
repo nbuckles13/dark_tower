@@ -470,17 +470,15 @@ async fn media_path_metrics_carry_key_custody_and_every_drop_reason_is_registere
 /// MeetingControllerActor is the supervision-tree ROOT (nothing supervises it,
 /// so nothing records it panicking; if it dies the process dies). The two prod
 /// `record_panic` callers pass `Meeting`/`Participant`, never `Controller`. So a
-/// rendered `…{controller} 0` line can ONLY be the product of zero-init — the
-/// cleanest possible present-at-0 proof; nothing else could have created it. A
-/// non-zero value would be a genuine bug (a real controller panic), never noise.
+/// rendered `…{controller}` series can ONLY be the product of zero-init — the
+/// cleanest possible proof; nothing else could have created it. Its value is
+/// not read: presence on every live pod is the whole claim.
 const ZERO_INIT_TARGET: &str = r#"mc_actor_panics_total{actor_type="controller"}"#;
 const TRIAGE_ZI_SCRAPE: &str = "Triage MC scrape/pod liveness (up)";
 const TRIAGE_ZI_ABSENT: &str = "Triage zero-init combo NOT registered";
-const TRIAGE_ZI_NONZERO: &str = "Triage a REAL controller actor panic";
-const TRIAGE_ZI_BADVALUE: &str = "Triage unexpected metric value shape";
 
 #[tokio::test]
-async fn zero_initialized_counter_is_present_at_zero_on_a_running_pod() {
+async fn zero_initialized_counter_is_present_on_every_running_pod() {
     let cluster = cluster().await;
 
     // Tier 1 (test F3): poll `up` — Prometheus's own liveness metric, decoupled
@@ -574,32 +572,9 @@ async fn zero_initialized_counter_is_present_at_zero_on_a_running_pod() {
          {target_series:?} series — a live pod is NOT exposing the combo (its build did not \
          zero-init it). The for-all below cannot see an absent pod; this count cross-check can."
     );
-    for r in &resp.data.result {
-        let pod = r.metric.get("instance").map_or("?", String::as_str);
-        // test F2: a missing/unparseable value is a BAD-VALUE fault, NOT a panic —
-        // give it its OWN token so it can never be mis-triaged as a controller panic.
-        let raw = match r.value.as_ref() {
-            Some((_, v)) => v.as_str(),
-            None => panic!(
-                "{TRIAGE_ZI_BADVALUE}: `{ZERO_INIT_TARGET}` on pod {pod} has no scalar value \
-                 in the query result — a response-shape fault, not a panic."
-            ),
-        };
-        let value: f64 = raw.parse().unwrap_or_else(|_| {
-            panic!(
-                "{TRIAGE_ZI_BADVALUE}: `{ZERO_INIT_TARGET}` on pod {pod} rendered {raw:?}, \
-                 which does not parse as a number — a response-shape fault, not a panic."
-            )
-        });
-        // Present-at-zero renders exactly "0"; NaN cannot reach here (a non-number
-        // was already caught as ZI_BADVALUE above), so the epsilon check is a clean
-        // exact-zero test without the float-cmp lint.
-        assert!(
-            value.abs() < f64::EPSILON,
-            "{TRIAGE_ZI_NONZERO}: `{ZERO_INIT_TARGET}` on pod {pod} reads {raw} (!= 0) — a \
-             controller actor genuinely panicked on that pod. Investigate; not a flake."
-        );
-    }
+    // The VALUE is deliberately not read (counter rule, crates/env-tests/README.md).
+    // Presence on every live pod IS the proof: no production path can create this
+    // label combination, so a series that exists can only have been zero-initialised.
 }
 
 // ============================================================================

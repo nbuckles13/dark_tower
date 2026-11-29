@@ -21,9 +21,11 @@ authoritative for what it covers.
 | Browser-SDK behavior end-to-end (token-based join, active/active MH connect, `MediaConnectionUpdate`) | ❌ unreachable                                  | ✅                                             |
 | Multi-context roster propagation seen by a real client (`ParticipantJoined`)                          | partial (wire-level)                            | ✅ within 5s, via the E2E bus                  |
 
-**No spec waits on or asserts on a Prometheus counter** (the evidence rule in
-`crates/env-tests/README.md`): a counter is process-wide, so it is never
-evidence about one spec's meeting. **No spec reads a log line either**: a spec
+**No spec waits on or asserts on a Prometheus counter** (the evidence rule and
+the counter rule in `crates/env-tests/README.md`): a counter is process-wide,
+so it is never evidence about one spec's meeting. The `env-test-counter-reads`
+guard scans this directory too; a presence or name-catalog use needs an entry
+in `scripts/guards/simple/env-test-counter-reads.yaml`. **No spec reads a log line either**: a spec
 asserts what its own pages observe (the bus, the DOM, the wire), and a
 server-side reason, trigger or count is asserted in that service's own tests.
 No counter decorates a failure
