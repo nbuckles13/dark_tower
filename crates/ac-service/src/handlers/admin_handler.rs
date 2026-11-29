@@ -817,6 +817,10 @@ pub async fn handle_update_client(
 /// Response shape `{"deleted": true}` is kept. Tokens already issued remain
 /// valid until `exp` (stateless JWTs, ADR-0007).
 ///
+/// The bootstrap admin client (`auth-admin`) is refused with 409: revoking it
+/// would make every later AC start refuse to boot, and no admin endpoint
+/// reactivates a client (`registration_service::deactivate_service`).
+///
 /// ADR-0011: Handler instrumented with skip_all to prevent PII leakage.
 #[instrument(name = "ac.admin.delete_client", skip_all, fields(status))]
 pub async fn handle_delete_client(

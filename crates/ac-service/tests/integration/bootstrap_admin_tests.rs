@@ -1,7 +1,7 @@
 //! The bootstrap admin credential end to end over HTTP: the credential AC
 //! ensures at startup (`registration_service::ensure_bootstrap_admin`) is
 //! issued a token that passes `require_admin_scope`, and the admin API it
-//! unlocks can neither create nor re-scope an `auth-admin` client.
+//! unlocks can neither create, re-scope nor revoke an `auth-admin` client.
 
 use ac_service::config::BootstrapAdmin;
 use ac_service::services::registration_service::{
@@ -218,5 +218,64 @@ async fn admin_api_cannot_rescope_the_auth_admin_client(pool: PgPool) -> Result<
             .fetch_one(server.pool())
             .await?;
     assert_eq!(stored, vec!["admin:services".to_string()]);
+    Ok(())
+}
+
+/// The admin API cannot revoke the `auth-admin` client (an inactive bootstrap
+/// row would make every later AC start refuse to boot): DELETE is a 409, the
+/// row stays active, its credential still gets tokens, and the next boot's
+/// ensure step still accepts it. An ordinary client is still revocable.
+#[sqlx::test(migrations = "../../migrations")]
+async fn admin_api_cannot_revoke_the_auth_admin_client(pool: PgPool) -> Result<(), anyhow::Error> {
+    let server = TestAuthServer::spawn(pool).await?;
+    bootstrap(&server).await?;
+    let admin = admin_token(&server).await?;
+
+    let id: uuid::Uuid =
+        sqlx::query_scalar("SELECT credential_id FROM service_credentials WHERE client_id = $1")
+            .bind(ADMIN_ID)
+            .fetch_one(server.pool())
+            .await?;
+
+    for attempt in 1..=2 {
+        let response = server
+            .client()
+            .delete(format!("{}/api/v1/admin/clients/{id}", server.url()))
+            .bearer_auth(&admin)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "attempt {attempt}");
+    }
+
+    let active: bool =
+        sqlx::query_scalar("SELECT is_active FROM service_credentials WHERE client_id = $1")
+            .bind(ADMIN_ID)
+            .fetch_one(server.pool())
+            .await?;
+    assert!(active, "the bootstrap admin row stays active");
+    // Still usable, and the next boot still accepts it.
+    let response = token_response(&server, ADMIN_ID, ADMIN_SECRET).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    bootstrap(&server).await?;
+
+    // Positive control: the refusal is not a blanket one.
+    let created: Value = server
+        .client()
+        .post(format!("{}/api/v1/admin/clients", server.url()))
+        .bearer_auth(&admin)
+        .json(&json!({ "service_type": "media-handler" }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let other = string_field(&created, "id")?;
+    let response = server
+        .client()
+        .delete(format!("{}/api/v1/admin/clients/{other}", server.url()))
+        .bearer_auth(&admin)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
     Ok(())
 }
