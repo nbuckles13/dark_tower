@@ -25,9 +25,10 @@
 # - No RegisterMeeting RPC alert: mh_grpc_requests_total{method="register_meeting"}
 #   is the MC->MH inbound path. Its `method` values are derived from
 #   MediaHandlerService's method names: `register_meeting`, plus `end_meeting` for
-#   the story-2 EndMeeting teardown RPC. Both are emitted and both are present at
-#   zero from process start, so a flat-zero `end_meeting` means no MC is ending
-#   meetings on the handler; an ABSENT series is a scrape fault.
+#   the story-2 EndMeeting teardown RPC and `get_meeting_registration` for the
+#   read-only registration query (no production MC calls it). All are emitted and
+#   present at zero from process start, so a flat-zero `end_meeting` means no MC
+#   is ending meetings on the handler; an ABSENT series is a scrape fault.
 #   CORRECTED 2026-09-22: this note previously said register_meeting was "the
 #   ONLY value that label takes" and that MediaHandlerService "has a single RPC".
 #   Story 2 (R-20) added EndMeeting, so ADR-0036 §8's invariant is now "forwarding

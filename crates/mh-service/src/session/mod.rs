@@ -249,6 +249,28 @@ impl EndMeetingFailure {
     }
 }
 
+/// Why a `GetMeetingRegistration` read could not be answered by the session
+/// actor. Never collapsed into "not registered": a caller proving a meeting
+/// ended must not read an unavailable handler as an empty one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistrationQueryFailure {
+    /// The actor is gone (channel closed) — shutdown, or a panicked task.
+    ActorUnavailable,
+    /// The actor did not reply within the bound.
+    Timeout,
+}
+
+impl RegistrationQueryFailure {
+    /// A bounded operator-facing reason for the log line.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::ActorUnavailable => "session_actor_unavailable",
+            Self::Timeout => "registration_query_timeout",
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Messages
 // ---------------------------------------------------------------------------
@@ -2734,6 +2756,45 @@ impl SessionManagerHandle {
         match tokio::time::timeout(timeout, exchange).await {
             Ok(result) => result,
             Err(_) => Err(EndMeetingFailure::Timeout),
+        }
+    }
+
+    /// Whether this handler holds a registration for `meeting_id` — the read
+    /// behind `MediaHandlerService.GetMeetingRegistration`.
+    ///
+    /// Reads the SAME record `EndMeeting`'s ownership decision reads (the
+    /// actor's registered-meetings map) and changes nothing: no teardown
+    /// outcome, no owner-silence reset, no log line on either answer.
+    ///
+    /// Unlike [`Self::is_meeting_registered`] it is BOUNDED by `timeout` (the
+    /// same "how long an RPC waits for the session actor" bound as
+    /// [`Self::end_meeting`]) and FALLIBLE: an actor that is gone or slow is an
+    /// error, never `false`.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistrationQueryFailure`] when the actor is gone or did not answer
+    /// in time.
+    pub async fn meeting_registration(
+        &self,
+        meeting_id: String,
+        timeout: Duration,
+    ) -> Result<bool, RegistrationQueryFailure> {
+        let (tx, rx) = oneshot::channel();
+        let exchange = async {
+            self.sender
+                .send(SessionMessage::IsMeetingRegistered {
+                    meeting_id,
+                    respond_to: tx,
+                })
+                .await
+                .map_err(|_| RegistrationQueryFailure::ActorUnavailable)?;
+            rx.await
+                .map_err(|_| RegistrationQueryFailure::ActorUnavailable)
+        };
+        match tokio::time::timeout(timeout, exchange).await {
+            Ok(result) => result,
+            Err(_) => Err(RegistrationQueryFailure::Timeout),
         }
     }
 

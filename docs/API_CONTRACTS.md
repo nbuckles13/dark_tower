@@ -848,6 +848,31 @@ verdict, ADR-0039 §6), the `cause` rules, the accepted
 meeting-existence oracle and the operator-visible symptom, is on
 `EndMeetingRequest` in `internal.proto`.
 
+### 4.3 Get Meeting Registration — read-only registration query
+
+`GetMeetingRegistration(GetMeetingRegistrationRequest{meeting_id}) → GetMeetingRegistrationResponse{registered}`
+answers whether this handler currently holds a registration for the meeting.
+
+- It is a **read**. It has no side effect on the registration: nothing is
+  created, rebound, refreshed or released, the owner-silence clock is not reset,
+  and no teardown outcome is counted. It is counted only as a received request
+  (`mh_grpc_requests_total{method="get_meeting_registration"}`).
+- "Not registered" is a normal answer (`registered: false`), not an error. That
+  covers a meeting the handler never held and one it has released.
+- A handler that cannot answer (its session state is unavailable or slow) returns
+  `UNAVAILABLE`, never `false`. A malformed `meeting_id` is `INVALID_ARGUMENT`.
+- The request carries no `mc_id` and the response does not disclose the owner.
+- Authorization is the same unchanged two-layer `MhAuthLayer` gate as §4.1 and
+  §4.2 (scope `service.write.mh` plus caller `service_type`), inherited through
+  the service's path prefix.
+- It carries no forwarding policy, so "forwarding policy gains fields, not
+  sibling RPCs" (§4.1) is unaffected. MC does not call it today; its caller is
+  the Layer 7 env-test suite's per-meeting "is it still held" probe
+  (`crates/env-tests/src/fixtures/mh_grpc.rs`), which previously had to send a
+  wrong-owner `EndMeeting` and leave a refusal on MH's teardown counter and log.
+
+The normative text is on `GetMeetingRegistrationRequest` in `internal.proto`.
+
 ## 5. Global Controller ↔ Meeting Controller
 
 **Transport**: Internal gRPC

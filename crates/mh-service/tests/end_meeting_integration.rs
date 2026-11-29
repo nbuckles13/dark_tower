@@ -50,7 +50,8 @@ use mh_test_utils::admission::fixture_policy_limits;
 use mh_test_utils::media_policy::{egress, register_request};
 use proto_gen::dark_tower::internal::v1::media_handler_service_client::MediaHandlerServiceClient;
 use proto_gen::dark_tower::internal::v1::{
-    EgressStream, EndMeetingRequest, RegisterMeetingRequest, ReleaseCause,
+    EgressStream, EndMeetingRequest, GetMeetingRegistrationRequest, RegisterMeetingRequest,
+    ReleaseCause,
 };
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, Endpoint};
@@ -133,6 +134,17 @@ impl Rig {
             .end_meeting(request)
             .await
             .map(|r| r.into_inner().acknowledged)
+    }
+
+    /// `GetMeetingRegistration` for `meeting_id`: its `registered` answer.
+    async fn registered(&mut self, meeting_id: &str) -> Result<bool, tonic::Status> {
+        let request = self.authed(GetMeetingRegistrationRequest {
+            meeting_id: meeting_id.to_string(),
+        });
+        self.client
+            .get_meeting_registration(request)
+            .await
+            .map(|r| r.into_inner().registered)
     }
 }
 
@@ -477,17 +489,20 @@ async fn the_meeting_cap_refuses_a_new_meeting_loudly_and_counts_it_once() {
 }
 
 // ---------------------------------------------------------------------------
-// The two-value method label
+// The method label
 // ---------------------------------------------------------------------------
 
-/// Both `MediaHandlerService` RPCs are counted under their OWN `method` value
-/// over real transport, and neither under the other's.
+/// Every `MediaHandlerService` RPC is counted under its OWN `method` value
+/// over real transport, and none under another's.
 #[tokio::test]
-async fn both_rpcs_are_counted_under_their_own_method_label() {
+async fn every_rpc_is_counted_under_its_own_method_label() {
     let snap = MetricAssertion::snapshot();
     let mut rig = Rig::start(fixture_policy_limits()).await;
 
     rig.register("m-1", "mc-a", 1, vec![]).await.unwrap();
+    for _ in 0..3 {
+        rig.registered("m-1").await.unwrap();
+    }
     rig.end("m-1", "mc-a").await.unwrap();
     rig.end("m-1", "mc-a").await.unwrap();
 
@@ -497,4 +512,100 @@ async fn both_rpcs_are_counted_under_their_own_method_label() {
     snap.counter("mh_grpc_requests_total")
         .with_labels(&[("method", "end_meeting"), ("status", "success")])
         .assert_delta(2);
+    snap.counter("mh_grpc_requests_total")
+        .with_labels(&[
+            ("method", "get_meeting_registration"),
+            ("status", "success"),
+        ])
+        .assert_delta(3);
+}
+
+// ---------------------------------------------------------------------------
+// GetMeetingRegistration: the read-only "is it registered here" query
+// ---------------------------------------------------------------------------
+
+/// Over the real stack: a registered meeting answers `true`, a never-registered
+/// one `false` (an answer, not an error), and a released one `false` — and the
+/// reads themselves leave NO trace on the teardown counter and change nothing:
+/// the meeting stays registered to its MC with its routes installed.
+///
+/// The zeros are not vacuous: the same counter then moves for a real foreign
+/// `EndMeeting` (the side effect the read replaces) and for the real release.
+#[tokio::test]
+async fn get_meeting_registration_answers_from_the_registry_and_changes_nothing() {
+    let snap = MetricAssertion::snapshot();
+    let mut rig = Rig::start(fixture_policy_limits()).await;
+    rig.register("m-held", "mc-a", 4, vec![egress(1, 5, 0, 6)])
+        .await
+        .unwrap();
+    let before = rig.session_manager.routing_snapshot();
+
+    for _ in 0..3 {
+        assert!(rig.registered("m-held").await.unwrap(), "registered");
+        assert!(
+            !rig.registered("m-never").await.unwrap(),
+            "never registered is `false`, not an error"
+        );
+    }
+
+    for outcome in [
+        "released",
+        "unknown_meeting",
+        "rejected_ownership",
+        "rejected_invalid_cause",
+    ] {
+        teardown_delta(&snap, outcome, 0);
+    }
+    snap.counter("mh_grpc_requests_total")
+        .with_labels(&[("method", "end_meeting"), ("status", "error")])
+        .assert_delta(0);
+    registered_meetings(&snap, 1.0);
+    assert!(
+        std::sync::Arc::ptr_eq(&before, &rig.session_manager.routing_snapshot()),
+        "a read swaps no routing snapshot"
+    );
+    assert!(
+        !rig.registered("m-never").await.unwrap()
+            && !rig.session_manager.is_meeting_registered("m-never").await,
+        "asking about an unknown meeting creates nothing"
+    );
+
+    // POSITIVE CONTROL for the zeros: the wrong-owner EndMeeting this read
+    // replaces DOES count, on the same recorder.
+    assert_eq!(
+        rig.end("m-held", "mc-not-the-owner")
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    teardown_delta(&snap, "rejected_ownership", 1);
+
+    // Still owned by its MC after the reads: the owner releases it, and the
+    // read then answers `false`.
+    assert!(rig.end("m-held", "mc-a").await.unwrap());
+    teardown_delta(&snap, "released", 1);
+    assert!(!rig.registered("m-held").await.unwrap(), "released");
+    teardown_delta(&snap, "unknown_meeting", 0);
+}
+
+/// A malformed id is INVALID_ARGUMENT (the neighbours' id rule), counted as
+/// this method's error and nowhere else.
+#[tokio::test]
+async fn get_meeting_registration_refuses_a_malformed_meeting_id() {
+    let snap = MetricAssertion::snapshot();
+    let mut rig = Rig::start(fixture_policy_limits()).await;
+    let long = "x".repeat(257);
+    for id in ["", long.as_str()] {
+        assert_eq!(
+            rig.registered(id).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+    }
+    snap.counter("mh_grpc_requests_total")
+        .with_labels(&[("method", "get_meeting_registration"), ("status", "error")])
+        .assert_delta(2);
+    snap.counter("mh_grpc_requests_total")
+        .with_labels(&[("method", "end_meeting"), ("status", "error")])
+        .assert_delta(0);
 }

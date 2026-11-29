@@ -6,7 +6,9 @@
 //! `RegisterMeeting` *is* the MC→MH control plane. Meeting lifecycle teardown is
 //! a distinct concern with its own RPC, `EndMeeting` (story 2 R-20), implemented
 //! here: release on the registering MC's `mc_id`, idempotent acknowledgement for
-//! an unknown meeting, `FAILED_PRECONDITION` on a mismatch. The `Register`,
+//! an unknown meeting, `FAILED_PRECONDITION` on a mismatch.
+//! `GetMeetingRegistration` is a read ("is this meeting registered here?")
+//! that changes nothing. The `Register`,
 //! `RouteMedia` and `StreamTelemetry` stubs were retired with the 2026-09-01
 //! `internal.proto` reshape; see the tombstone block in that file.
 //!
@@ -61,12 +63,13 @@ use crate::routing::MeetingPolicy;
 use crate::session::release::ReleaseKind;
 use crate::session::{
     ApplyFailure, ApplyOutcome, EndMeetingFailure, MeetingRegistration, RegisterRefusal,
-    SessionManagerHandle,
+    RegistrationQueryFailure, SessionManagerHandle,
 };
 use common::observability::labels::KEY_CUSTODY_OPERATOR;
 use proto_gen::dark_tower::internal::v1::media_handler_service_server::MediaHandlerService;
 use proto_gen::dark_tower::internal::v1::{
-    EndMeetingRequest, EndMeetingResponse, RegisterMeetingRequest, RegisterMeetingResponse,
+    EndMeetingRequest, EndMeetingResponse, GetMeetingRegistrationRequest,
+    GetMeetingRegistrationResponse, RegisterMeetingRequest, RegisterMeetingResponse,
 };
 use tonic::{Request, Response, Status};
 use tracing::instrument;
@@ -541,6 +544,70 @@ impl MediaHandlerService for MhMediaService {
             }
         }
     }
+
+    /// Whether this handler holds a registration for the meeting — a READ.
+    ///
+    /// The normative semantics are on `GetMeetingRegistrationRequest` in
+    /// `proto/dark_tower/internal/v1/internal.proto`. It reads the same
+    /// registration record `end_meeting`'s ownership decision reads and
+    /// changes nothing: no teardown outcome is recorded, no owner-silence
+    /// clock is reset, and neither answer is logged above DEBUG. "Not
+    /// registered" is `registered: false`, never an error status.
+    ///
+    /// A handler that cannot answer (actor gone or slow) returns
+    /// `UNAVAILABLE`, never `false`.
+    ///
+    /// Channel authorization is `MhAuthLayer`'s existing two-layer gate, which
+    /// keys on this service's path prefix — this method adds no auth of its
+    /// own and cannot be reached around it.
+    ///
+    /// Every exit records exactly one `mh_grpc_requests_total{method=
+    /// "get_meeting_registration"}` sample and nothing else.
+    #[instrument(skip_all)]
+    async fn get_meeting_registration(
+        &self,
+        request: Request<GetMeetingRegistrationRequest>,
+    ) -> Result<Response<GetMeetingRegistrationResponse>, Status> {
+        let req = request.into_inner();
+
+        // The SAME id rule the other two RPCs apply, before the id reaches
+        // the actor.
+        if let Err(reason) = validate_id("meeting_id", &req.meeting_id) {
+            metrics::record_grpc_request(GrpcMethod::GetMeetingRegistration, "error");
+            return Err(Status::invalid_argument(reason));
+        }
+
+        match self
+            .session_manager
+            .meeting_registration(
+                req.meeting_id,
+                Duration::from_millis(self.policy_limits.policy_apply_timeout_ms),
+            )
+            .await
+        {
+            Ok(registered) => {
+                metrics::record_grpc_request(GrpcMethod::GetMeetingRegistration, "success");
+                Ok(Response::new(GetMeetingRegistrationResponse { registered }))
+            }
+            Err(failure) => {
+                metrics::record_grpc_request(GrpcMethod::GetMeetingRegistration, "error");
+                tracing::warn!(
+                    target: "mh.grpc.service",
+                    key_custody = KEY_CUSTODY_OPERATOR,
+                    reason = failure.reason(),
+                    "GetMeetingRegistration not answered"
+                );
+                Err(match failure {
+                    RegistrationQueryFailure::ActorUnavailable => {
+                        Status::unavailable("media handler session actor unavailable")
+                    }
+                    RegistrationQueryFailure::Timeout => Status::unavailable(
+                        "media handler did not answer GetMeetingRegistration in time",
+                    ),
+                })
+            }
+        }
+    }
 }
 
 /// A per-stream echo as a comparable SET of `(sender, stream, transport)`.
@@ -552,11 +619,12 @@ fn echo_set(
         .collect()
 }
 
-/// The caller-identity id checks, shared by BOTH `MediaHandlerService` RPCs so the
-/// rule — presence and [`MAX_ID_LENGTH`] — has one home rather than two copies
-/// held together by a comment. Tightening it (byte vs char length, a charset)
-/// then reaches the teardown RPC too, which is exactly where a stale or
-/// misrouted caller's traffic arrives.
+/// The caller-identity id checks, shared by `RegisterMeeting` and `EndMeeting`
+/// so the rule has one home rather than two copies held together by a comment
+/// (the per-field rule itself is [`validate_id`], which
+/// `GetMeetingRegistration` applies to its one id). Tightening it (byte vs
+/// char length, a charset) then reaches the teardown RPC too, which is exactly
+/// where a stale or misrouted caller's traffic arrives.
 ///
 /// Reads no policy-bearing field, so a failure is PRE-boundary and records no
 /// `mh_media_policy_applies_total` sample; the caller records its own
@@ -565,13 +633,18 @@ fn echo_set(
 /// Returns the `INVALID_ARGUMENT` message, not a `Status`: the caller builds the
 /// status.
 fn validate_caller_ids(meeting_id: &str, mc_id: &str) -> Result<(), String> {
-    for (field, value) in [("meeting_id", meeting_id), ("mc_id", mc_id)] {
-        if value.is_empty() {
-            return Err(format!("{field} is required"));
-        }
-        if value.len() > MAX_ID_LENGTH {
-            return Err(format!("{field} exceeds maximum length"));
-        }
+    validate_id("meeting_id", meeting_id)?;
+    validate_id("mc_id", mc_id)
+}
+
+/// THE id rule for every `MediaHandlerService` RPC: presence and
+/// [`MAX_ID_LENGTH`]. Returns the `INVALID_ARGUMENT` message.
+fn validate_id(field: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{field} is required"));
+    }
+    if value.len() > MAX_ID_LENGTH {
+        return Err(format!("{field} exceeds maximum length"));
     }
     Ok(())
 }
@@ -1033,6 +1106,118 @@ mod tests {
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::Unavailable);
         drop(actor);
+    }
+
+    // =======================================================================
+    // GetMeetingRegistration: the read
+    // =======================================================================
+
+    fn registration_query(meeting_id: &str) -> Request<GetMeetingRegistrationRequest> {
+        Request::new(GetMeetingRegistrationRequest {
+            meeting_id: meeting_id.to_string(),
+        })
+    }
+
+    /// Registered -> `true`; never registered -> `false`; after `EndMeeting`
+    /// -> `false`. The read records its own request sample and NO teardown
+    /// outcome, and leaves the registration with its owner.
+    #[tokio::test]
+    async fn get_meeting_registration_reads_the_registry_and_records_no_teardown() {
+        use common::observability::testing::MetricAssertion;
+        // Snapshot BEFORE building the service (see the EndMeeting tests).
+        let snap = MetricAssertion::snapshot();
+        let (svc, sm) = make_service();
+        svc.register_meeting(owned_policy_request(
+            "m-1",
+            "mc-a",
+            5,
+            vec![egress(1, 5, 0, 6)],
+        ))
+        .await
+        .unwrap();
+        let before = sm.routing_snapshot();
+
+        let ask = |meeting: &'static str| async {
+            svc.get_meeting_registration(registration_query(meeting))
+                .await
+                .unwrap()
+                .into_inner()
+                .registered
+        };
+        assert!(ask("m-1").await);
+        assert!(!ask("never-registered").await);
+        assert!(ask("m-1").await, "asking twice changes nothing");
+
+        for outcome in MeetingTeardownOutcome::ALL {
+            snap.counter("mh_media_meeting_teardowns_total")
+                .with_labels(&[("outcome", outcome.as_label()), ("key_custody", "operator")])
+                .assert_delta(0);
+        }
+        assert!(Arc::ptr_eq(&before, &sm.routing_snapshot()), "no swap");
+        assert!(!sm.is_meeting_registered("never-registered").await);
+
+        // The owner still owns it (the read rebound nothing), and the
+        // teardown counter DOES move for a real EndMeeting on this recorder.
+        assert!(
+            svc.end_meeting(end_request("m-1", "mc-a"))
+                .await
+                .unwrap()
+                .into_inner()
+                .acknowledged
+        );
+        snap.counter("mh_media_meeting_teardowns_total")
+            .with_labels(&[("outcome", "released"), ("key_custody", "operator")])
+            .assert_delta(1);
+        assert!(!ask("m-1").await, "released");
+
+        snap.counter("mh_grpc_requests_total")
+            .with_labels(&[
+                ("method", "get_meeting_registration"),
+                ("status", "success"),
+            ])
+            .assert_delta(4);
+        snap.counter("mh_grpc_requests_total")
+            .with_labels(&[("method", "end_meeting"), ("status", "success")])
+            .assert_delta(1);
+    }
+
+    /// A handler that cannot answer says so (`UNAVAILABLE`, bounded) — never
+    /// `registered: false`, which a caller proving a meeting ended would
+    /// believe. Deterministic: the actor is built and never spawned.
+    #[tokio::test]
+    async fn get_meeting_registration_against_an_unreachable_actor_is_bounded_unavailable() {
+        use common::observability::testing::MetricAssertion;
+        let snap = MetricAssertion::snapshot();
+        let limits = PolicyLimits {
+            policy_apply_timeout_ms: 5,
+            ..PolicyLimits::for_tests()
+        };
+        let (svc, _sm, actor) = make_service_with_unspawned_actor(limits);
+        let status = svc
+            .get_meeting_registration(registration_query("m-1"))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        snap.counter("mh_grpc_requests_total")
+            .with_labels(&[("method", "get_meeting_registration"), ("status", "error")])
+            .assert_delta(1);
+        drop(actor);
+    }
+
+    /// The id rule the other two RPCs apply: presence and length.
+    #[tokio::test]
+    async fn get_meeting_registration_rejects_a_malformed_meeting_id() {
+        let (svc, _sm) = make_service();
+        let long = "x".repeat(MAX_ID_LENGTH + 1);
+        for meeting in ["", long.as_str()] {
+            assert_eq!(
+                svc.get_meeting_registration(registration_query(meeting))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::InvalidArgument
+            );
+        }
     }
 
     // =======================================================================
