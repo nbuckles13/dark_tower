@@ -215,6 +215,51 @@ EOF
 sed -i -e "s/@FIXTURE_ADMIN_ID@/${FIXTURE_ADMIN_ID}/" -e "s/@FIXTURE_ADMIN_SECRET@/${FIXTURE_ADMIN_SECRET}/" "$FAKE_KUBECTL"
 chmod +x "$FAKE_KUBECTL"
 
+# Fake AC for the Phase-1h ephemeral-client sweep (injected via DEVLOOP_AC_CURL — the curl of
+# infra/kind/scripts/lib/ac-clients.sh). It speaks the lib's calling convention: `-X <METHOD>`,
+# the URL last, the Authorization header in the `-K <file>` curl config, the request body on
+# stdin, and it answers `<body>\n<http code>` (the lib's `-w '\n%{http_code}'`). It REQUIRES
+# the bearer it issued on the admin call (401 otherwise), so a broken header path fails.
+# Records, per case: AC_CALLS (`METHOD path`), AC_ARGV (every argv, whole), AC_BODIES (stdin).
+# Knobs:
+#   FAKE_AC_REVOKED     the count the sweep answers (default 0)
+#   FAKE_AC_SWEEP_BODY  the sweep's 200 body, verbatim (a malformed answer)
+#   FAKE_AC_TOKEN_CODE / FAKE_AC_SWEEP_CODE   that endpoint's status (default 200)
+#   FAKE_AC_CURL_RC     exit with this status and no output (transport failure)
+AC_CALLS="${WORK}/ac.calls"; AC_ARGV="${WORK}/ac.argv"; AC_BODIES="${WORK}/ac.bodies"
+FIXTURE_ADMIN_TOKEN="fixture.admin-token.0123456789"
+FAKE_AC_CURL="${WORK}/fake-ac-curl"
+cat > "$FAKE_AC_CURL" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${AC_ARGV}"
+method=GET; cfg=""; prev=""
+for a in "\$@"; do
+  [[ "\$prev" == "-X" ]] && method="\$a"
+  [[ "\$prev" == "-K" ]] && cfg="\$(cat "\$a")"
+  prev="\$a"
+done
+url="\${@: -1}"; path="/\${url#*://*/}"
+body="\$(cat)"
+printf '%s %s\n' "\$method" "\$path" >> "${AC_CALLS}"
+printf '%s\n' "\$body" >> "${AC_BODIES}"
+[[ -z "\${FAKE_AC_CURL_RC:-}" ]] || { echo "curl: (\${FAKE_AC_CURL_RC}) fake transport failure" >&2; exit "\${FAKE_AC_CURL_RC}"; }
+answer() { printf '%s\n%s' "\$2" "\$1"; exit 0; }
+case "\$method \$path" in
+  "POST /api/v1/auth/service/token")
+    [[ "\${FAKE_AC_TOKEN_CODE:-200}" == 200 ]] || answer "\${FAKE_AC_TOKEN_CODE}" '{"error":"x"}'
+    [[ "\$body" == '{"grant_type":"client_credentials","client_id":"${FIXTURE_ADMIN_ID}","client_secret":"${FIXTURE_ADMIN_SECRET}"}' ]] || answer 401 '{"error":"invalid_client"}'
+    answer 200 '{"accessToken":"${FIXTURE_ADMIN_TOKEN}","tokenType":"Bearer","expiresIn":900}' ;;
+  "POST /api/v1/admin/clients/revoke-ephemeral")
+    [[ "\$cfg" == 'header = "Authorization: Bearer ${FIXTURE_ADMIN_TOKEN}"' ]] || answer 401 '{"error":"unauthorized"}'
+    [[ "\${FAKE_AC_SWEEP_CODE:-200}" == 200 ]] || answer "\${FAKE_AC_SWEEP_CODE}" '{"error":"x"}'
+    [[ -z "\${FAKE_AC_SWEEP_BODY:-}" ]] || answer 200 "\${FAKE_AC_SWEEP_BODY}"
+    answer 200 "{\"revoked\":\${FAKE_AC_REVOKED:-0}}" ;;
+esac
+answer 404 '{"error":"not_found"}'
+EOF
+chmod +x "$FAKE_AC_CURL"
+AC_CLIENTS_LIB="${REPO_ROOT}/infra/kind/scripts/lib/ac-clients.sh"
+
 # Same file with `.cluster_name` ABSENT — drives Phase-1h's fail-closed context check.
 # A separate fixture rather than a FAKE_* flag: the condition IS the file's content.
 PORTS_NO_CLUSTER="${WORK}/ports-no-cluster.json"
@@ -431,6 +476,12 @@ run_layer7() {
       FAKE_DC_MARKERS="${MARKERS}" \
       DEVLOOP_SELF_HEAL_STATUS_TIMEOUT="${STATUS_TIMEOUT:-20}" \
       DEVLOOP_KUBECTL="${FAKE_KUBECTL}" \
+      DEVLOOP_AC_CURL="${FAKE_AC_CURL}" \
+      FAKE_AC_REVOKED="${FAKE_AC_REVOKED:-0}" \
+      FAKE_AC_SWEEP_BODY="${FAKE_AC_SWEEP_BODY:-}" \
+      FAKE_AC_TOKEN_CODE="${FAKE_AC_TOKEN_CODE:-200}" \
+      FAKE_AC_SWEEP_CODE="${FAKE_AC_SWEEP_CODE:-200}" \
+      FAKE_AC_CURL_RC="${FAKE_AC_CURL_RC:-}" \
       FAKE_ADMIN_SECRET="${FAKE_ADMIN_SECRET:-present}" \
       FAKE_PROFILE_GENERATIONS="${FAKE_PROFILE_GENERATIONS:-1}" \
       FAKE_PROFILE_CM_RC="${FAKE_PROFILE_CM_RC:-0}" \
@@ -458,7 +509,9 @@ reset_case() {
         FAKE_RECREATE_NO_FLIP FAKE_RECREATE_RC FAKE_RECREATE_EVIDENCE FAKE_RECREATE_ATTEMPT \
         FAKE_RESTORE_OUTCOME FAKE_RESTORE_RC FAKE_RESTORE_ATTEMPT STATUS_TIMEOUT \
         FAKE_PROFILE_GENERATIONS FAKE_PROFILE_CM_RC FAKE_PROFILE_PODS_RC FAKE_PROFILE_PODS_GARBAGE \
-        FAKE_ADMIN_SECRET
+        FAKE_ADMIN_SECRET \
+        FAKE_AC_REVOKED FAKE_AC_SWEEP_BODY FAKE_AC_TOKEN_CODE FAKE_AC_SWEEP_CODE FAKE_AC_CURL_RC
+  rm -f "$AC_CALLS" "$AC_ARGV" "$AC_BODIES"
   # Markers are per-case evidence; a stale one from the previous case would make
   # assert_no_marker report a stub that never ran (and assert_marker pass vacuously).
   rm -rf "$MARKERS"; mkdir -p "$MARKERS"
@@ -1219,6 +1272,8 @@ DIFFREPO="${WORK}/diffrepo"; GITSTUB="${WORK}/gitstub"
 rm -rf "$DIFFREPO" "$GITSTUB"; mkdir -p "$DIFFREPO" "$GITSTUB"
 cp -r "${REPO_ROOT}/scripts" "$DIFFREPO/"
 mkdir -p "${DIFFREPO}/crates/env-tests"  # layer7.sh runs each test executable from the crate dir
+# layer7.sh sources the AC-client lib it shares with deploy.sh from the tree it runs in.
+mkdir -p "${DIFFREPO}/infra/kind/scripts/lib" && cp "$AC_CLIENTS_LIB" "${DIFFREPO}/infra/kind/scripts/lib/"
 REAL_GIT="$(command -v git)"
 cat > "${GITSTUB}/git" <<EOF
 #!/usr/bin/env bash
@@ -1245,6 +1300,7 @@ printf '#!/usr/bin/env bash\ngit rev-parse HEAD >/dev/null\n' > "$GIT_PROBE_SUIT
     FAKE_PROBE_CODE=401 FAKE_AC_READY=1 FAKE_PROM_READY=1 FAKE_LOKI_READY=1 \
     DEVLOOP_BROWSER_E2E_CMD=true DEVLOOP_FINGERPRINTS_JSON="$GOOD_FP" PLAYWRIGHT_BROWSERS_PATH="$GOOD_PW_DIR" \
     FAKE_DC_MARKERS="$MARKERS" DEVLOOP_KUBECTL="$FAKE_KUBECTL" \
+    DEVLOOP_AC_CURL="$FAKE_AC_CURL" \
     bash "${DIFFREPO}/scripts/layer7.sh" ) >"$OUT" 2>"$ERR"; RC=$?
 assert_exit "no-diff-staged-infra-exit0" 0 "$RC"
 assert_rc "no-diff-staged-infra-exactly-provision-deploy" 0 "$([[ "$(tr '\n' ' ' < "${MARKERS}/dc.calls" 2>/dev/null)" == "provision deploy " ]] && echo 0 || echo "1 ($(tr '\n' ' ' < "${MARKERS}/dc.calls" 2>/dev/null))")"
@@ -1468,8 +1524,9 @@ for variant in absent no-id no-secret empty-secret garbage silent trailing-newli
 done
 reset_case
 # DRIFT: the Secret's name has three homes — the provisioner that creates it, the Kind
-# overlay that mounts it into AC, and this script's reader. They must agree.
-__admin_name_l7="$(sed -n 's/^BOOTSTRAP_ADMIN_SECRET="\(.*\)"$/\1/p' "${REPO_ROOT}/scripts/layer7.sh")"
+# overlay that mounts it into AC, and the reader layer7.sh and deploy.sh share
+# (infra/kind/scripts/lib/ac-clients.sh). They must agree.
+__admin_name_l7="$(sed -n 's/^AC_BOOTSTRAP_ADMIN_SECRET="\(.*\)"$/\1/p' "$AC_CLIENTS_LIB")"
 __admin_name_prov="$(sed -n 's/^AC_BOOTSTRAP_ADMIN_SECRET_NAME="\(.*\)"$/\1/p' "${REPO_ROOT}/infra/kind/scripts/provision.sh")"
 __admin_names_overlay="$(sed -n 's/^ *name: \(ac-bootstrap-admin.*\|.*bootstrap.*\)$/\1/p' "${REPO_ROOT}/infra/kubernetes/overlays/kind/services/ac-service/statefulset-bootstrap-admin-patch.yaml" | sort -u | tr '\n' ' ')"
 assert_status "admin-secret-name-layer7-nonempty" "ac-" "$__admin_name_l7"
@@ -1480,6 +1537,65 @@ reset_case
 SOCK="$PRESENT_SOCK"; export ENVCMD="$SUITE_STUB" FAKE_ADMIN_SECRET=absent
 run_layer7 "$OUT" "$ERR"
 assert_status "admin-secret-absent-cause" "NotFound" "$(cat "$ERR")"
+reset_case
+
+# (E1) EPHEMERAL SWEEP — ZERO REVOKED: AC is asked (an admin token, then the sweep, with the
+#      issued bearer), the count is logged, and both suites run. Nothing but those two
+#      requests is sent: layer7 selects no client itself.
+reset_case
+SOCK="$PRESENT_SOCK"; export ENVCMD="$SUITE_STUB" BROWSER_CMD="$BROWSER_STUB"
+run_layer7 "$OUT" "$ERR"
+assert_exit   "ephemeral-zero-exit0" 0 "$RC"
+assert_rc     "ephemeral-zero-exactly-token-then-sweep" 0 "$([[ "$(tr '\n' ' ' < "$AC_CALLS" 2>/dev/null)" == "POST /api/v1/auth/service/token POST /api/v1/admin/clients/revoke-ephemeral " ]] && echo 0 || echo "1 ($(tr '\n' ' ' < "$AC_CALLS" 2>/dev/null))")"
+assert_status "ephemeral-zero-count-logged" "Layer7: AC revoked 0 ephemeral service client(s) left active by earlier runs" "$(cat "$ERR")"
+assert_status "ephemeral-zero-step-timed" "STEP=revoke-ephemeral-clients" "$(cat "$OUT" "$ERR")"
+assert_marker "ephemeral-zero-env-suite-ran" "$MARKERS" 'ran.env-suite'
+assert_marker "ephemeral-zero-browser-suite-ran" "$MARKERS" 'ran.browser-suite'
+# The phase runs AFTER the org probe (AC has answered).
+assert_marker "ephemeral-zero-after-org-probe" "$MARKERS" 'ran.org-probe'
+# Secret discipline: the admin secret reached AC on STDIN (positive control) and neither it nor
+# the issued token is in any argv, stdout, stderr or DEVLOOP_TMP file.
+assert_status "ephemeral-secret-sent-on-stdin" "\"client_secret\":\"${FIXTURE_ADMIN_SECRET}\"" "$(cat "$AC_BODIES" 2>/dev/null)"
+assert_absent "ephemeral-secret-not-in-argv" "$FIXTURE_ADMIN_SECRET" "$(cat "$AC_ARGV" 2>/dev/null)"
+assert_absent "ephemeral-token-not-in-argv" "$FIXTURE_ADMIN_TOKEN" "$(cat "$AC_ARGV" 2>/dev/null)"
+assert_absent "ephemeral-token-never-echoed" "$FIXTURE_ADMIN_TOKEN" "$(cat "$OUT" "$ERR")"
+assert_absent "ephemeral-secret-never-echoed" "$FIXTURE_ADMIN_SECRET" "$(cat "$OUT" "$ERR")"
+assert_absent "ephemeral-secret-not-in-devloop-tmp" "$FIXTURE_ADMIN_SECRET" "$(grep -rl -- "$FIXTURE_ADMIN_SECRET" "${WORK}/devloop-tmp" 2>/dev/null || true)"
+reset_case
+
+# (E2) N REVOKED: the count AC answers is the count logged; the suites run.
+reset_case
+SOCK="$PRESENT_SOCK"; export ENVCMD="$SUITE_STUB" BROWSER_CMD="$BROWSER_STUB" FAKE_AC_REVOKED=17
+run_layer7 "$OUT" "$ERR"
+assert_exit   "ephemeral-n-exit0" 0 "$RC"
+assert_status "ephemeral-n-count-logged" "Layer7: AC revoked 17 ephemeral service client(s) left active by earlier runs" "$(cat "$ERR")"
+assert_marker "ephemeral-n-env-suite-ran" "$MARKERS" 'ran.env-suite'
+assert_marker "ephemeral-n-browser-suite-ran" "$MARKERS" 'ran.browser-suite'
+reset_case
+
+# (E3) LANE: every way the sweep cannot finish → ephemeral-clients-not-revoked, exit 2, no
+#      suite. No admin token (401); AC unreachable (curl exit 7); the sweep refused (403, 500)
+#      or unknown to the deployed AC (404); an answer that is not a count (never read as
+#      "nothing to revoke").
+for c in 'token-401|FAKE_AC_TOKEN_CODE=401|POST /api/v1/auth/service/token: HTTP 401' \
+         'ac-unreachable|FAKE_AC_CURL_RC=7|POST /api/v1/auth/service/token: no HTTP response' \
+         'sweep-403|FAKE_AC_SWEEP_CODE=403|POST /api/v1/admin/clients/revoke-ephemeral: HTTP 403' \
+         'sweep-500|FAKE_AC_SWEEP_CODE=500|POST /api/v1/admin/clients/revoke-ephemeral: HTTP 500' \
+         'sweep-404|FAKE_AC_SWEEP_CODE=404|POST /api/v1/admin/clients/revoke-ephemeral: HTTP 404' \
+         'sweep-no-count|FAKE_AC_SWEEP_BODY={"deleted":true}|but the body is not {"revoked": <count>}' \
+         'sweep-count-not-a-number|FAKE_AC_SWEEP_BODY={"revoked":"all"}|but the body is not {"revoked": <count>}' \
+         'sweep-negative-count|FAKE_AC_SWEEP_BODY={"revoked":-1}|but the body is not {"revoked": <count>}'; do
+  IFS='|' read -r cname cenv cwant <<<"$c"
+  reset_case
+  SOCK="$PRESENT_SOCK"; export ENVCMD="$SUITE_STUB" BROWSER_CMD="$BROWSER_STUB"
+  export "${cenv?}"
+  run_layer7 "$OUT" "$ERR"
+  assert_org_precondition_lane "ephemeral-${cname}" "ephemeral-clients-not-revoked"
+  assert_status "ephemeral-${cname}-cause" "$cwant" "$(cat "$ERR")"
+  assert_absent "ephemeral-${cname}-no-count-logged" "Layer7: AC revoked" "$(cat "$ERR")"
+  assert_absent "ephemeral-${cname}-secret-never-echoed" "$FIXTURE_ADMIN_SECRET" "$(cat "$OUT" "$ERR")"
+  assert_absent "ephemeral-${cname}-token-never-echoed" "$FIXTURE_ADMIN_TOKEN" "$(cat "$OUT" "$ERR")"
+done
 reset_case
 
 # (P6) LANE: the provisioning call exceeds its budget → org-provision-timeout.

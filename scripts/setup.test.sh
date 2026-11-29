@@ -1916,17 +1916,25 @@ fi
 #   STUB_KIND_LIST_FAIL=1    `kind get clusters` fails
 #   STUB_READYZ_FAIL=1       the apiserver's `/readyz` does not answer (main's EXIT-trap probe)
 #   STUB_KUSTOMIZE_FAIL=<dir>  `kubectl kustomize <dir>` fails (every other render is REAL)
-#   STUB_GC_HEALTHY_SEQ[_A|_B]  `gc_mh_available{state="healthy"}` per GC /metrics read of
-#                            pod gc-service-a / -b (proxy): that pod's k-th read returns the k-th
-#                            value, the last repeats (default 2; the _A/_B form is per pod)
-#   STUB_GC_SUCCESS_SEQ[_A|_B]  count_available_mh success counter per read, same indexing
-#                            (default 10 x the read number: advances on every read)
-#   STUB_GC_SUCCESS_ABSENT=1 no gc_db_queries_total series;  STUB_GC_ERRORS  its error counter
-#   STUB_GC_PENDING          `gc_mh_available{state="pending"}` (default 0; draining is always
-#                            9 and unhealthy 7, which the settle predicate must ignore)
-#   STUB_GC_STALENESS        gc_mh_staleness_threshold_seconds every GC pod publishes (default 30)
-#   STUB_GC_METRICS_ABSENT=1 GC /metrics carries no gc_mh_available series
-#   STUB_GC_METRICS_FAIL=1   the GC /metrics proxy read fails
+#   STUB_ADMIN_SECRET        the `ac-bootstrap-admin` Secret: absent (kubectl NotFound) | no-secret
+#                            (a key missing); default present (D4_ADMIN_ID / D4_ADMIN_SECRET)
+#   STUB_GC_INTERVAL_MS / STUB_GC_MULTIPLIER   the two GC registry keys in the ConfigMap generation
+#                            the gc-service Deployment references (default 10000 / 3: B = 30s)
+#   STUB_GC_BOUND_UNSET=1    the gc-service Deployment sets neither key
+# The `curl` stub below is AC and GC over HTTP (lib/ac-clients.sh's calling convention). Knobs:
+#   STUB_GC_LISTED_SEQ       what `GET /api/v1/media-handlers/selectable` lists, per read: `|`
+#                            separates reads, a space separates addresses; the k-th read returns
+#                            the k-th entry, the last repeats (default: the two serving addresses)
+#   STUB_GC_FAIL_READS="2 3" those GC reads get no HTTP response;  STUB_GC_DOWN=1  none does
+#   STUB_GC_CODE             GC answers that status;  STUB_GC_BODY  that 200 body, verbatim
+#   STUB_AC_DOWN=1           AC gives no HTTP response (curl exit 7)
+#   STUB_AC_ADMIN_TOKEN_CODE / STUB_AC_CLIENT_TOKEN_CODE / STUB_AC_CREATE_CODE /
+#   STUB_AC_NARROW_CODE / STUB_AC_REVOKE_CODE   that AC call answers the given status
+#   STUB_AC_CREATED_EPHEMERAL=false   AC creates the client but does not mark it ephemeral
+D4_ADMIN_ID="ac-bootstrap-admin"; D4_ADMIN_SECRET="d4-admin-secret-0123456789abcdef"
+D4_ADMIN_TOKEN="d4.admin-token.aaaa"; D4_GC_TOKEN="d4.gc-token.bbbb"
+D4_CLIENT_UUID="33333333-3333-4333-8333-333333333333"; D4_CLIENT_ID="44444444-4444-4444-8444-444444444444"
+D4_CLIENT_SECRET="d4-client-secret-fedcba9876543210"
 D4_BIN="${WORK}/d4bin"; mkdir -p "$D4_BIN"
 cat > "${D4_BIN}/kubectl" <<STUB
 #!/usr/bin/env bash
@@ -1934,6 +1942,8 @@ printf '%s\n' "\$*" >> "${MARK}/kubectl.calls"
 args=("\$@")
 # Drop a leading --context <ctx>.
 if [[ "\${args[0]:-}" == "--context" ]]; then args=("\${args[@]:2}"); fi
+# Drop a leading -n <namespace> (lib/ac-clients.sh puts it before the verb).
+if [[ "\${args[0]:-}" == "-n" ]]; then args=("\${args[@]:2}"); fi
 case "\${args[0]:-}" in
   kustomize)
     [[ -n "\${STUB_KUSTOMIZE_FAIL:-}" && "\${args[1]%/}" == "\${STUB_KUSTOMIZE_FAIL%/}" ]] && { echo "kubectl stub: kustomize of \${args[1]} failed" >&2; exit 1; }
@@ -1988,37 +1998,28 @@ case "\${args[0]:-}" in
   logs) printf 'Applied 20260322000001/migrate add participant tracking (postgres://darktower:hunter2@postgres:5432/x)\n'; exit 0 ;;
   exec) : > "${MARK}/ran.kubectl-exec"; exit 0 ;;
   get)
-    if [[ "\${args[1]:-}" == "--raw" && "\${args[2]:-}" == */proxy/metrics ]]; then
-      printf '%s\n' "\${args[2]}" >> "${MARK}/gc-metrics.calls"
-      [[ -z "\${STUB_GC_METRICS_FAIL:-}" ]] || { echo "kubectl stub: proxy read failed" >&2; exit 1; }
-      pod="\${args[2]#*/pods/}"; pod="\${pod%%:*}"
-      printf '.\n' >> "${MARK}/gc-metrics.\${pod}.calls"
-      n="\$(grep -c . "${MARK}/gc-metrics.\${pod}.calls")"
-      sfx="\${pod##*-}"; sfx="\${sfx^^}"
-      hv="STUB_GC_HEALTHY_SEQ_\${sfx}"; sv="STUB_GC_SUCCESS_SEQ_\${sfx}"
-      read -ra seq <<< "\${!hv:-\${STUB_GC_HEALTHY_SEQ:-2}}"
-      i=\$(( n <= \${#seq[@]} ? n - 1 : \${#seq[@]} - 1 ))
-      if [[ -n "\${!sv:-\${STUB_GC_SUCCESS_SEQ:-}}" ]]; then
-        read -ra sseq <<< "\${!sv:-\${STUB_GC_SUCCESS_SEQ:-}}"
-        j=\$(( n <= \${#sseq[@]} ? n - 1 : \${#sseq[@]} - 1 )); succ="\${sseq[\$j]}"
-      else
-        succ=\$(( n * 10 ))
-      fi
-      echo "# TYPE gc_mh_staleness_threshold_seconds gauge"
-      echo "gc_mh_staleness_threshold_seconds \${STUB_GC_STALENESS:-30}"
-      if [[ -z "\${STUB_GC_SUCCESS_ABSENT:-}" ]]; then
-        echo "gc_db_queries_total{operation=\"count_available_mh\",status=\"error\"} \${STUB_GC_ERRORS:-0}"
-        echo "gc_db_queries_total{operation=\"count_available_mh\",status=\"success\"} \${succ}"
-        echo "gc_db_queries_total{operation=\"register_mh_txn\",status=\"success\"} 999"
-      fi
-      if [[ -z "\${STUB_GC_METRICS_ABSENT:-}" ]]; then
-        echo "gc_mh_available{region=\"local\",state=\"healthy\"} \${seq[\$i]}"
-        echo "gc_mh_available{region=\"other\",state=\"healthy\"} 0"
-        echo "gc_mh_available{region=\"local\",state=\"unhealthy\"} 7"
-        echo "gc_mh_available{region=\"local\",state=\"draining\"} 9"
-        echo "gc_mh_available{region=\"local\",state=\"pending\"} \${STUB_GC_PENDING:-0}"
-        echo "gc_mh_available{region=\"local\",state=\"degraded\"} 0"
-      fi
+    if [[ "\${args[1]:-}" == secret && "\${args[2]:-}" == ac-bootstrap-admin ]]; then
+      : > "${MARK}/ran.admin-secret-read"
+      b64() { printf '%s' "\$1" | base64 | tr -d '\n'; }
+      case "\${STUB_ADMIN_SECRET:-present}" in
+        absent) echo 'Error from server (NotFound): secrets "ac-bootstrap-admin" not found' >&2; exit 1 ;;
+        no-secret) printf '{"data":{"AC_BOOTSTRAP_ADMIN_CLIENT_ID":"%s"}}\n' "\$(b64 '${D4_ADMIN_ID}')" ;;
+        *) printf '{"data":{"AC_BOOTSTRAP_ADMIN_CLIENT_ID":"%s","AC_BOOTSTRAP_ADMIN_CLIENT_SECRET":"%s"}}\n' "\$(b64 '${D4_ADMIN_ID}')" "\$(b64 '${D4_ADMIN_SECRET}')" ;;
+      esac
+      exit 0
+    fi
+    # The gc-service Deployment as JSON: its two registry keys come from one ConfigMap generation.
+    if [[ "\${args[1]:-}" == deployment/gc-service && "\${args[*]: -2}" == "-o json" ]]; then
+      if [[ -n "\${STUB_GC_BOUND_UNSET:-}" ]]; then echo '{"spec":{"template":{"spec":{"containers":[{"env":[]}]}}}}'; exit 0; fi
+      jq -cn '{spec: {template: {spec: {containers: [{env: [
+        {name: "OTHER", value: "x"},
+        {name: "GC_MH_LOAD_REPORT_INTERVAL_MS", valueFrom: {configMapKeyRef: {name: "gc-service-config-stubgen", key: "GC_MH_LOAD_REPORT_INTERVAL_MS"}}},
+        {name: "GC_MH_STALENESS_MULTIPLIER", valueFrom: {configMapKeyRef: {name: "gc-service-config-stubgen", key: "GC_MH_STALENESS_MULTIPLIER"}}}]}]}}}}'
+      exit 0
+    fi
+    if [[ "\${args[1]:-}" == configmap && "\${args[2]:-}" == gc-service-config-stubgen ]]; then
+      jq -cn --arg i "\${STUB_GC_INTERVAL_MS-10000}" --arg k "\${STUB_GC_MULTIPLIER-3}" \
+        '{data: {GC_MH_LOAD_REPORT_INTERVAL_MS: \$i, GC_MH_STALENESS_MULTIPLIER: \$k}}'
       exit 0
     fi
     if [[ "\${args[1]:-}" == "--raw" ]]; then
@@ -2040,17 +2041,6 @@ case "\${args[0]:-}" in
         if [[ "\$*" == *"app=mh-service"* ]]; then
           [[ -z "\${STUB_MH_PODS_FAIL:-}" ]] || { echo "kubectl stub: pods read failed" >&2; exit 1; }
           printf '%b' "\${STUB_MH_POD_IMAGES:-}"; exit 0
-        fi
-        if [[ "\$*" == *"app=gc-service"* ]]; then
-          # Two live Ready pods with an \`http\` port, one Terminating (must be ignored).
-          jq -cn '{items: [
-            {metadata: {name: "gc-service-a"}, spec: {containers: [{ports: [{name: "http", containerPort: 8080}, {name: "grpc", containerPort: 50051}]}]},
-             status: {conditions: [{type: "Ready", status: "True"}]}},
-            {metadata: {name: "gc-service-b"}, spec: {containers: [{ports: [{name: "grpc", containerPort: 50051}, {name: "http", containerPort: 8080}]}]},
-             status: {conditions: [{type: "Ready", status: "True"}]}},
-            {metadata: {name: "gc-service-old", deletionTimestamp: "2026-01-01T00:00:00Z"}, spec: {containers: [{ports: [{name: "http", containerPort: 8080}]}]},
-             status: {conditions: [{type: "Ready", status: "True"}]}}]}'
-          exit 0
         fi
         printf 'calico-node-x 1/1 Running\n'; exit 0 ;;
       replicasets) [[ -z "\${STUB_RS_FAIL:-}" ]] || { echo "kubectl stub: rs read failed" >&2; exit 1; }; printf '%b' "\${STUB_RS_ROWS:-}"; exit 0 ;;
@@ -2127,7 +2117,72 @@ cat > "${D4_BIN}/sqlx" <<STUB
 : > "${MARK}/ran.host-sqlx"
 exit 0
 STUB
-chmod +x "${D4_BIN}/kubectl" "${D4_BIN}/docker" "${D4_BIN}/podman" "${D4_BIN}/kind" "${D4_BIN}/sqlx"
+# AC and GC over HTTP, in lib/ac-clients.sh's calling convention: `-X <METHOD>`, the URL last,
+# the Authorization header in the `-K <file>` curl config, the body on stdin, and the answer is
+# `<body>\n<http code>`. Every admin call REQUIRES the admin bearer, GC the temporary client's.
+# Records: curl.calls (`METHOD url`), curl.argv (whole argv), curl.bodies (`METHOD <stdin>`),
+# gc.reads (one line per GC request), ac.revoked (credential ids DELETEd).
+cat > "${D4_BIN}/curl" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${MARK}/curl.argv"
+method=GET; cfg=""; prev=""
+for a in "\$@"; do
+  [[ "\$prev" == "-X" ]] && method="\$a"
+  [[ "\$prev" == "-K" ]] && cfg="\$(cat "\$a")"
+  prev="\$a"
+done
+url="\${@: -1}"; path="/\${url#*://*/}"
+body="\$(cat)"
+printf '%s %s\n' "\$method" "\$url" >> "${MARK}/curl.calls"
+printf '%s %s\n' "\$method" "\$body" >> "${MARK}/curl.bodies"
+down() { echo "curl: (7) Failed to connect (stub)" >&2; exit 7; }
+answer() { printf '%s\n%s' "\$2" "\$1"; exit 0; }
+bearer() { [[ "\$cfg" == "header = \"Authorization: Bearer \$1\"" ]] || answer 401 '{"error":"unauthorized"}'; }
+case "\$path" in
+  /api/v1/media-handlers/*)
+    printf '.\n' >> "${MARK}/gc.reads"; n="\$(grep -c . "${MARK}/gc.reads")"
+    [[ -z "\${STUB_GC_DOWN:-}" ]] || down
+    for k in \${STUB_GC_FAIL_READS:-}; do [[ "\$k" != "\$n" ]] || down; done
+    [[ "\$method \$path" == "GET /api/v1/media-handlers/selectable" ]] || answer 404 '{}'
+    [[ -z "\${STUB_GC_CODE:-}" ]] || answer "\${STUB_GC_CODE}" '{"error":"x"}'
+    bearer '${D4_GC_TOKEN}'
+    [[ -z "\${STUB_GC_BODY:-}" ]] || answer 200 "\${STUB_GC_BODY}"
+    IFS='|' read -ra seq <<< "\${STUB_GC_LISTED_SEQ-https://127.0.0.1:4440 https://127.0.0.1:4441}"
+    (( \${#seq[@]} > 0 )) || seq=("")
+    i=\$(( n <= \${#seq[@]} ? n - 1 : \${#seq[@]} - 1 ))
+    answer 200 "\$(jq -cn --arg l "\${seq[\$i]:-}" '{handlers: [\$l | split(" ")[] | select(. != "") | {handlerId: ("mh-" + .), webtransportEndpoint: .}]}')" ;;
+esac
+[[ -z "\${STUB_AC_DOWN:-}" ]] || down
+case "\$method \$path" in
+  "POST /api/v1/auth/service/token")
+    if [[ "\$body" == '{"grant_type":"client_credentials","client_id":"${D4_ADMIN_ID}","client_secret":"${D4_ADMIN_SECRET}"}' ]]; then
+      [[ -z "\${STUB_AC_ADMIN_TOKEN_CODE:-}" ]] || answer "\${STUB_AC_ADMIN_TOKEN_CODE}" '{"error":"x"}'
+      answer 200 '{"accessToken":"${D4_ADMIN_TOKEN}","tokenType":"Bearer","expiresIn":900}'
+    elif [[ "\$body" == '{"grant_type":"client_credentials","client_id":"${D4_CLIENT_ID}","client_secret":"${D4_CLIENT_SECRET}"}' ]]; then
+      [[ -z "\${STUB_AC_CLIENT_TOKEN_CODE:-}" ]] || answer "\${STUB_AC_CLIENT_TOKEN_CODE}" '{"error":"x"}'
+      answer 200 '{"accessToken":"${D4_GC_TOKEN}","tokenType":"Bearer","expiresIn":900}'
+    fi
+    answer 401 '{"error":"invalid_client"}' ;;
+  "POST /api/v1/admin/clients")
+    bearer '${D4_ADMIN_TOKEN}'
+    [[ -z "\${STUB_AC_CREATE_CODE:-}" ]] || answer "\${STUB_AC_CREATE_CODE}" '{"error":"x"}'
+    [[ "\$body" == '{"service_type":"media-handler","ephemeral":true}' ]] || answer 400 '{"error":"bad_request"}'
+    : > "${MARK}/ac.created"
+    answer 200 '{"id":"${D4_CLIENT_UUID}","client_id":"${D4_CLIENT_ID}","client_secret":"${D4_CLIENT_SECRET}","service_type":"media-handler","scopes":["service.write.mc","service.write.gc"],"ephemeral":'"\${STUB_AC_CREATED_EPHEMERAL:-true}"'}' ;;
+  "PUT /api/v1/admin/clients/${D4_CLIENT_UUID}")
+    bearer '${D4_ADMIN_TOKEN}'
+    [[ -z "\${STUB_AC_NARROW_CODE:-}" ]] || answer "\${STUB_AC_NARROW_CODE}" '{"error":"x"}'
+    [[ "\$body" == '{"scopes":["service.write.gc"]}' ]] || answer 400 '{"error":"bad_request"}'
+    answer 200 '{"id":"${D4_CLIENT_UUID}","client_id":"${D4_CLIENT_ID}","service_type":"media-handler","scopes":["service.write.gc"],"is_active":true}' ;;
+  "DELETE /api/v1/admin/clients/"*)
+    bearer '${D4_ADMIN_TOKEN}'
+    [[ -z "\${STUB_AC_REVOKE_CODE:-}" ]] || answer "\${STUB_AC_REVOKE_CODE}" '{"error":"x"}'
+    printf '%s\n' "\${path##*/}" >> "${MARK}/ac.revoked"
+    answer 200 '{"deleted":true}' ;;
+esac
+answer 404 '{"error":"not_found"}'
+STUB
+chmod +x "${D4_BIN}/kubectl" "${D4_BIN}/docker" "${D4_BIN}/podman" "${D4_BIN}/kind" "${D4_BIN}/sqlx" "${D4_BIN}/curl"
 # A stateful mh.sh stub (deploy.sh's DT_MH_SH seam) speaking the --json contract: K=6 slots,
 # baseline 2; the first <count> slots hold serving `baseline` MHs. Knobs:
 #   STUB_MH_INITIAL=<n>        baseline MHs before this deploy (default 0)
@@ -2135,6 +2190,9 @@ chmod +x "${D4_BIN}/kubectl" "${D4_BIN}/docker" "${D4_BIN}/podman" "${D4_BIN}/ki
 #   STUB_MH_BASELINE / STUB_MH_K  override B / K in `list`
 #   STUB_MH_REPLACED=<json>    upgrade's `replaced` value (default [] = a no-op upgrade)
 #   STUB_MH_EXTRA="<state>..." extra `manual`-owned slots after the baseline ones, in those states
+#   STUB_MH_EXTRA_AFTER="<n>:<state>..."  from the n-th `list` call on, those states replace STUB_MH_EXTRA
+#   STUB_MH_LIST_FAIL_CALLS="<n> <m>"     those `list` calls fail (mh.sh token kubectl-failed)
+# Slot <i>'s address is https://127.0.0.1:<4440 + i>, whatever its state.
 D4_MH="${D4_BIN}/mh.sh"
 cat > "$D4_MH" <<STUB
 #!/usr/bin/env bash
@@ -2149,11 +2207,17 @@ if [[ -n "\${STUB_MH_FAIL:-}" && "\${STUB_MH_FAIL%%:*}" == "\$verb" ]]; then
 fi
 case "\$verb" in
   list)
+    printf '.\n' >> "${MARK}/mh.list.calls"; ln="\$(grep -c . "${MARK}/mh.list.calls")"
+    for f in \${STUB_MH_LIST_FAIL_CALLS:-}; do
+      [[ "\$f" != "\$ln" ]] || { echo '{"ok":false,"reason":"kubectl-failed","detail":"stub"}'; exit 1; }
+    done
+    extra="\${STUB_MH_EXTRA:-}"
+    if [[ -n "\${STUB_MH_EXTRA_AFTER:-}" ]] && (( ln >= \${STUB_MH_EXTRA_AFTER%%:*} )); then extra="\${STUB_MH_EXTRA_AFTER#*:}"; fi
     jq -cn --argjson c "\$cnt" --argjson b "\${STUB_MH_BASELINE:-2}" --argjson k "\${STUB_MH_K:-6}" \
-      --arg x "\${STUB_MH_EXTRA:-}" \
+      --arg x "\$extra" \
       '(\$x | split(" ") | map(select(. != ""))) as \$ex |
        {ok:true, schema_version:1, template_revision:"r1", baseline:\$b,
-        slots:[range(0;\$k) as \$i | {slot:\$i,
+        slots:[range(0;\$k) as \$i | {slot:\$i, address:"https://127.0.0.1:\(4440 + \$i)",
                state:(if \$i < \$c then "serving" elif \$i - \$c < (\$ex | length) then \$ex[\$i - \$c] else "free" end),
                owner:(if \$i < \$c then "baseline" elif \$i - \$c < (\$ex | length) then "manual" else null end), stale:false}]}' ;;
   up) echo \$((cnt + 1)) > "${MARK}/mh.count"; echo '{"ok":true,"created":true}' ;;
@@ -2179,7 +2243,7 @@ d4() {
     [[ -z "${D4_KIND_CONFIG:-}" ]] || export DT_KIND_CONFIG="$D4_KIND_CONFIG"
     export PATH="${D4_PATH:-${D4_BIN}:${PATH}}" TMPDIR="$RWORK" DT_CLUSTER_NAME="${D4_CLUSTER:-d4cluster}" \
       DEVLOOP_MIN_DISK_GB="${D4_MIN_DISK_GB:-0}" DT_JOB_POLL_SECONDS=0 DT_MH_SETTLE_POLL_SECONDS=0 \
-      DT_MH_SETTLE_FRESH_SECONDS=0 DT_MH_SH="$D4_MH"
+      DT_MH_SH="$D4_MH"
     "$@" )
 }
 BUILT_TAG="sha-bbbbbbbbbbbbbbbb"
@@ -2531,129 +2595,251 @@ assert_rc "mh-pool-already-at-baseline-rc" 0 "$rc"
 assert_absent "mh-pool-already-at-baseline-no-up" "up --owner" "$(cat "${MARK}/mh.calls" 2>/dev/null)"
 # Positive control for the no-wait assertion below: upgrade WAS issued (and replaced nothing).
 assert_status "mh-pool-already-at-baseline-upgrade-issued" "upgrade --json" "$(cat "${MARK}/mh.calls" 2>/dev/null)"
-# A converge that removed NO MH never waits on GC (no /metrics read at all).
-assert_no_marker "mh-pool-noop-converge-no-gc-wait" "$MARK" "gc-metrics.calls"
-reset_marks
-# Shrink (drain one); both GC pods count the drained MH healthy for two polls, then forget it.
-out="$(STUB_JOBS="$JOBS_OK" STUB_MH_INITIAL=3 STUB_GC_HEALTHY_SEQ="3 3 3 2" dstep converge_mh_pool)"; rc=$?
+# A converge that removed NO MH asks AC and GC nothing (no Secret read, no HTTP request).
+assert_no_marker "mh-pool-noop-converge-no-gc-wait" "$MARK" "curl.calls"
+assert_no_marker "mh-pool-noop-converge-no-secret-read" "$MARK" "ran.admin-secret-read"
+# --- (D8c) A REMOVED MH must be unselectable in GC before deploy returns -----------------------
+# The wait asks GC's own `GET /api/v1/media-handlers/selectable` (never a metric) with a token
+# for a client it creates through AC's admin API and revokes when the wait ends.
+#
+# settle [VAR=value ...]: converge a pool that must drain one MH (3 serving, B=2: slot 2 goes)
+# with those stub knobs / harness overrides, into $out and $rc. Everything the run printed and
+# every argv / request body it produced is ALSO appended to the D8C_* files, for the
+# secret-discipline checks at the end of this block (reset_marks wipes the per-case records).
+D8C_OUT="${WORK}/d8c.outputs"; D8C_ARGV="${WORK}/d8c.argv"; D8C_BODIES="${WORK}/d8c.bodies"
+: > "$D8C_OUT"; : > "$D8C_ARGV"; : > "$D8C_BODIES"
+settle() {
+  reset_marks
+  out="$(for kv in "$@"; do export "${kv?}"; done; STUB_JOBS="$JOBS_OK" STUB_MH_INITIAL="${STUB_MH_INITIAL:-3}" dstep converge_mh_pool)"; rc=$?
+  printf '%s\n' "$out" >> "$D8C_OUT"
+  cat "${MARK}/curl.argv" "${MARK}/kubectl.calls" "${MARK}/mh.calls" >> "$D8C_ARGV" 2>/dev/null
+  cat "${MARK}/curl.bodies" >> "$D8C_BODIES" 2>/dev/null
+}
+gc_reads() { grep -c . "${MARK}/gc.reads" 2>/dev/null || echo 0; }
+# 0 iff the temporary client was revoked exactly once (the stub records every DELETEd id).
+revoked_once() { [[ "$(cat "${MARK}/ac.revoked" 2>/dev/null)" == "$D4_CLIENT_UUID" ]] && echo 0 || echo "1 (revoked: '$(tr '\n' ' ' < "${MARK}/ac.revoked" 2>/dev/null)')"; }
+# The addresses of the stub pool: the two that keep serving, and the drained slot's.
+D8C_SERVING="https://127.0.0.1:4440 https://127.0.0.1:4441"; D8C_REMOVED="https://127.0.0.1:4442"
+# Where deploy must find AC and GC: the host port the kind config publishes each Service's
+# `http` nodePort on — extracted INDEPENDENTLY here (overlay nodeport.yaml, then the kind config).
+host_url_of() {  # <service dir> <kind config>
+  local np hp la
+  np="$(awk '/- name: http/ {h = 1} h && /nodePort:/ {print $2; exit}' "${ROOT_DIR}/services/$1/nodeport.yaml")"
+  hp="$(grep -A3 -E "^ *- containerPort: ${np}\$" "$2" | sed -nE 's/^ *hostPort: *([0-9]+)$/\1/p')"
+  la="$(grep -A3 -E "^ *- containerPort: ${np}\$" "$2" | sed -nE 's/^ *listenAddress: *"([0-9.]+)"$/\1/p')"
+  printf 'http://%s:%s' "$la" "$hp"
+}
+D8C_AC="$(host_url_of ac-service "$STATIC_KIND_CONFIG")"; D8C_GC="$(host_url_of gc-service "$STATIC_KIND_CONFIG")"
+assert_rc "mh-removed-fixture-urls-extracted" 0 "$([[ "$D8C_AC" =~ ^http://127\.0\.0\.1:[0-9]+$ && "$D8C_GC" =~ ^http://127\.0\.0\.1:[0-9]+$ && "$D8C_AC" != "$D8C_GC" ]] && echo 0 || echo "1 (ac='${D8C_AC}' gc='${D8C_GC}')")"
+# One poll on the fake clock: B = 1s (deadline = first clock read + 1), bounded like every dstep.
+D8C_ONE_POLL=(STUB_GC_INTERVAL_MS=1000 STUB_GC_MULTIPLIER=1 "D4_PATH=${FAKE_CLOCK_PATH}" DSTEP_TIMEOUT=10)
+D8C_TOKEN_LINE="DEPLOY_FAILED REASON=mh-removed-still-selectable MH_TOKEN=- SLOT=- WORKLOADS=deployment/gc-service"
+
+# Shrink (drain one). GC lists the drained MH's address for two reads, then no longer: the wait
+# polls until it is gone, and the temporary client is revoked.
+settle "STUB_GC_LISTED_SEQ=${D8C_SERVING} ${D8C_REMOVED}|${D8C_SERVING} ${D8C_REMOVED}|${D8C_SERVING}"
 assert_rc "mh-pool-above-baseline-rc" 0 "$rc"
 assert_status "mh-pool-above-baseline-drains-highest" "drain 2 --owner baseline --json" "$(cat "${MARK}/mh.calls" 2>/dev/null)"
-# --- (D8c) A REMOVED MH must be unselectable in GC before deploy returns (until MH-3) ----------
-# reads <pod>: how many /metrics reads the wait made of that pod.
-reads() { grep -c . "${MARK}/gc-metrics.$1.calls" 2>/dev/null || echo 0; }
-# Bound = the stub pods' gauge (30) rounded up; default margin = 2 x GC's tick, read from its source.
-d8c_tick="$(grep -oE 'DEFAULT_CHECK_INTERVAL_SECONDS: u64 = [0-9]+;' "${REPO_ROOT}/crates/gc-service/src/tasks/generic_health_checker.rs" | grep -oE '= [0-9]+' | tr -d '= ')"
-assert_status "mh-removed-shrink-waits" "Waiting for GC to stop selecting the 1 removed MH(s) (registered live MHs: 2; at most 31s + $((2 * ${d8c_tick:-0}))s)" "$out"
-assert_status "mh-removed-shrink-settles" "GC no longer selects the removed MH(s)." "$out"
-assert_rc "mh-removed-shrink-polled-until-settled" 0 "$([[ "$(reads gc-service-a)" -eq 4 && "$(reads gc-service-b)" -eq 4 ]] && echo 0 || echo "1 (a=$(reads gc-service-a) b=$(reads gc-service-b))")"
-# Read through the apiserver proxy in the DERIVED namespace, live pods only (never the Terminating one).
-assert_status "mh-removed-reads-live-pod-via-proxy" "/api/v1/namespaces/dark-tower/pods/gc-service-b:8080/proxy/metrics" "$(cat "${MARK}/gc-metrics.calls" 2>/dev/null)"
-assert_absent "mh-removed-skips-terminating-pod" "gc-service-old" "$(cat "${MARK}/gc-metrics.calls" 2>/dev/null)"
-# T1 — per pod, NEVER summed: A settles at once, B still counts the dead row for two polls.
-reset_marks
-out="$(STUB_JOBS="$JOBS_OK" STUB_MH_INITIAL=3 STUB_GC_HEALTHY_SEQ_A="2" STUB_GC_HEALTHY_SEQ_B="3 3 3 2" dstep converge_mh_pool)"; rc=$?
-assert_rc "mh-removed-per-pod-rc" 0 "$rc"
-assert_rc "mh-removed-per-pod-waits-for-the-slow-pod" 0 "$([[ "$(reads gc-service-b)" -eq 4 ]] && echo 0 || echo "1 (b=$(reads gc-service-b))")"
-# Both pods exactly AT live (2 each) settle at the first eligible poll; a cross-pod sum (4 > 2) would not.
-reset_marks
-out="$(STUB_JOBS="$JOBS_OK" STUB_MH_INITIAL=3 STUB_GC_HEALTHY_SEQ="2" dstep converge_mh_pool)"; rc=$?
-assert_rc "mh-removed-at-live-not-summed-rc" 0 "$rc"
-# (2 reads per pod: the first-read baseline, then one poll whose counter is already +10.)
-assert_rc "mh-removed-at-live-not-summed-one-poll" 0 "$([[ "$(reads gc-service-a)" -eq 2 && "$(reads gc-service-b)" -eq 2 ]] && echo 0 || echo "1 (a=$(reads gc-service-a) b=$(reads gc-service-b))")"
-# T2 — the live set is `serving` ONLY: a starting and a draining slot are not registered live MHs.
-reset_marks
-out="$(STUB_JOBS="$JOBS_OK" STUB_MH_INITIAL=3 STUB_MH_EXTRA="starting draining" dstep converge_mh_pool)"; rc=$?
-assert_status "mh-removed-live-is-serving-only" "(registered live MHs: 2;" "$out"
-# A dead `healthy` row must not hide behind a just-registered `pending` replacement: healthy 2
-# + pending 1 > 2 registered live MHs keeps waiting until the dead row leaves (healthy 1).
-reset_marks
-out="$(STUB_JOBS="$JOBS_OK" STUB_MH_INITIAL=3 STUB_GC_PENDING=1 STUB_GC_HEALTHY_SEQ="2 2 2 1" dstep converge_mh_pool)"; rc=$?
-assert_rc "mh-removed-pending-counted-rc" 0 "$rc"
-assert_rc "mh-removed-pending-counted-waited" 0 "$([[ "$(reads gc-service-a)" -eq 4 ]] && echo 0 || echo "1 (a=$(reads gc-service-a))")"
+# B from the ConfigMap generation the gc-service Deployment references (stub: 3 x 10000 ms).
+assert_status "mh-removed-shrink-waits" "Waiting for GC to stop listing the 1 removed MH(s) as selectable (serving MH addresses: ${D8C_SERVING}; at most 30s)" "$out"
+assert_status "mh-removed-shrink-settles" "GC lists no removed MH as selectable." "$out"
+assert_rc "mh-removed-shrink-polled-until-settled" 0 "$([[ "$(gc_reads)" -eq 3 ]] && echo 0 || echo "1 (reads=$(gc_reads))")"
+assert_rc "mh-removed-shrink-client-revoked" 0 "$(revoked_once)"
+assert_status "mh-removed-shrink-revocation-logged" "Revoked the temporary AC client ${D4_CLIENT_UUID}." "$out"
+# Settles at the FIRST read when GC already lists only serving MHs (the normal case: the removed
+# MH reported DRAINING). The whole exchange, in order, at the derived addresses: admin token,
+# create, narrow, the client's token, ONE GC read, revoke.
+settle
+assert_rc "mh-removed-first-read-rc" 0 "$rc"
+want_calls="POST ${D8C_AC}/api/v1/auth/service/token
+POST ${D8C_AC}/api/v1/admin/clients
+PUT ${D8C_AC}/api/v1/admin/clients/${D4_CLIENT_UUID}
+POST ${D8C_AC}/api/v1/auth/service/token
+GET ${D8C_GC}/api/v1/media-handlers/selectable
+DELETE ${D8C_AC}/api/v1/admin/clients/${D4_CLIENT_UUID}"
+assert_rc "mh-removed-first-read-exact-exchange" 0 "$([[ "$(cat "${MARK}/curl.calls" 2>/dev/null)" == "$want_calls" ]] && echo 0 || echo "1 ($(tr '\n' ';' < "${MARK}/curl.calls" 2>/dev/null))")"
+# The client is an EPHEMERAL media-handler narrowed to exactly GC's fleet-read scope (the stub
+# refuses any other create/narrow body with a 400, which would fail the wait).
+assert_status "mh-removed-client-type" 'POST {"service_type":"media-handler","ephemeral":true}' "$(cat "${MARK}/curl.bodies" 2>/dev/null)"
+assert_status "mh-removed-client-narrowed" 'PUT {"scopes":["service.write.gc"]}' "$(cat "${MARK}/curl.bodies" 2>/dev/null)"
+assert_marker "mh-removed-secret-read-from-cluster" "$MARK" "ran.admin-secret-read"
+assert_status "mh-removed-secret-read-is-the-shared-reader" "-n dark-tower get secret ac-bootstrap-admin -o json" "$(cat "${MARK}/kubectl.calls" 2>/dev/null)"
+# No metric is read: not through the apiserver proxy, not anywhere.
+assert_absent "mh-removed-no-metrics-read" "/metrics" "$(cat "${MARK}/kubectl.calls" "${MARK}/curl.calls" 2>/dev/null)"
+# GC listing NOTHING is not a removed MH being listed (the predicate is about strays only).
+settle "STUB_GC_LISTED_SEQ="
+assert_rc "mh-removed-empty-list-settles" 0 "$rc"
+# The ceiling is B = multiplier x interval from the deployed ConfigMap, rounded UP to a second.
+settle STUB_GC_INTERVAL_MS=5000 STUB_GC_MULTIPLIER=7
+assert_status "mh-removed-bound-from-configmap" "at most 35s)" "$out"
+settle STUB_GC_INTERVAL_MS=1500 STUB_GC_MULTIPLIER=1
+assert_status "mh-removed-bound-rounded-up" "at most 2s)" "$out"
 # Upgrade that replaced an MH also waits (its old MH is the removed one).
-reset_marks
-out="$(STUB_JOBS="$JOBS_OK" STUB_MH_INITIAL=2 STUB_MH_REPLACED='[{"old":0,"new":2}]' dstep converge_mh_pool)"; rc=$?
+STUB_MH_INITIAL=2 settle 'STUB_MH_REPLACED=[{"old":0,"new":2}]'
 assert_rc "mh-removed-upgrade-rc" 0 "$rc"
-assert_status "mh-removed-upgrade-waits" "Waiting for GC to stop selecting the 1 removed MH(s)" "$out"
-assert_marker "mh-removed-upgrade-read-gc" "$MARK" "gc-metrics.calls"
-# T3 — the recompute control: a count that is <= live proves nothing until the pod's
-# count_available_mh success counter has advanced >= 2 past its first-read baseline. Positive
-# twin: advancing +2 settles (at the read that reaches it).
-reset_marks
-out="$(STUB_JOBS="$JOBS_OK" STUB_MH_INITIAL=3 STUB_GC_SUCCESS_SEQ="5 6 7" dstep converge_mh_pool)"; rc=$?
-assert_rc "mh-removed-recompute-plus2-settles-rc" 0 "$rc"
-assert_rc "mh-removed-recompute-plus2-settles-at-plus2" 0 "$([[ "$(reads gc-service-a)" -eq 3 ]] && echo 0 || echo "1 (a=$(reads gc-service-a))")"
-# A GC container restart mid-wait (the per-process counter drops BELOW its baseline) re-baselines
-# at 0: the new process recomputing twice settles it (never a false red until the deadline), and
-# not before — at success=1 it is still unrecomputed.
-reset_marks
-out="$(STUB_JOBS="$JOBS_OK" STUB_MH_INITIAL=3 STUB_GC_SUCCESS_SEQ="500 1 2" dstep converge_mh_pool)"; rc=$?
-assert_rc "mh-removed-gc-restart-rebaselined-rc" 0 "$rc"
-assert_rc "mh-removed-gc-restart-needs-two-recomputes" 0 "$([[ "$(reads gc-service-a)" -eq 3 ]] && echo 0 || echo "1 (a=$(reads gc-service-a))")"
-reset_marks
-# This one also ends at the deadline: on the fake clock (one poll).
-out="$(STUB_JOBS="$JOBS_OK" STUB_MH_INITIAL=3 STUB_GC_SUCCESS_SEQ="500 1" STUB_GC_STALENESS=0 DT_MH_SETTLE_MARGIN_SECONDS=0 \
-  D4_PATH="$FAKE_CLOCK_PATH" DSTEP_TIMEOUT=10 dstep converge_mh_pool)"; rc=$?
-assert_status "mh-removed-gc-restart-one-recompute-not-enough" "gc-service-a=unrecomputed(success=1,baseline=0" "$out"
-# Timeout: past B (from the GC pod's OWN gauge) + margin, a loud failure with its own token.
-# Every vacuous-pass shape is one: still counted; gauge absent; recompute never succeeded
-# (success 0, gauge 0 <= live); counter frozen; counter advanced only +1; dead healthy + pending.
-for c in 'still-counted|STUB_GC_HEALTHY_SEQ=3|gc-service-a=3(error=0)' \
-         'gauge-absent|STUB_GC_METRICS_ABSENT=1|gc-service-a=ABSENT' \
-         'never-recomputed|STUB_GC_SUCCESS_SEQ=0 STUB_GC_HEALTHY_SEQ=0|gc-service-a=unrecomputed(success=0' \
-         'counter-absent|STUB_GC_SUCCESS_ABSENT=1|gc-service-a=unrecomputed(success=ABSENT' \
-         'counter-frozen|STUB_GC_SUCCESS_SEQ=5 STUB_GC_ERRORS=4|gc-service-a=unrecomputed(success=5,baseline=5,error=4)' \
-         'counter-plus-one|STUB_GC_SUCCESS_SEQ="5 6"|gc-service-a=unrecomputed(success=6,baseline=5' \
-         'dead-healthy-plus-pending|STUB_GC_HEALTHY_SEQ=2 STUB_GC_PENDING=1|gc-service-a=3(error=0)'; do
-  IFS='|' read -r cname cenv cwant <<< "$c"
-  reset_marks
-  # cenv: the case's own stub knobs, as shell assignments (a value may hold spaces).
-  # On the fake clock (deadline = first read + 1s: exactly one poll); bounded like every dstep.
-  out="$(eval "export ${cenv}"; STUB_JOBS="$JOBS_OK" STUB_MH_INITIAL=3 STUB_GC_STALENESS=0 \
-    DT_MH_SETTLE_MARGIN_SECONDS=0 D4_PATH="$FAKE_CLOCK_PATH" DSTEP_TIMEOUT=10 dstep converge_mh_pool)"; rc=$?
-  line="DEPLOY_FAILED REASON=mh-removed-still-selectable MH_TOKEN=- SLOT=- WORKLOADS=deployment/gc-service"
+assert_status "mh-removed-upgrade-waits" "Waiting for GC to stop listing the 1 removed MH(s) as selectable" "$out"
+assert_marker "mh-removed-upgrade-asked-gc" "$MARK" "gc.reads"
+# The allowed set is the `serving` slots ONLY: an address held by a draining (or starting) slot
+# is not a serving MH's, so GC still listing it is a failure.
+settle "STUB_MH_EXTRA=starting draining" "STUB_GC_LISTED_SEQ=${D8C_SERVING} https://127.0.0.1:4443" "${D8C_ONE_POLL[@]}"
+assert_status "mh-removed-serving-only-set" "(serving MH addresses: ${D8C_SERVING}; at most 1s)" "$out"
+assert_status "mh-removed-draining-slot-address-is-a-stray" "it still lists https://127.0.0.1:4443, which no serving MH holds" "$out"
+
+# The pool is RE-READ on every poll, never judged against the converge's snapshot. Slot 2 is
+# `starting` when the wait begins (list calls 1-4 are the converge's, 5 the wait's first) and GC
+# already lists its address: a stray on the first poll, a serving MH's on the second (list call
+# 6 shows it serving) — the wait converges instead of failing at B.
+settle "STUB_MH_EXTRA=starting" "STUB_MH_EXTRA_AFTER=6:serving" "STUB_GC_LISTED_SEQ=${D8C_SERVING} ${D8C_REMOVED}"
+assert_rc "mh-removed-late-serving-converges-rc" 0 "$rc"
+assert_status "mh-removed-late-serving-not-in-first-set" "(serving MH addresses: ${D8C_SERVING}; at most 30s)" "$out"
+assert_rc "mh-removed-late-serving-second-poll" 0 "$([[ "$(gc_reads)" -eq 2 && "$(grep -c . "${MARK}/mh.list.calls")" -eq 6 ]] && echo 0 || echo "1 (gc=$(gc_reads) list=$(grep -c . "${MARK}/mh.list.calls" 2>/dev/null))")"
+assert_rc "mh-removed-late-serving-client-revoked" 0 "$(revoked_once)"
+# A failed pool re-read mid-wait proves nothing yet: retried, and a list that answers again
+# settles the wait...
+settle "STUB_MH_EXTRA=starting" "STUB_MH_EXTRA_AFTER=7:serving" STUB_MH_LIST_FAIL_CALLS=6 "STUB_GC_LISTED_SEQ=${D8C_SERVING} ${D8C_REMOVED}"
+assert_rc "mh-removed-list-blip-retried-rc" 0 "$rc"
+assert_rc "mh-removed-list-blip-one-line-free" 0 "$(grep -c '^DEPLOY_FAILED' <<< "$out")"
+# ...while one that never does is the token at the ceiling, naming the list (B = 2s on the fake
+# clock: two polls), and the client is revoked. The wait's FIRST list read failing fails at once.
+settle "STUB_MH_LIST_FAIL_CALLS=6 7 8" "STUB_GC_LISTED_SEQ=${D8C_SERVING} ${D8C_REMOVED}" STUB_GC_INTERVAL_MS=1000 STUB_GC_MULTIPLIER=2 "D4_PATH=${FAKE_CLOCK_PATH}" DSTEP_TIMEOUT=10
+assert_status "mh-removed-list-gone-mid-wait-token" "$D8C_TOKEN_LINE" "$out"
+assert_rc "mh-removed-list-gone-mid-wait-one-line" 1 "$(grep -c '^DEPLOY_FAILED' <<< "$out")"
+assert_status "mh-removed-list-gone-mid-wait-cause" "the pool could not be re-read (mh.sh list failed (exit 1, reason 'kubectl-failed'))" "$out"
+assert_rc "mh-removed-list-gone-mid-wait-client-revoked" 0 "$(revoked_once)"
+settle STUB_MH_LIST_FAIL_CALLS=5
+assert_status "mh-removed-first-list-unreadable-token" "$D8C_TOKEN_LINE" "$out"
+assert_status "mh-removed-first-list-unreadable-cause" "mh.sh list failed (exit 1, reason 'kubectl-failed'); cannot tell a serving MH from a removed one." "$out"
+assert_absent "mh-removed-first-list-unreadable-no-wait" "Waiting for GC to stop listing" "$out"
+assert_rc "mh-removed-first-list-unreadable-client-revoked" 0 "$(revoked_once)"
+
+# Still listed at the ceiling: a loud failure with its own token, naming the address. On the
+# fake clock (one poll). The client is revoked on this path too.
+settle "STUB_GC_LISTED_SEQ=${D8C_SERVING} ${D8C_REMOVED}" "${D8C_ONE_POLL[@]}"
+assert_rc "mh-removed-still-listed-rc" 1 "$([[ "$rc" -ne 0 ]] && echo 1 || echo 0)"
+assert_status "mh-removed-still-listed-token" "$D8C_TOKEN_LINE" "$out"
+assert_rc "mh-removed-still-listed-one-line" 1 "$(grep -c '^DEPLOY_FAILED' <<< "$out")"
+assert_status "mh-removed-still-listed-bound-named" "After B (1s = GC_MH_STALENESS_MULTIPLIER x GC_MH_LOAD_REPORT_INTERVAL_MS, rounded up)" "$out"
+assert_status "mh-removed-still-listed-address-named" "it still lists ${D8C_REMOVED}, which no serving MH holds" "$out"
+assert_rc "mh-removed-still-listed-fake-clock-one-poll" 0 "$([[ "$(gc_reads)" -eq 1 && -s "${MARK}/fake-clock" ]] && echo 0 || echo "1 (reads=$(gc_reads))")"
+assert_rc "mh-removed-still-listed-client-revoked" 0 "$(revoked_once)"
+relayed="$(grep -m1 -oE "DEPLOY_FAILED ${L7_RE}" <<< "$out" || true)"
+assert_rc "mh-removed-still-listed-layer7-relays-whole-line" 0 "$([[ "$relayed" == "$D8C_TOKEN_LINE" ]] && echo 0 || echo "1 (relayed='${relayed}')")"
+
+# Every way the question cannot be ASKED is the same token, AT ONCE, with a specific cause — and
+# whatever client exists by then is revoked. Columns: name | stub knob | cause | client state
+# (none = never created, so nothing to revoke; revoked = created and revoked).
+for c in 'secret-absent|STUB_ADMIN_SECRET=absent|Could not read AC'"'"'s bootstrap admin credential from Secret dark-tower/ac-bootstrap-admin (keys AC_BOOTSTRAP_ADMIN_CLIENT_ID, AC_BOOTSTRAP_ADMIN_CLIENT_SECRET): Error from server (NotFound)|none' \
+         'secret-key-missing|STUB_ADMIN_SECRET=no-secret|no value under key AC_BOOTSTRAP_ADMIN_CLIENT_SECRET|none' \
+         'ac-unreachable|STUB_AC_DOWN=1|Could not get an admin token from AC with the bootstrap admin credential of Secret dark-tower/ac-bootstrap-admin: POST /api/v1/auth/service/token: no HTTP response from '"${D8C_AC}"' (curl exit 7|none' \
+         'ac-rejects-admin|STUB_AC_ADMIN_TOKEN_CODE=401|POST /api/v1/auth/service/token: HTTP 401 from '"${D8C_AC}"'|none' \
+         'create-refused|STUB_AC_CREATE_CODE=500|Could not create the temporary ephemeral media-handler client (scopes ["service.write.gc"]) the selectable-list read needs: POST /api/v1/admin/clients: HTTP 500|none' \
+         'not-marked-ephemeral|STUB_AC_CREATED_EPHEMERAL=false|but the client is not marked ephemeral (asked for "ephemeral": true) (the client it had created, '"${D4_CLIENT_UUID}"', was revoked)|revoked' \
+         'narrow-refused|STUB_AC_NARROW_CODE=403|PUT /api/v1/admin/clients/'"${D4_CLIENT_UUID}"': HTTP 403 from '"${D8C_AC}"' (expected 200) (the client it had created, '"${D4_CLIENT_UUID}"', was revoked)|revoked' \
+         'client-token-refused|STUB_AC_CLIENT_TOKEN_CODE=401|Could not get a token for the temporary client '"${D4_CLIENT_UUID}"': POST /api/v1/auth/service/token: HTTP 401|revoked' \
+         'gc-unreachable|STUB_GC_DOWN=1|Could not read GC'"'"'s selectable MH list; cannot prove the removed MH is unselectable: GET /api/v1/media-handlers/selectable: no HTTP response from '"${D8C_GC}"' (curl exit 7|revoked' \
+         'gc-refuses-token|STUB_GC_CODE=403|GET /api/v1/media-handlers/selectable: HTTP 403 from '"${D8C_GC}"'|revoked' \
+         'gc-malformed-body|STUB_GC_BODY={"handlers":[{"handlerId":"x"}]}|HTTP 200 from '"${D8C_GC}"', but the body is not {"handlers": [{"webtransportEndpoint": ...}]}|revoked' \
+         'gc-not-the-list|STUB_GC_BODY=[]|but the body is not {"handlers": [{"webtransportEndpoint": ...}]}|revoked' \
+         'bound-unset|STUB_GC_BOUND_UNSET=1|gc_mh_staleness_bound_seconds: dark-tower/deployment/gc-service does not set GC_MH_LOAD_REPORT_INTERVAL_MS from a value or a ConfigMap key|none' \
+         'bound-not-a-number|STUB_GC_MULTIPLIER=three|GC_MH_STALENESS_MULTIPLIER of dark-tower/deployment/gc-service is '"'"'three'"'"', not a positive integer|none'; do
+  IFS='|' read -r cname cenv cwant cclient <<< "$c"
+  settle "$cenv"
   assert_rc "mh-removed-${cname}-rc" 1 "$([[ "$rc" -ne 0 ]] && echo 1 || echo 0)"
-  assert_status "mh-removed-${cname}-token" "$line" "$out"
+  assert_status "mh-removed-${cname}-token" "$D8C_TOKEN_LINE" "$out"
   assert_rc "mh-removed-${cname}-one-line" 1 "$(grep -c '^DEPLOY_FAILED' <<< "$out")"
-  assert_status "mh-removed-${cname}-bound-from-gauge" "After B (1s, rounded up) + 0s" "$out"
-  # Positive control on the fake clock: the baseline read + ONE poll per pod, so the stub
-  # clock (read through PATH) is what ended the wait.
-  assert_rc "mh-removed-${cname}-fake-clock-one-poll" 0 "$([[ "$(reads gc-service-a)" -eq 2 && "$(reads gc-service-b)" -eq 2 && -s "${MARK}/fake-clock" ]] && echo 0 || echo "1 (a=$(reads gc-service-a) b=$(reads gc-service-b))")"
-  assert_status "mh-removed-${cname}-named" "$cwant" "$out"
-  relayed="$(grep -m1 -oE "DEPLOY_FAILED ${L7_RE}" <<< "$out" || true)"
-  assert_rc "mh-removed-${cname}-layer7-relays-whole-line" 0 "$([[ "$relayed" == "$line" ]] && echo 0 || echo "1 (relayed='${relayed}')")"
+  assert_status "mh-removed-${cname}-cause" "$cwant" "$out"
+  if [[ "$cclient" == revoked ]]; then
+    assert_rc "mh-removed-${cname}-client-revoked" 0 "$(revoked_once)"
+  else
+    assert_no_marker "mh-removed-${cname}-no-client-created" "$MARK" "ac.created"
+    assert_no_marker "mh-removed-${cname}-nothing-revoked" "$MARK" "ac.revoked"
+  fi
 done
-# F5: the timeout line names the frozen-gauge series to check.
-assert_status "mh-removed-timeout-names-error-series" 'gc_db_queries_total{operation="count_available_mh",status="error"}' "$out"
+# A cause that precedes the wait never prints the wait's banner.
+settle STUB_ADMIN_SECRET=absent
+assert_absent "mh-removed-secret-absent-no-wait" "Waiting for GC to stop listing" "$out"
+assert_no_marker "mh-removed-secret-absent-no-http" "$MARK" "curl.calls"
+# A GC read that fails AFTER the first proves nothing yet: it is retried, and a GC that answers
+# again settles the wait...
+settle "STUB_GC_LISTED_SEQ=${D8C_SERVING} ${D8C_REMOVED}|x|${D8C_SERVING}" STUB_GC_FAIL_READS=2
+assert_rc "mh-removed-gc-blip-retried-rc" 0 "$rc"
+assert_rc "mh-removed-gc-blip-retried-reads" 0 "$([[ "$(gc_reads)" -eq 3 ]] && echo 0 || echo "1 (reads=$(gc_reads))")"
+# ...while one that never does is the token at the ceiling, naming the last fault (B = 2s on the
+# fake clock: two polls).
+settle "STUB_GC_LISTED_SEQ=${D8C_SERVING} ${D8C_REMOVED}" "STUB_GC_FAIL_READS=2 3" STUB_GC_INTERVAL_MS=1000 STUB_GC_MULTIPLIER=2 "D4_PATH=${FAKE_CLOCK_PATH}" DSTEP_TIMEOUT=10
+assert_status "mh-removed-gc-gone-mid-wait-token" "$D8C_TOKEN_LINE" "$out"
+assert_status "mh-removed-gc-gone-mid-wait-cause" "the last read failed (GET /api/v1/media-handlers/selectable: no HTTP response" "$out"
+assert_rc "mh-removed-gc-gone-mid-wait-client-revoked" 0 "$(revoked_once)"
 # An apiserver that dies mid-wait is the ENVIRONMENT (operator lane), never the settle token:
-# the metrics read fails AND the readyz probe fails.
-reset_marks
-out="$(STUB_JOBS="$JOBS_OK" STUB_MH_INITIAL=3 STUB_GC_METRICS_FAIL=1 STUB_READYZ_FAIL=1 dstep converge_mh_pool)"; rc=$?
+# GC cannot be read AND the readyz probe fails.
+settle STUB_GC_DOWN=1 STUB_READYZ_FAIL=1
 assert_status "mh-removed-env-down-classified" "DEPLOY_FAILED REASON=apiserver-unreachable MH_TOKEN=- SLOT=- WORKLOADS=deployment/gc-service" "$out"
 assert_rc "mh-removed-env-down-one-line" 1 "$(grep -c '^DEPLOY_FAILED' <<< "$out")"
 assert_absent "mh-removed-env-down-not-the-settle-token" "REASON=mh-removed-still-selectable" "$out"
 assert_marker "mh-removed-env-down-probed" "$MARK" "ran.readyz"
-# The same unreadable /metrics with the apiserver UP is the settle token, at once (no wait).
+# The wait PASSED but its client could not be revoked: the step fails (a leftover active
+# credential is not a clean deploy), loudly, naming the client — and NOT as the settle token.
+settle STUB_AC_REVOKE_CODE=500
+assert_rc "mh-removed-revoke-failed-rc" 1 "$([[ "$rc" -ne 0 ]] && echo 1 || echo 0)"
+assert_status "mh-removed-revoke-failed-the-wait-had-passed" "GC lists no removed MH as selectable." "$out"
+assert_status "mh-removed-revoke-failed-named" "Could not revoke the temporary AC client ${D4_CLIENT_UUID} created for the removed-MH wait: DELETE /api/v1/admin/clients/${D4_CLIENT_UUID}: HTTP 500" "$out"
+assert_status "mh-removed-revoke-failed-step-line" "DEPLOY_FAILED REASON=step-failed STEP=converge_mh_pool WORKLOADS=-" "$out"
+assert_absent "mh-removed-revoke-failed-not-the-settle-token" "REASON=mh-removed-still-selectable" "$out"
+assert_rc "mh-removed-revoke-failed-tried-once" 1 "$(grep -c '^DELETE ' "${MARK}/curl.calls" 2>/dev/null)"
+# A script that DIES inside an open wait still revokes its client: main's EXIT trap closes it.
 reset_marks
-out="$(STUB_JOBS="$JOBS_OK" STUB_MH_INITIAL=3 STUB_GC_METRICS_FAIL=1 dstep converge_mh_pool)"; rc=$?
-assert_status "mh-removed-metrics-unreadable-token" "DEPLOY_FAILED REASON=mh-removed-still-selectable MH_TOKEN=- SLOT=- WORKLOADS=deployment/gc-service" "$out"
-assert_status "mh-removed-metrics-unreadable-named" "Could not read /metrics of GC pod dark-tower/gc-service-a" "$out"
-assert_absent "mh-removed-metrics-unreadable-no-wait" "Waiting for GC to stop selecting" "$out"
+out="$(d4 src_run -t 30 "$DEPLOY" 'trap __deploy_exit_trap EXIT; MH_SETTLE_AC_URL="${ARGS[0]}"; MH_SETTLE_ADMIN_TOKEN="${ARGS[1]}"; MH_SETTLE_CLIENT_UUID="${ARGS[2]}"; DEPLOY_STEP=converge_mh_pool; exit 3' \
+  "$D8C_AC" "$D4_ADMIN_TOKEN" "$D4_CLIENT_UUID" 2>&1)"; rc=$?
+assert_rc "mh-removed-exit-trap-keeps-the-failure" 3 "$rc"
+assert_rc "mh-removed-exit-trap-revokes-open-client" 0 "$(revoked_once)"
+# ...and with no wait open the trap asks AC nothing.
+reset_marks
+out="$(d4 src_run -t 30 "$DEPLOY" 'trap __deploy_exit_trap EXIT; DEPLOY_STEP=x; exit 3' 2>&1)"; rc=$?
+assert_no_marker "mh-removed-exit-trap-idle-no-http" "$MARK" "curl.calls"
+
+# SECRET DISCIPLINE, over EVERY case above: neither secret and neither token appears in anything
+# deploy printed, nor in the argv of any command it ran (curl, kubectl, mh.sh). Positive
+# controls: both secrets DID travel (on curl's stdin), and the output/argv records are non-empty.
+assert_status "mh-removed-admin-secret-sent-on-stdin" "\"client_secret\":\"${D4_ADMIN_SECRET}\"" "$(cat "$D8C_BODIES")"
+assert_status "mh-removed-client-secret-sent-on-stdin" "\"client_secret\":\"${D4_CLIENT_SECRET}\"" "$(cat "$D8C_BODIES")"
+assert_status "mh-removed-outputs-recorded" "$D8C_TOKEN_LINE" "$(cat "$D8C_OUT")"
+assert_status "mh-removed-argv-recorded" "/api/v1/media-handlers/selectable" "$(cat "$D8C_ARGV")"
+for sec in admin-secret:"$D4_ADMIN_SECRET" client-secret:"$D4_CLIENT_SECRET" admin-token:"$D4_ADMIN_TOKEN" gc-token:"$D4_GC_TOKEN"; do
+  assert_absent "mh-removed-${sec%%:*}-never-printed" "${sec#*:}" "$(cat "$D8C_OUT")"
+  assert_absent "mh-removed-${sec%%:*}-never-in-an-argv" "${sec#*:}" "$(cat "$D8C_ARGV")"
+done
+# The reader leaves no temp file behind (its stderr capture is removed on every path).
+assert_rc "mh-removed-no-temp-file-left" 1 "$(compgen -G "${RWORK}/dt-ac-admin.*" >/dev/null && echo 0 || echo 1)"
+
+# DRIFT: deploy.sh names GC's route and the scope GC requires on it; both have their home in
+# gc-service. Read each from its source (non-vacuous) and compare with what deploy.sh uses.
+gc_scope_src="$(sed -nE 's/^pub\(crate\) const REQUIRED_SCOPE: &str = "([^"]+)";$/\1/p' "${REPO_ROOT}/crates/gc-service/src/grpc/auth_layer.rs")"
+gc_route_src="$(sed -nE 's|^ *"(/api/v1/media-handlers/selectable)",$|\1|p' "${REPO_ROOT}/crates/gc-service/src/routes/mod.rs")"
+deploy_scopes="$(src_run "$DEPLOY" 'printf %s "$MH_SETTLE_SCOPES"')"
+deploy_route="$(src_run "$DEPLOY" 'printf %s "$GC_SELECTABLE_PATH"')"
+assert_rc "mh-removed-gc-scope-extracted" 0 "$([[ "$gc_scope_src" =~ ^[a-z.]+$ ]] && echo 0 || echo "1 ('${gc_scope_src}')")"
+assert_rc "mh-removed-gc-route-extracted" 0 "$([[ "$(grep -c . <<< "$gc_route_src")" -eq 1 && "$gc_route_src" == /api/* ]] && echo 0 || echo "1 ('${gc_route_src}')")"
+assert_rc "mh-removed-scope-is-gcs-required-scope" 0 "$([[ -n "$gc_scope_src" && "$deploy_scopes" == "[\"${gc_scope_src}\"]" ]] && echo 0 || echo "1 (deploy='${deploy_scopes}' gc='${gc_scope_src}')")"
+assert_rc "mh-removed-route-is-gcs-route" 0 "$([[ -n "$gc_route_src" && "$deploy_route" == "$gc_route_src" ]] && echo 0 || echo "1 (deploy='${deploy_route}' gc='${gc_route_src}')")"
+
 # upgrade OK without its contract `replaced` array: cannot tell whether it removed an MH.
 reset_marks
 out="$(STUB_JOBS="$JOBS_OK" STUB_MH_INITIAL=2 STUB_MH_REPLACED=null dstep converge_mh_pool)"; rc=$?
 assert_status "mh-removed-upgrade-no-replaced-array" "DEPLOY_FAILED REASON=mh-pool-failed MH_TOKEN=- SLOT=- WORKLOADS=-" "$out"
 assert_status "mh-removed-upgrade-no-replaced-array-says-so" "without a 'replaced' array" "$out"
-# The tick margin is read from GC's source constant (its one home), never retyped: an
-# independent extraction agrees, and a missing declaration fails loudly.
-tick_src="${REPO_ROOT}/crates/gc-service/src/tasks/generic_health_checker.rs"
-tick_ref="$(grep -oE 'DEFAULT_CHECK_INTERVAL_SECONDS: u64 = [0-9]+;' "$tick_src" | grep -oE '= [0-9]+' | tr -d '= ')"
-tick_sh="$(src_run "$DEPLOY" 'gc_health_tick_seconds')"
-assert_rc "gc-health-tick-from-source" 0 "$([[ -n "$tick_ref" && "$tick_sh" == "$tick_ref" ]] && echo 0 || echo "1 (sh='${tick_sh}' src='${tick_ref}')")"
-sed 's/DEFAULT_CHECK_INTERVAL_SECONDS/RENAMED_INTERVAL/' "$tick_src" > "${WORK}/tick-renamed.rs"
-out="$(src_run "$DEPLOY" 'GC_HEALTH_TICK_SRC="${ARGS[0]}"; gc_health_tick_seconds' "${WORK}/tick-renamed.rs" 2>&1)"; rc=$?
-assert_rc "gc-health-tick-missing-fails" 1 "$rc"
-assert_status "gc-health-tick-missing-named" "no 'pub const DEFAULT_CHECK_INTERVAL_SECONDS" "$out"
+
+# service_host_url DERIVES the address (render nodePort -> kind-config host mapping): a devloop
+# cluster's config moves it to the gateway, and a config that does not publish the node port is
+# a loud failure, never a guessed localhost.
+out="$(D4_GATEWAY=10.1.2.3 D4_KIND_CONFIG="$GW_KIND_CONFIG" dstep service_host_url localhost/ac-service)"
+assert_rc "service-host-url-follows-the-kind-config" 0 "$([[ "$out" == "$(host_url_of ac-service "$GW_KIND_CONFIG")" && "$out" == http://10.1.2.3:* ]] && echo 0 || echo "1 (${out})")"
+sed -E '/^ *- containerPort: 30082$/,/protocol:/d' "$STATIC_KIND_CONFIG" > "${RWORK}/kind-config.no-ac.yaml"
+out="$(D4_KIND_CONFIG="${RWORK}/kind-config.no-ac.yaml" dstep service_host_url localhost/ac-service)"; rc=$?
+assert_rc "service-host-url-unpublished-fails" 1 "$([[ "$rc" -ne 0 ]] && echo 1 || echo 0)"
+assert_status "service-host-url-unpublished-named" "does not publish node port 30082 (localhost/ac-service)" "$out"
+out="$(dstep service_host_url localhost/mc-service)"; rc=$?
+assert_status "service-host-url-no-http-nodeport-named" "expected exactly one NodePort Service with an 'http' port selecting the localhost/mc-service workload" "$out"
+
 for c in "upgrade:mh-rollout-failed|mh-rollout-failed|3" "up:not-available-timeout|mh-rollout-failed|3" \
          "up:mh-no-free-slot|mh-no-free-slot|3" "upgrade:mh-pool-busy|mh-pool-failed|3" \
          "upgrade:kubectl-failed|mh-pool-failed|3" "list:no-template|mh-pool-failed|3" \
@@ -2802,6 +2988,22 @@ out="$(D4_PATH="${NOTO_BIN}" dep)"; rc=$?
 assert_status "deploy-no-timeout-prerequisite-missing" "DEPLOY_FAILED REASON=prerequisite-missing WORKLOADS=-" "$out"
 assert_status "deploy-no-timeout-names-it" "timeout is not installed" "$out"
 assert_absent "deploy-no-timeout-never-runtime-unreachable" "runtime-unreachable" "$out"
+# No `curl`: deploy asks AC and GC over HTTP after a converge that removed an MH — a named
+# prerequisite checked at the START of a deploy (deploy_check_prerequisites, main's second
+# step), not discovered after the build. Positive control: with curl, the same step passes.
+NOCURL_BIN="${WORK}/d4bin-nocurl"; rm -rf "$NOCURL_BIN"; mkdir -p "$NOCURL_BIN"
+cp "${D4_BIN}/kubectl" "${D4_BIN}/kind" "${D4_BIN}/sqlx" "${D4_BIN}/podman" "$NOCURL_BIN/"
+for t in bash awk grep sed sort mktemp cat cut head tail tr sha256sum date dirname basename rm cp mv env realpath wc sleep tee uname ls mkdir chmod jq timeout; do
+  ln -sf "$(command -v "$t")" "$NOCURL_BIN/$t"
+done
+reset_marks
+out="$(D4_PATH="${NOCURL_BIN}" dstep deploy_check_prerequisites)"; rc=$?
+assert_rc "deploy-no-curl-rc" 1 "$([[ "$rc" -ne 0 ]] && echo 1 || echo 0)"
+assert_status "deploy-no-curl-prerequisite-missing" "DEPLOY_FAILED REASON=prerequisite-missing WORKLOADS=-" "$out"
+assert_status "deploy-no-curl-names-it" "curl is not installed" "$out"
+assert_rc "deploy-no-curl-one-line" 1 "$(grep -c '^DEPLOY_FAILED' <<< "$out")"
+out="$(D4_PATH="${NOCURL_BIN}:${D4_BIN}" dstep deploy_check_prerequisites)"; rc=$?
+assert_rc "deploy-with-curl-prerequisites-pass" 0 "$rc"
 out="$(PATH="${NOTO_BIN}" src_run "$LIB_COMMON" 'classify_env_failure apiserver' 2>&1)"
 assert_rc "classify-no-timeout-names-prerequisite" 0 "$([[ "$out" == prerequisite-missing ]] && echo 0 || echo "1 (${out})")"
 out="$(PATH="${NOTO_BIN}:$(dirname "$(command -v timeout)")" src_run "$LIB_COMMON" 'classify_env_failure apiserver' 2>&1)"

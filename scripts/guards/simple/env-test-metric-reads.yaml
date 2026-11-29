@@ -1,18 +1,32 @@
-# Env-Test Counter Reads — allow-list (crates/env-tests/README.md §Counter rule)
+# Env-Test Metric Reads — allow-list (crates/env-tests/README.md §Metric-value rule)
 #
-# Consumed by `dt-guard env-test-counter-reads`
-# (crates/dt-guard/src/env_test_counter_reads.rs), invoked by the wrapper
+# Consumed by `dt-guard env-test-metric-reads`
+# (crates/dt-guard/src/env_test_metric_reads.rs), invoked by the wrapper
 # beside this file. Typed `serde` deserialization with `deny_unknown_fields`,
 # so an unknown or misspelled key is a hard failure rather than a silently
 # ignored line.
 #
 # THE RULE
 #   A Layer-7 test (crates/env-tests, packages/web-app/e2e) must not WAIT on or
-#   ASSERT the value of a Prometheus counter: a counter is shared by every
-#   concurrently running test, so the test would pass or fail on another
-#   test's traffic. The guard flags every string literal that is a
-#   query-shaped reference to a counter. Each one must be listed here, and
-#   only these uses may be listed:
+#   ASSERT the value of a shared Prometheus series. A counter is moved by
+#   every concurrently running test; a STATE gauge (occupancy, registered
+#   meetings, healthy handlers, `up`) is moved by them just the same. Either
+#   way the test would pass or fail on another test's traffic. The guard flags
+#   every string literal that is a query-shaped reference to a series (a
+#   counter by shape; any other series by the project prefixes `ac_`, `gc_`,
+#   `mc_`, `mh_`, `dt_client_`, plus `up`).
+#
+#   CONFIG GAUGES ARE NOT LISTED HERE. A config gauge is a process publishing
+#   its own deployed setting, set once at startup; its VALUE may be read
+#   (compared with the deployed ConfigMap, or used as the bound of a wait).
+#   Which gauges those are is stated in ONE place, the metric catalog
+#   (docs/observability/metrics/*.md): a series whose `- **Type**:` line
+#   starts with `Gauge (config`. The guard derives the set from there and
+#   permits those series everywhere, with no entry. An entry with
+#   `kind: config` is refused.
+#
+#   Every other flagged series must be listed here, and only these uses may
+#   be listed:
 #
 #     presence  the test checks that the series EXISTS (with its labels) —
 #               never its value, never a change in it.
@@ -20,9 +34,11 @@
 #               hygiene, alert-rule selector resolution, a series the test
 #               itself posts) — no value is read through it.
 #
-#   A counter whose value a test waits on or asserts is NOT listed here. It is
-#   fixed: assert what the test's own clients and probes observe, and leave
-#   "the event is counted" to the owning service's in-process tests.
+#   A counter or state gauge whose value a test waits on or asserts is NOT
+#   listed here. It is fixed: assert what the test's own clients and probes
+#   observe (GC's selectable-handlers API, MH's `GetMeetingRegistration`, the
+#   test's own connections), and leave "the event is counted" and "the gauge
+#   tracks it" to the owning service's in-process tests.
 #
 # SCHEMA
 #   allowed: a list of
@@ -30,13 +46,14 @@
 #     series:  the exact series name the guard reports, or "*" for every hit
 #              in a file that is a catalog as a whole (kind must be catalog).
 #              Prefer the exact name in a test file: "*" also covers the next
-#              counter someone adds there.
+#              series someone adds there.
 #     kind:    presence | catalog
 #     reason:  mandatory, non-empty: why this is not a value read.
 #
 # THIS LIST CANNOT ROT
 #   An entry whose file is gone, or whose file no longer has a hit it covers,
-#   FAILS the guard (`stale_allow_entry`). Remove the entry with the code.
+#   FAILS the guard (`stale_allow_entry`). Remove the entry with the code. An
+#   entry for a catalogued config gauge covers nothing either.
 
 allowed:
   # --- Catalog modules: names and PromQL shapes, no Prometheus value read ----
@@ -70,7 +87,7 @@ allowed:
       compared set-equal to the names in the rule Prometheus LOADED (rule
       configuration, not a series read).
 
-  # --- Test files: exact series only -----------------------------------------
+  # --- Test files, counters: exact series only -------------------------------
   - file: crates/env-tests/tests/10_auth_smoke.rs
     series: http_requests_total
     kind: presence
@@ -118,8 +135,9 @@ allowed:
     kind: presence
     reason: >-
       The zero-init proof: a label combination no production path can create
-      must EXIST on every live MC pod (series count equals live-pod count).
-      Its value is not read.
+      must EXIST on every live MC pod (pinned per pod IP; the pod set comes
+      from the API server, and the predicate is `|_| true`). Its value is not
+      read.
   - file: crates/env-tests/tests/31_gc_telemetry.rs
     series: dt_client_media_frames_accepted_total
     kind: catalog
@@ -150,3 +168,77 @@ allowed:
     reason: >-
       Zero-initialised per media kind at MC boot; required present with its
       kind labels so the label-domain check has input. Labels only.
+
+  # --- Test files, gauges and `up`: presence only -----------------------------
+  - file: crates/env-tests/tests/28_mh_egress_admission.rs
+    series: mh_media_stream_admission_rejection_ratio
+    kind: presence
+    reason: >-
+      Every live MH pod must PUBLISH the ratio (`gauge_by_pods` fails on an
+      absent series, and the result is discarded). Its value is derived from
+      process-wide admission counters and is not read.
+  - file: crates/env-tests/tests/29_mh_meeting_teardown.rs
+    series: mh_media_registered_meetings
+    kind: presence
+    reason: >-
+      An occupancy gauge other suites move: required to EXIST on the pinned
+      pod (the predicate is `|_| true`). That the test's own meeting is held
+      or released is asserted from MH's own replies.
+  - file: crates/env-tests/tests/29_mh_meeting_teardown.rs
+    series: mh_media_egress_edges
+    kind: presence
+    reason: >-
+      An occupancy gauge other suites move: required to EXIST on the pinned
+      pod (the predicate is `|_| true`); the test registers no edges and reads
+      no value.
+  - file: crates/env-tests/tests/30_observability.rs
+    series: up
+    kind: presence
+    reason: >-
+      `up{job=~...}` is fetched for the `job` LABELS of the series returned:
+      every expected service has a scrape target at all. No sample value is
+      read (a target that is down still has its series).
+  - file: crates/env-tests/src/fixtures/client_probe.rs
+    series: dt_client_media_send_queue_depth
+    kind: presence
+    reason: >-
+      The probe series a test POSTS itself (at value 0) through GC with a
+      per-run `client_version` marker, then waits for that marked series to be
+      returned and reads its LABELS (tests 31 and 32). No other test can
+      write the marker, and the sample value is not read.
+  - file: crates/env-tests/tests/33_alert_rules_loaded.rs
+    series: gc_mh_available
+    kind: presence
+    reason: >-
+      A series NAME matched to classify an alert selector as present-after-
+      first-tick; the probe built from the selector is `count(...)` non-empty.
+      The healthy count is never read.
+  - file: crates/env-tests/tests/35_mc_server_mute_teardown.rs
+    series: mh_media_registered_meetings
+    kind: presence
+    reason: >-
+      Required to be published by two instances before the test starts
+      (`gauge_by_instance_present`, result discarded). That the test's own
+      meeting was released is asked of MH (`GetMeetingRegistration`).
+  - file: crates/env-tests/tests/32_media_metric_hygiene.rs
+    series: mh_media_stream_admission_rejection_ratio
+    kind: presence
+    reason: >-
+      An eagerly published MH series required to be in the scrape BY NAME, so
+      the hygiene rules demonstrably inspected it. `Series` carries no sample
+      value.
+  - file: crates/env-tests/tests/32_media_metric_hygiene.rs
+    series: mh_media_egress_edges
+    kind: presence
+    reason: >-
+      An eagerly published MH series required to be in the scrape BY NAME, so
+      the hygiene rules demonstrably inspected it. `Series` carries no sample
+      value.
+  - file: crates/env-tests/tests/31_gc_telemetry.rs
+    series: dt_client_media_slot_unfulfilled_duration_ms
+    kind: catalog
+    reason: >-
+      The name of a histogram this test POSTS itself with a per-run
+      `client_version` marker. It is read back only through the committed
+      alert expression with that marker injected into every selector, so the
+      query can match nothing but this run's own posts.

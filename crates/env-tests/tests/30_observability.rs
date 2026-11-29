@@ -15,9 +15,11 @@
 use env_tests::cluster::ClusterConnection;
 use env_tests::eventual::{assert_eventually, ConsistencyCategory};
 use env_tests::fixtures::collector::{assert_collector_log_has_no_secrets, collector_log};
+use env_tests::fixtures::kube::settled_serving_pods;
 use env_tests::fixtures::loki::require_loki;
+use env_tests::fixtures::metrics::poll_until_pinned_instance;
 use env_tests::fixtures::PrometheusClient;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Helper to create a cluster connection for tests.
 async fn cluster() -> ClusterConnection {
@@ -474,105 +476,80 @@ async fn media_path_metrics_carry_key_custody_and_every_drop_reason_is_registere
 /// cleanest possible proof; nothing else could have created it. Its value is
 /// not read: presence on every live pod is the whole claim.
 const ZERO_INIT_TARGET: &str = r#"mc_actor_panics_total{actor_type="controller"}"#;
-const TRIAGE_ZI_SCRAPE: &str = "Triage MC scrape/pod liveness (up)";
+const TRIAGE_ZI_SCRAPE: &str = "Triage MC scrape/pod liveness";
 const TRIAGE_ZI_ABSENT: &str = "Triage zero-init combo NOT registered";
+
+/// The scrape anchor: a config gauge MC publishes at process start from its
+/// config path, which does not run through `zero_initialize_counters()`. Its
+/// PRESENCE on a pod shows that pod is scraped, so an absent zero-init target
+/// beside it is a registration fault and not a scrape fault. The value is not
+/// read.
+const ZERO_INIT_SCRAPE_ANCHOR: &str = "mc_media_handler_heartbeat_deadline_seconds";
 
 #[tokio::test]
 async fn zero_initialized_counter_is_present_on_every_running_pod() {
     let cluster = cluster().await;
-
-    // Tier 1 (test F3): poll `up` — Prometheus's own liveness metric, decoupled
-    // from MC's registration path, so it separates "scrape/pod down" from
-    // "zero-init failed for this combo".
-    assert_eventually(ConsistencyCategory::MetricsScrape, || {
-        let prometheus = PrometheusClient::new(&cluster.prometheus_base_url);
-        async move {
-            prometheus
-                .query_promql(r#"up{job="mc-service"} == 1"#)
-                .await
-                .ok()
-                .filter(|r| !r.data.result.is_empty())
-                .is_some()
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "{TRIAGE_ZI_SCRAPE}: `up{{job=\"mc-service\"}}` is not 1 — MC is not up or not \
-             scraped. Decoupled from MC's registration path, so this is a scrape/pod \
-             fault, NOT a zero-init failure."
-        )
-    });
-
-    // Tier 2 (test F3): poll the target's PRESENCE via assert_eventually. `up==1`
-    // can lead the app-metric sample being queryable by a scrape cycle, so a
-    // single-shot query right after pod-ready could transiently miss the series
-    // and red ZI_ABSENT falsely. The value assertion (tier 3) is a point check and
-    // is NOT retried — panics only ever climb, so a settled 0 cannot un-settle.
-    assert_eventually(ConsistencyCategory::MetricsScrape, || {
-        let prometheus = PrometheusClient::new(&cluster.prometheus_base_url);
-        async move {
-            prometheus
-                .query_promql(ZERO_INIT_TARGET)
-                .await
-                .ok()
-                .filter(|r| !r.data.result.is_empty())
-                .is_some()
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "{TRIAGE_ZI_ABSENT}: `{ZERO_INIT_TARGET}` is ABSENT while `up{{mc}}==1` — the \
-             pod is scraped but this combo was never registered. That is exactly the \
-             counter-visibility defect: `zero_initialize_counters()` did not touch it (or \
-             `Controller` was dropped from `ACTOR_TYPES`). DO NOT fix this red by weakening \
-             the test — the controller combo MUST stay zero-init'd; it pins zero-init \
-             completeness for a combo no runtime path can otherwise create."
-        )
-    });
-
     let prometheus = PrometheusClient::new(&cluster.prometheus_base_url);
-    let resp = prometheus
-        .query_promql(ZERO_INIT_TARGET)
-        .await
-        .expect("Prometheus query for the zero-init target failed");
+    let bound = ConsistencyCategory::MetricsScrape.timeout();
+    let interval = Duration::from_secs(2);
 
-    // Tier 3 (test F1): FOR-ALL pods, not `.first()`. The target returns one series
-    // PER mc pod; during a rolling deploy a new-build pod registers the combo at 0
-    // while an old-build (broken) pod may not — `.first()` could land on the good
-    // one and pass while the defect ships on the other. A per-pod present-at-0
-    // guard must see every pod.
-    assert!(
-        !resp.data.result.is_empty(),
-        "{TRIAGE_ZI_ABSENT}: settled fetch of `{ZERO_INIT_TARGET}` returned zero series \
-         despite tier 2 — the scrape flapped; re-investigate registration."
-    );
+    // FOR-ALL live pods (test F1/F1b), and the live set comes from the API
+    // server, not from Prometheus `up`: every serving MC pod is checked on its
+    // own series, pinned to its pod IP. During a rolling deploy a new-build pod
+    // registers the combo at 0 while an old-build (broken) pod may not, and an
+    // absent pod contributes no series a for-all over the result could see.
+    // `settled_serving_pods` refuses an empty pod set.
+    let (_, mc_pods) = settled_serving_pods(
+        "app=mc-service",
+        Duration::from_secs(60),
+        "mc-pods-unserving",
+    )
+    .await;
 
-    // test F1b: an ABSENT pod contributes NO series to the for-all below, so the
-    // loop alone cannot catch a live-but-not-registering pod (a rolling-deploy
-    // old build serving traffic while missing the combo). Cross-check the two
-    // populations: the target's series count must equal the live-pod count.
-    async fn scalar_count(prom: &PrometheusClient, q: &str) -> Option<f64> {
-        prom.query_promql(q)
-            .await
-            .ok()?
-            .data
-            .result
-            .first()?
-            .value
-            .as_ref()
-            .and_then(|(_, v)| v.parse::<f64>().ok())
+    for pod in &mc_pods {
+        // Tier 1 (test F3): the pod is scraped at all. Decoupled from MC's
+        // counter registration path, so it separates "scrape/pod down" from
+        // "zero-init failed for this combo".
+        poll_until_pinned_instance(
+            &prometheus,
+            &format!("max by (instance) ({ZERO_INIT_SCRAPE_ANCHOR})"),
+            &pod.ip,
+            bound,
+            interval,
+            &format!(
+                "{TRIAGE_ZI_SCRAPE} (pod {}): `{ZERO_INIT_SCRAPE_ANCHOR}` is published at \
+                 process start, so its absence means this MC pod is not scraped. This is a \
+                 scrape/pod fault, NOT a zero-init failure",
+                pod.name
+            ),
+            "present",
+            |_| true,
+        )
+        .await;
+
+        // Tier 2: the target's PRESENCE on this pod. Polled: a pod's first
+        // scrape can lead a later sample by a cycle.
+        poll_until_pinned_instance(
+            &prometheus,
+            &format!("max by (instance) ({ZERO_INIT_TARGET})"),
+            &pod.ip,
+            bound,
+            interval,
+            &format!(
+                "{TRIAGE_ZI_ABSENT} (pod {}): `{ZERO_INIT_TARGET}` is ABSENT while the pod is \
+                 scraped — this combo was never registered. That is exactly the \
+                 counter-visibility defect: `zero_initialize_counters()` did not touch it (or \
+                 `Controller` was dropped from `ACTOR_TYPES`). DO NOT fix this red by weakening \
+                 the test — the controller combo MUST stay zero-init'd; it pins zero-init \
+                 completeness for a combo no runtime path can otherwise create",
+                pod.name
+            ),
+            "present",
+            |_| true,
+        )
+        .await;
     }
-    let live_pods = scalar_count(&prometheus, r#"count(up{job="mc-service"} == 1)"#).await;
-    let target_series = scalar_count(&prometheus, &format!("count({ZERO_INIT_TARGET})")).await;
-    assert!(
-        live_pods.is_some() && target_series == live_pods,
-        "{TRIAGE_ZI_ABSENT}: live mc pods = {live_pods:?} but `{ZERO_INIT_TARGET}` exposes \
-         {target_series:?} series — a live pod is NOT exposing the combo (its build did not \
-         zero-init it). The for-all below cannot see an absent pod; this count cross-check can."
-    );
-    // The VALUE is deliberately not read (counter rule, crates/env-tests/README.md).
+    // The VALUE is deliberately not read (metric-value rule, crates/env-tests/README.md).
     // Presence on every live pod IS the proof: no production path can create this
     // label combination, so a series that exists can only have been zero-initialised.
 }

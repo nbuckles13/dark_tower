@@ -57,9 +57,9 @@ rule_files:
 #         `GET /api/v1/media-handlers/selectable` whether their own MHs are
 #         selectable (`wait_owned_mh_selectable` / `wait_removed_mh_unselectable`
 #         in crates/env-tests/src/fixtures/gc_fleet.rs; browser twin in
-#         packages/web-app/e2e/mhLeg.ts), never a scraped series. Env-test 03's
-#         availability check still polls `gc_mh_available{state="healthy"}`
-#         (its subject is that gauge).
+#         packages/web-app/e2e/mhLeg.ts), never a scraped series, and so does
+#         env-test 03 for every serving MH (it no longer polls
+#         `gc_mh_available`).
 #       * MH — nothing any more either: the fixture's `up == 1` waits after
 #         an injected KILL, a freeze/resume and a baseline restore were removed
 #         with the counter reads they existed for.

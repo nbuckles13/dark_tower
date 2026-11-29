@@ -21,11 +21,18 @@ authoritative for what it covers.
 | Browser-SDK behavior end-to-end (token-based join, active/active MH connect, `MediaConnectionUpdate`) | ❌ unreachable                                  | ✅                                             |
 | Multi-context roster propagation seen by a real client (`ParticipantJoined`)                          | partial (wire-level)                            | ✅ within 5s, via the E2E bus                  |
 
-**No spec waits on or asserts on a Prometheus counter** (the evidence rule and
-the counter rule in `crates/env-tests/README.md`): a counter is process-wide,
-so it is never evidence about one spec's meeting. The `env-test-counter-reads`
-guard scans this directory too; a presence or name-catalog use needs an entry
-in `scripts/guards/simple/env-test-counter-reads.yaml`. **No spec reads a log line either**: a spec
+**No spec waits on or asserts on the value of a Prometheus counter or state
+gauge** (the evidence rule and the metric-value rule in
+`crates/env-tests/README.md`): a counter is process-wide, and a state gauge
+(occupancy, healthy handlers, `up`) is moved by every other test's meetings and
+handlers, so neither is evidence about one spec's meeting. The only series
+whose VALUE may be read is a config gauge (a service publishing its own
+deployed setting, set once at startup). Which gauges those are comes from the
+metric catalog (`docs/observability/metrics/*.md`: a `- **Type**:` line that
+starts with `Gauge (config`), not from a list here. The
+`env-test-metric-reads` guard scans this directory too: a config gauge needs
+no entry, and every other series a literal here queries needs one (`presence`
+or `catalog`) in `scripts/guards/simple/env-test-metric-reads.yaml`. **No spec reads a log line either**: a spec
 asserts what its own pages observe (the bus, the DOM, the wire), and a
 server-side reason, trigger or count is asserted in that service's own tests.
 No counter decorates a failure
@@ -34,7 +41,8 @@ MH's and MC's counters were deleted (2026-11-28), and a failure carries what
 the pages themselves saw. What `e2e/mcMetrics.ts` — the one home of the suite's
 PromQL — still reads: the alert rule Prometheus LOADED (rule configuration, no
 series), and for the MH-replacement legs one config-echo gauge (MC's published
-replacement retry budget, read as a value over the MC instances `up` names).
+replacement retry budget, read as a value from every MC instance that
+publishes it; `up` is not read).
 No Prometheus read is a wait or a pass condition. "Has GC's view of the MH
 fleet settled" is asked of GC itself (`e2e/gcFleet.ts`: `GET
 /api/v1/media-handlers/selectable`), and only about the MHs the leg itself
@@ -853,12 +861,15 @@ Layer 7 exports that credential to this suite as `E2E_ADMIN_CLIENT_ID` /
 global-setup logs only whether each is set, never a value. The one consumer today is the
 MH-replacement legs' fleet reader (`gcFleet.ts`): it creates its own `media-handler` service
 client holding only `service.write.gc` through AC's admin API (`ownedClient.ts`, the twin of
-Rust `AuthClient::create_owned_client`: admin token → `POST /api/v1/admin/clients` → narrowing
-`PUT`) ONCE PER LEG, exchanges its secret for one token and drops the secret (the
+Rust `AuthClient::create_owned_client`: admin token → `POST /api/v1/admin/clients` with
+`"ephemeral": true` → narrowing `PUT`) ONCE PER LEG, exchanges its secret for one token and drops the secret (the
 `no-retained-credentials` guard: the leg keeps the token, never the secret), then reads GC's
 selectable-handler list with that token for every wait of the leg. A failed read of the list
 is retried inside the wait's budget and reported at its end. No secret or token is logged or
-placed in an error.
+placed in an error. The client is ephemeral and the harness does not revoke it: the next
+Layer 7 run starts by asking AC to revoke every ephemeral client
+(`POST /api/v1/admin/clients/revoke-ephemeral`, `scripts/layer7.sh`), which cannot reach a
+deployed service's credential or the bootstrap admin.
 
 How an unsupported verdict is routed:
 

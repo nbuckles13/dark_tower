@@ -21,7 +21,7 @@ use dt_guard::cross_boundary_scope;
 use dt_guard::dashboard_panels;
 use dt_guard::docker_context;
 use dt_guard::env_config;
-use dt_guard::env_test_counter_reads;
+use dt_guard::env_test_metric_reads;
 use dt_guard::force_delete_ban;
 use dt_guard::grafana_datasources;
 use dt_guard::gsa_sync;
@@ -534,9 +534,10 @@ enum Command {
         #[arg(long)]
         explain: bool,
     },
-    /// Layer-7 suites (env-tests + browser e2e) must not wait on or assert a
-    /// Prometheus counter value; presence/catalog uses are allow-listed.
-    EnvTestCounterReads {
+    /// Layer-7 suites (env-tests + browser e2e) must not wait on or assert the
+    /// value of a counter or state gauge; presence and catalog uses are
+    /// allow-listed, config gauges come from the metric catalog.
+    EnvTestMetricReads {
         /// Repository root for path resolution.
         #[arg(long)]
         root: PathBuf,
@@ -709,9 +710,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::ForceDeleteBan { root, explain } => force_delete_ban::run(&root, explain),
         Command::TestCoverage { root, explain } => test_coverage::run(&root, explain),
         Command::TestRegistration { root, explain } => test_registration::run(&root, explain),
-        Command::EnvTestCounterReads { root, explain } => {
-            env_test_counter_reads::run(&root, explain)
-        }
+        Command::EnvTestMetricReads { root, explain } => env_test_metric_reads::run(&root, explain),
         Command::TestRigidity { root, explain } => test_rigidity::run(&root, explain),
         Command::GsaSync { root, explain } => gsa_sync::run(&root, explain),
         Command::CrossBoundaryClassification {

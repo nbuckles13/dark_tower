@@ -114,6 +114,10 @@ __repo_root="$(cd "${__layer7_dir}/.." && pwd)"
 source "${__layer7_dir}/lang/_common.sh"
 # shellcheck source=lang/_pnpm.sh
 source "${__layer7_dir}/lang/_pnpm.sh"  # NX_PIPELINE_OUTPUT_STYLE for the browser suite
+# The bootstrap admin Secret reader and AC's admin-API calls (definitions only; one home
+# shared with infra/kind/scripts/deploy.sh).
+# shellcheck source=../infra/kind/scripts/lib/ac-clients.sh
+source "${__repo_root}/infra/kind/scripts/lib/ac-clients.sh"
 
 # --- Test seams, DEVLOOP_TEST-gated (security; same class as LAYER_SCRIPT_DIR) ---
 # These three env overrides REDIRECT or EXECUTE the cluster machinery: the dev-cluster
@@ -170,6 +174,9 @@ if [[ "${DEVLOOP_TEST:-}" == "1" ]]; then
   # Phase-1g media-codec-profile resolution: the EXECUTED kubectl. Same trust boundary as
   # DEVLOOP_DEV_CLUSTER_BIN — a stub kubectl would fake which profile the browser suite probes.
   KUBECTL_BIN="${DEVLOOP_KUBECTL:-kubectl}"
+  # Phase-1h ephemeral-client sweep: the EXECUTED HTTP client of lib/ac-clients.sh (AC_CURL).
+  # Same trust boundary — a stub could answer "0 revoked" for an AC it never asked.
+  AC_CURL=("${DEVLOOP_AC_CURL:-curl}")
 else
   DEV_CLUSTER="${__repo_root}/infra/devloop/dev-cluster"
   DEVLOOP_HELPER_SOCKET="/tmp/devloop/helper.sock"
@@ -180,6 +187,7 @@ else
   SETUP_SH="${__repo_root}/infra/kind/scripts/setup.sh"
   ORG_PROBE="curl -s -o /dev/null -w %{http_code} --max-time ${DEVLOOP_ORG_PROBE_TIMEOUT:-10}"
   KUBECTL_BIN="kubectl"
+  AC_CURL=(curl)
 fi
 
 # NOT a DEVLOOP_TEST-gated seam, deliberately: PLAYWRIGHT_BROWSERS_PATH is Playwright's OWN
@@ -1072,23 +1080,20 @@ __self_heal_cluster() {
 # AC bootstrap admin credential (Phase 1h)
 # -----------------------------------------------------------------------------
 
-# The Secret holding AC's bootstrap admin client (the one `admin:services` credential), and
-# its two keys. Created by infra/kind/scripts/provision.sh:create_ac_bootstrap_admin_secret
-# and wired into AC by the Kind overlay; the key names are AC's own variable names.
-BOOTSTRAP_ADMIN_SECRET="ac-bootstrap-admin"
-
 # Read the bootstrap admin client id + secret from the cluster and export them to the
 # env-test suite (ENV_TEST_ADMIN_CLIENT_ID / ENV_TEST_ADMIN_CLIENT_SECRET). Each test creates
 # its OWN service client through AC's admin API with a token for this credential
 # (crates/env-tests/src/fixtures/auth_client.rs, create_owned_client) — nothing is seeded.
+# The Secret's name and keys, and the reader itself, live in
+# infra/kind/scripts/lib/ac-clients.sh (ac_bootstrap_admin_read; deploy.sh reads the same
+# Secret through it).
 #
 # NEVER ECHOED. The secret exists only in shell variables and the exported environment (so
 # EVERY later child of this script inherits it — the suites, but also the build and the
 # probes; accepted for a per-cluster random credential of a disposable Kind cluster): it is
-# not printed, not written to a file, never an argument of an external command (jq decodes it
-# from kubectl's stdout; the split below is pure parameter expansion, no here-string — bash
-# backs those with a temp file), and the failure banners name the Secret and its keys, never
-# a value. kubectl's stderr (the only thing logged) carries no Secret data.
+# not printed, not written to a file, never an argument of an external command (the reader's
+# discipline — see the lib's header), and the failure banners name the Secret and its keys,
+# never a value. kubectl's stderr (the only thing logged) carries no Secret data.
 #
 # ONE token for every way the credential can be unavailable — the Secret is absent, cannot be
 # read, or lacks a non-empty value under either key: bootstrap-admin-secret-missing, OPERATOR
@@ -1096,34 +1101,62 @@ BOOTSTRAP_ADMIN_SECRET="ac-bootstrap-admin"
 # test at AC and bill a provisioning fact to the diff.
 # Args: $1=kube context
 __export_bootstrap_admin() {
-  local context="$1" pair id secret
+  local context="$1" rc=0
   local err="${DEVLOOP_TMP}/layer-7-bootstrap-admin.stderr.log"
-  local fix="the Secret is created at PROVISION (infra/kind/scripts/provision.sh:create_ac_bootstrap_admin_secret), and only if absent — a cluster provisioned before that step existed has none. Check: kubectl --context ${context} -n dark-tower get secret ${BOOTSTRAP_ADMIN_SECRET}. Do NOT hand-create one beside a database that already holds the bootstrap admin row with another secret (AC refuses to boot on a mismatch): re-provision the cluster ('dev-cluster provision' rebuilds it when the blueprint changed; otherwise 'dev-cluster recreate'), then re-run Layer 7"
-  # Two lines out of jq: the id, then the secret. A missing/empty/non-string key makes jq
-  # FAIL (error()), never print a blank line that could be mistaken for a value. So does a
-  # value holding a line break ANYWHERE, decided inside jq: $(...) strips trailing newlines,
-  # so a Secret made from a file ending in one would otherwise be exported one byte short of
-  # what AC hashed, and every admin login would be a 401.
-  pair="$("$KUBECTL_BIN" --context "$context" -n dark-tower get secret "$BOOTSTRAP_ADMIN_SECRET" -o json 2>"$err" \
-    | jq -r '.data as $d
-        | ["AC_BOOTSTRAP_ADMIN_CLIENT_ID", "AC_BOOTSTRAP_ADMIN_CLIENT_SECRET"][]
-        | ($d[.] // "") as $v
-        | (if ($v | type) == "string" and ($v | length) > 0 then ($v | @base64d) else error("no value under key " + .) end) as $plain
-        | if ($plain | test("[\\r\\n]")) then error("the value under key " + . + " contains a line break") else $plain end' \
-      2>>"$err")" \
-    || precondition_fail bootstrap-admin-secret-missing \
-      "could not read AC's bootstrap admin credential from Secret dark-tower/${BOOTSTRAP_ADMIN_SECRET} in context ${context} (absent, unreadable, or missing a key): $(tail -n 3 "$err" | tr '\n' ' ') — without it no test can create its own service client, so neither suite is run" \
-      "$fix"
-  id="${pair%%$'\n'*}"
-  secret="${pair#*$'\n'}"
-  # Exactly two non-empty lines. A decoded value that itself contains a newline, or a short
-  # read, lands here rather than exporting a truncated credential.
-  if [[ "$pair" != *$'\n'* || -z "$id" || -z "$secret" || "$secret" == *$'\n'* ]]; then
+  local secret_ref="${AC_BOOTSTRAP_ADMIN_NAMESPACE}/${AC_BOOTSTRAP_ADMIN_SECRET}"
+  local fix="the Secret is created at PROVISION (infra/kind/scripts/provision.sh:create_ac_bootstrap_admin_secret), and only if absent — a cluster provisioned before that step existed has none. Check: kubectl --context ${context} -n ${AC_BOOTSTRAP_ADMIN_NAMESPACE} get secret ${AC_BOOTSTRAP_ADMIN_SECRET}. Do NOT hand-create one beside a database that already holds the bootstrap admin row with another secret (AC refuses to boot on a mismatch): re-provision the cluster ('dev-cluster provision' rebuilds it when the blueprint changed; otherwise 'dev-cluster recreate'), then re-run Layer 7"
+  ac_bootstrap_admin_read "$err" "$KUBECTL_BIN" --context "$context" || rc=$?
+  if (( rc == 2 )); then
+    # A short read, or a decoded value that itself contains a newline, lands here rather
+    # than exporting a truncated credential.
     precondition_fail bootstrap-admin-secret-missing \
-      "Secret dark-tower/${BOOTSTRAP_ADMIN_SECRET} in context ${context} does not hold exactly one single-line value under each of AC_BOOTSTRAP_ADMIN_CLIENT_ID and AC_BOOTSTRAP_ADMIN_CLIENT_SECRET" \
+      "Secret ${secret_ref} in context ${context} does not hold exactly one single-line value under each of ${AC_BOOTSTRAP_ADMIN_ID_KEY} and ${AC_BOOTSTRAP_ADMIN_SECRET_KEY}" \
+      "$fix"
+  elif (( rc != 0 )); then
+    precondition_fail bootstrap-admin-secret-missing \
+      "could not read AC's bootstrap admin credential from Secret ${secret_ref} in context ${context} (absent, unreadable, or missing a key): $(tail -n 3 "$err" | tr '\n' ' ') — without it no test can create its own service client, so neither suite is run" \
       "$fix"
   fi
-  export ENV_TEST_ADMIN_CLIENT_ID="$id" ENV_TEST_ADMIN_CLIENT_SECRET="$secret"
+  export ENV_TEST_ADMIN_CLIENT_ID="$AC_ADMIN_CLIENT_ID" ENV_TEST_ADMIN_CLIENT_SECRET="$AC_ADMIN_CLIENT_SECRET"
+  AC_ADMIN_CLIENT_SECRET=""
+}
+
+# -----------------------------------------------------------------------------
+# Ephemeral service clients left by earlier runs (Phase 1h)
+# -----------------------------------------------------------------------------
+
+# Ask AC to revoke every EPHEMERAL service client. A test creates its own clients through
+# AC's admin API, always marked ephemeral (AuthClient::create_owned_client, the browser
+# harness's createOwnedClient, and deploy.sh's removed-MH wait), and never revokes them on
+# success — and a killed run revokes nothing — so a long-lived cluster would otherwise
+# accumulate active credentials run after run. Runs before any suite, so no client of THIS
+# run exists yet.
+#
+# NOTHING IS SELECTED HERE. AC revokes by the `ephemeral` flag alone
+# (POST /api/v1/admin/clients/revoke-ephemeral): the credentials GC, MC and MH run on were
+# created without it and the bootstrap admin can never carry it (a schema CHECK), so there is
+# no protected list to keep in step with the deployment and no id to get wrong.
+#
+# ONE token for every way the phase cannot finish (no admin token, the sweep refused or
+# unanswered, an answer that is not a count): ephemeral-clients-not-revoked, OPERATOR lane.
+# Nothing secret is printed: a fault names a method, a path and a status, never a body.
+# Args: (none; reads ENV_TEST_AC_URL and the exported bootstrap admin credential)
+__revoke_ephemeral_clients() {
+  local ac="$ENV_TEST_AC_URL"
+  local fix="AC answered the organization probe moments ago, so this is AC's admin API or the bootstrap admin credential, not the cluster: check the ac-service logs (kubectl -n dark-tower logs -l app=ac-service --tail=100). HTTP 401 on the token request = Secret ${AC_BOOTSTRAP_ADMIN_NAMESPACE}/${AC_BOOTSTRAP_ADMIN_SECRET} is not the credential AC stored (re-provision; see bootstrap-admin-secret-missing). HTTP 404/405 on the sweep = the deployed AC predates the endpoint: 'dev-cluster deploy'. Re-running Layer 7 is reasonable (the sweep is idempotent)"
+  if ! ac_issue_token "$ac" "$ENV_TEST_ADMIN_CLIENT_ID" "$ENV_TEST_ADMIN_CLIENT_SECRET"; then
+    precondition_fail ephemeral-clients-not-revoked \
+      "could not get a bootstrap admin token from AC to revoke the ephemeral service clients earlier runs left active: ${AC_FAULT} — neither suite is run" \
+      "$fix"
+  fi
+  if ! ac_revoke_ephemeral "$ac" "$AC_ACCESS_TOKEN"; then
+    AC_ACCESS_TOKEN=""
+    precondition_fail ephemeral-clients-not-revoked \
+      "AC did not revoke the ephemeral service clients earlier runs left active: ${AC_FAULT} — neither suite is run" \
+      "$fix"
+  fi
+  AC_ACCESS_TOKEN=""
+  printf 'Layer7: AC revoked %s ephemeral service client(s) left active by earlier runs\n' "$AC_REVOKED_COUNT" >&2
 }
 
 # -----------------------------------------------------------------------------
@@ -1629,6 +1662,14 @@ __layer7_main() {
   # never regenerated. The browser half is exported with its E2E_* siblings below (Phase 2).
   export ENV_TEST_ORG_SUBDOMAIN="$run_org"
   emit_step_duration org-verify "$t_step"
+
+  # Revoke the ephemeral service clients earlier runs left ACTIVE (tests create their own,
+  # marked ephemeral, and do not revoke them on success). HERE, deliberately: AC has just
+  # answered (so a failure below is the admin API's, on its own token, not "AC is down"), and
+  # no suite has created a client of this run yet.
+  t_step=$(layer_now)
+  __revoke_ephemeral_clients
+  emit_step_duration revoke-ephemeral-clients "$t_step"
 
   # (g) Browser-E2E preconditions (task #19, R-48). ALWAYS run (2026-08-20 — the browser
   #     suite is no longer diff-triggered, so these run on every Layer-7 run). Both checks

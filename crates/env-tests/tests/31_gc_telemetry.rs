@@ -45,6 +45,9 @@
 #![cfg(feature = "flows")]
 
 use env_tests::cluster::ClusterConnection;
+#[cfg(feature = "observability")]
+use env_tests::fixtures::client_probe::{marker_series, now_unix_ns, CLIENT_PROBE_METRIC};
+use env_tests::fixtures::client_probe::{probe_point, probe_request, string_attr, PROTOBUF_CT};
 use env_tests::fixtures::deployment_config::fetch_configmap;
 use env_tests::fixtures::gc_client::GcClient;
 use env_tests::fixtures::gc_fleet::{deployed, live_gc_pods};
@@ -72,9 +75,6 @@ use env_tests::fixtures::PrometheusClient;
 // ============================================================================
 // Constants
 // ============================================================================
-
-/// The only Content-Type the proxy accepts (else 415).
-const PROTOBUF_CT: &str = "application/x-protobuf";
 
 /// The DEPLOYED GC telemetry limits and the serving replica count, read from
 /// the live pods and their ONE `gc-service-config` generation (never retyped
@@ -159,17 +159,6 @@ async fn service_token(cluster: &ClusterConnection) -> String {
 // shape in crates/gc-service/tests/telemetry_proxy_tests.rs)
 // ============================================================================
 
-/// A `KeyValue` carrying a scalar string value.
-fn string_attr(key: &str, val: &str) -> KeyValue {
-    KeyValue {
-        key_strindex: 0,
-        key: key.to_string(),
-        value: Some(AnyValue {
-            value: Some(Value::StringValue(val.to_string())),
-        }),
-    }
-}
-
 /// A minimal, valid OTLP metrics export: one resource (allowlisted `org_id`
 /// scalar only — survives the filter) with one gauge datapoint. Encodes, decodes,
 /// filters to a no-op, and forwards cleanly → 202.
@@ -230,45 +219,12 @@ const PLANTED_VALUE: &str = "synthetic-pii-marker";
 /// (stored as [`PLANTED_RESOURCE_LABEL`]). See "PII read-back".
 const PLANTED_RESOURCE_KEY: &str = "service.instance.id";
 
-/// One gauge point of the exported probe metric at 0, stamped now, whose
-/// `client_version` is a per-run MARKER (kept and shape-checked by the
-/// collector) so the read-back selects this test's own series only.
-fn pii_probe_point(marker: &str, extra: Vec<KeyValue>) -> NumberDataPoint {
-    let mut attributes = vec![string_attr("client_version", marker)];
-    attributes.extend(extra);
-    NumberDataPoint {
-        attributes,
-        time_unix_nano: now_unix_ns(),
-        value: Some(opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(0)),
-        ..Default::default()
-    }
-}
-
-fn pii_probe_request(resource: Option<Resource>, data_points: Vec<NumberDataPoint>) -> Vec<u8> {
-    ExportMetricsServiceRequest {
-        resource_metrics: vec![ResourceMetrics {
-            resource,
-            scope_metrics: vec![ScopeMetrics {
-                scope: None,
-                metrics: vec![Metric {
-                    name: MEDIA_KIND_PROBE_METRIC.to_string(),
-                    data: Some(Data::Gauge(Gauge { data_points })),
-                    ..Default::default()
-                }],
-                schema_url: String::new(),
-            }],
-            schema_url: String::new(),
-        }],
-    }
-    .encode_to_vec()
-}
-
 /// (g) builder: two non-allowlisted attribute keys at RESOURCE level (synthetic
 /// values per R6) beside the allowlisted `service.name`, which survives and
 /// carries `service` (the read-back's positive control). The one point is
 /// `marker`'s.
 fn metrics_payload_pii_resource(marker: &str, service: &str) -> Vec<u8> {
-    pii_probe_request(
+    probe_request(
         Some(Resource {
             entity_refs: vec![],
             attributes: vec![
@@ -278,7 +234,7 @@ fn metrics_payload_pii_resource(marker: &str, service: &str) -> Vec<u8> {
             ],
             dropped_attributes_count: 0,
         }),
-        vec![pii_probe_point(marker, vec![])],
+        vec![probe_point(marker, vec![])],
     )
 }
 
@@ -297,10 +253,10 @@ fn metrics_payload_pii_nonscalar_datapoint(planted: &str, control: &str) -> Vec<
     let nested = Value::KvlistValue(KeyValueList {
         values: vec![string_attr("smuggled", PLANTED_VALUE)],
     });
-    pii_probe_request(
+    probe_request(
         None,
         vec![
-            pii_probe_point(
+            probe_point(
                 planted,
                 vec![KeyValue {
                     key_strindex: 0,
@@ -310,7 +266,7 @@ fn metrics_payload_pii_nonscalar_datapoint(planted: &str, control: &str) -> Vec<
                     }),
                 }],
             ),
-            pii_probe_point(
+            probe_point(
                 control,
                 vec![string_attr(PLANTED_DATAPOINT_KEY, CONTROL_REASON)],
             ),
@@ -351,62 +307,6 @@ fn metrics_payload_pii_nonscalar_datapoint(planted: &str, control: &str) -> Vec<
 const PLANTED_RESOURCE_LABEL: &str = "exported_instance";
 #[cfg(feature = "observability")]
 const CONTROL_RESOURCE_LABEL: &str = "exported_job";
-
-/// The probe series carrying each of `markers` as `client_version`, once every
-/// marker has at least one (the positive control every read-back needs: only
-/// then is a label's absence meaningful). Returned grouped in `markers` order.
-///
-/// # Panics
-/// `triage` if a marker's series never reaches Prometheus within the
-/// `MetricsScrape` budget.
-#[cfg(feature = "observability")]
-async fn marker_series(
-    cluster: &'static ClusterConnection,
-    markers: &[String],
-    triage: &str,
-) -> Vec<Vec<std::collections::HashMap<String, String>>> {
-    let selector = format!(
-        "{MEDIA_KIND_PROBE_METRIC}{{client_version=~\"{}\"}}",
-        markers.join("|")
-    );
-    let grouped = |result: &[env_tests::fixtures::metrics::QueryResult]| {
-        markers
-            .iter()
-            .map(|m| {
-                result
-                    .iter()
-                    .filter(|s| s.metric.get("client_version") == Some(m))
-                    .map(|s| s.metric.clone())
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>()
-    };
-    let found = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let arrived =
-        env_tests::eventual::assert_eventually(ConsistencyCategory::MetricsScrape, || {
-            let prom = PrometheusClient::new(&cluster.prometheus_base_url);
-            let (selector, found) = (selector.clone(), std::sync::Arc::clone(&found));
-            let grouped = &grouped;
-            async move {
-                let Ok(r) = prom.query_promql(&selector).await else {
-                    return false;
-                };
-                let by_marker = grouped(&r.data.result);
-                let all = by_marker.iter().all(|series| !series.is_empty());
-                *found.lock().expect("not poisoned") = by_marker;
-                all
-            }
-        })
-        .await;
-    assert!(
-        arrived.is_ok(),
-        "{triage}: the marker series {markers:?} never reached Prometheus via GC -> collector \
-         -> scrape. Every assertion on their labels would be vacuous; investigate the collector \
-         name filter / scrape first."
-    );
-    let by_marker = found.lock().expect("not poisoned").clone();
-    by_marker
-}
 
 // ============================================================================
 // Metrics: auth + size + content-type
@@ -800,13 +700,6 @@ async fn test_metrics_pii_nonscalar_value_dropped() {
 #[cfg(feature = "observability")]
 use env_tests::fixtures::metric_hygiene::{CONTENT_KIND_KEY, MEDIA_KIND_KEY};
 
-/// An EXPORTED, per-kind client name that NO alert selects on, written at
-/// value 0 (also the PII read-back's probe metric). Not `frames_received`: that
-/// feeds `MCMediaMissingKeyMaterial`, and these probes plant `bogus` and
-/// non-string kind values. A gauge also sidesteps `delta_to_cumulative`
-/// temporality.
-const MEDIA_KIND_PROBE_METRIC: &str = "dt_client_media_send_queue_depth";
-
 /// One gauge datapoint at 0 whose `client_version` is a per-case MARKER (kept
 /// and shape-checked by the collector), so the read-back selects only this
 /// run's case and a stale series from an earlier run cannot satisfy it.
@@ -921,7 +814,7 @@ async fn kind_value_rule_fires_and_applies(
             scope_metrics: vec![ScopeMetrics {
                 scope: None,
                 metrics: vec![Metric {
-                    name: MEDIA_KIND_PROBE_METRIC.to_string(),
+                    name: CLIENT_PROBE_METRIC.to_string(),
                     data: Some(Data::Gauge(Gauge {
                         data_points: cases
                             .iter()
@@ -1133,16 +1026,6 @@ async fn test_client_frame_counters_keep_their_names_and_kind_labels() {
 /// The client alert rules file the FIRE probes derive their expressions from.
 #[cfg(feature = "observability")]
 const CLIENT_RULES_FILE: &str = "client-alerts.yaml";
-
-fn now_unix_ns() -> u64 {
-    u64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos(),
-    )
-    .expect("timestamp fits u64")
-}
 
 /// Datapoint attributes for a FIRE post: the per-run marker, the constant
 /// custody, the video kind and (when the selector needs it) a reason. Nothing

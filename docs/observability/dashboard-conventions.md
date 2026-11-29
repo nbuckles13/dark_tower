@@ -331,7 +331,7 @@ reports at `/api/v1/status/config` (`crates/env-tests/src/fixtures/metrics.rs`,
 constant to keep in step; an interval it cannot read fails as `COULD-NOT-EVALUATE`, never as a
 default. No env-test waits on a scrape any more: the stability-wait settle that used to be derived
 from this cadence was removed with the counter waits it served (`crates/env-tests/README.md`,
-"Counter rule").
+"Metric-value rule").
 
 ### What remains of D1: the mechanism
 

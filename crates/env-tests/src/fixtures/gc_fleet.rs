@@ -1,7 +1,7 @@
 //! The live GC replica set, GC's deployed config keys, and GC's own answer to
 //! "which media handlers can placement select right now": the ONE home for all
 //! three, shared by `tests/03_gc_deployment_config.rs` (config wiring, config
-//! gauges, availability), `tests/44_gc_mh_registration.rs` (the RegisterMH rule
+//! gauges, selectability), `tests/44_gc_mh_registration.rs` (the RegisterMH rule
 //! against real slot addresses) and the MH pool fixture (`mh_pool.rs`: a pool
 //! waits until the MHs it added are selectable and the ones it removed are not).
 //!
@@ -170,17 +170,13 @@ pub fn deployed_bound_and_interval_ms(cm: &Value) -> (u64, u64, u64) {
     (bound_ms, interval_ms, k)
 }
 
-/// Per-replica healthy MH count (summed over `region` WITHIN a replica).
-pub const HEALTHY_PER_REPLICA_PROMQL: &str =
-    "sum by (instance) (gc_mh_available{state=\"healthy\"})";
-
 /// The staleness bound each running GC publishes (the process value; 03 pins
 /// it equal to the live ConfigMap's k x I).
 pub const STALENESS_PER_REPLICA_PROMQL: &str =
     "max by (instance) (gc_mh_staleness_threshold_seconds)";
 
 /// GC's health-checker tick: its ONE home is this source constant (the GC
-/// image is built from this tree; deploy.sh reads the same line). Read by
+/// image is built from this tree). Read by
 /// `tests/33_alert_rules_loaded.rs` for an alert-window derivation.
 pub const GC_HEALTH_TICK_SRC: &str = "crates/gc-service/src/tasks/generic_health_checker.rs";
 

@@ -32,7 +32,8 @@ function scripted(script: ReadonlyArray<{ status: number; body: unknown }>): {
       method: init?.method ?? 'GET',
       url: String(input),
       auth: (init?.headers as Record<string, string> | undefined)?.['Authorization'],
-      body: JSON.parse(String(init?.body)),
+      // A DELETE carries no body.
+      body: init?.body === undefined ? undefined : JSON.parse(String(init.body)),
     });
     const text = typeof step.body === 'string' ? step.body : JSON.stringify(step.body);
     return new Response(text, { status: step.status });
@@ -52,6 +53,7 @@ const created = {
   client_id: 'svc-abc',
   client_secret: CLIENT_SECRET,
   service_type: 'media-handler',
+  ephemeral: true,
 };
 
 describe('createOwnedClient (twin of AuthClient::create_owned_client)', () => {
@@ -84,7 +86,7 @@ describe('createOwnedClient (twin of AuthClient::create_owned_client)', () => {
         method: 'POST',
         url: `${AC}/api/v1/admin/clients`,
         auth: 'Bearer admin-token',
-        body: { service_type: 'media-handler' },
+        body: { service_type: 'media-handler', ephemeral: true },
       },
       {
         method: 'PUT',
@@ -152,6 +154,29 @@ describe('createOwnedClient (twin of AuthClient::create_owned_client)', () => {
     expect(narrowErr.message).toMatch(/narrow the media-handler client to \["x"\].*got 400/);
     expect(narrowErr.message).not.toContain(CLIENT_SECRET);
     expect(narrowErr.message).not.toContain(ADMIN_SECRET);
+  });
+
+  test.each([
+    ['absent', { ...created, ephemeral: undefined }],
+    ['false', { ...created, ephemeral: false }],
+  ])('a client AC did not mark ephemeral (%s) is revoked, not returned', async (_label, body) => {
+    const { deps, seen } = scripted([
+      { status: 200, body: { accessToken: 'admin-token' } },
+      { status: 201, body },
+      { status: 200, body: { deleted: true } },
+    ]);
+    const err = (await createOwnedClient(deps, 'media-handler', []).catch(
+      (e: unknown) => e,
+    )) as Error;
+    expect(err.message).toMatch(/AC should mark the media-handler client ephemeral/);
+    expect(err.message).toContain(`The half-made client ${created.id} was revoked`);
+    expect(err.message).not.toContain(CLIENT_SECRET);
+    // No narrowing PUT: the third request is the DELETE of the client just created.
+    expect(seen.map((r) => `${r.method} ${r.url}`)).toEqual([
+      `POST ${AC}/api/v1/auth/service/token`,
+      `POST ${AC}/api/v1/admin/clients`,
+      `DELETE ${AC}/api/v1/admin/clients/${created.id}`,
+    ]);
   });
 
   test('a create response missing a field names the KEY, never the body', async () => {

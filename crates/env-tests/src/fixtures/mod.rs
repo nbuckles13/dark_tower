@@ -3,6 +3,7 @@
 pub mod alert_rules_loaded;
 pub mod auth_client;
 pub mod client_frame_series;
+pub mod client_probe;
 pub mod collector;
 pub mod deployment_config;
 pub mod egress_admission;

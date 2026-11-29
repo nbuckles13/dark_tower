@@ -552,10 +552,10 @@ pub fn check_series(series: &[Series]) -> Vec<Violation> {
 /// client leg of the hygiene rules in `32_media_metric_hygiene.rs`. A non-empty
 /// result is now the NORMAL case whenever a browser has emitted recently, and an
 /// EMPTY result is not evidence of anything — on an idle cluster no browser has
-/// emitted within the collector's `metric_expiration`. That is why callers must
-/// carry a browser-independent positive control (`up{job="otel-collector"}`)
-/// rather than gating on this being non-empty, which would red on every idle
-/// run.
+/// emitted within the collector's `metric_expiration`. That is why the caller
+/// brings its own client series (a marked probe posted through GC,
+/// `fixtures::client_probe`) and requires THAT in the result, rather than
+/// gating on a browser having emitted, which would red on every idle run.
 ///
 /// Keyed on the metric-name prefix rather than on a `client_version` label:
 /// `client_version` is not intrinsically client-only (a server-side

@@ -19,20 +19,23 @@
 //!   equals deployed `GC_MH_STALENESS_MULTIPLIER` × deployed interval. Both
 //!   expectations are READ from the live ConfigMap; no deployed number appears
 //!   in this file.
-//! - **Availability.** Every GC replica's `gc_mh_available{state="healthy"}`,
-//!   summed over regions, is at least the number of live MH pods. It is
-//!   checked per replica, NEVER summed across replicas: each replica
-//!   recomputes the same fleet count from the shared registry, so a sum would
-//!   double-count, and a replica whose tick is broken would hide behind the
-//!   other.
+//! - **Selectability.** The client-facing address of every live, serving MH
+//!   slot (`mh.sh list`, path from `DT_MH_SH`) is in GC's own answer to "which
+//!   handlers can placement select right now",
+//!   `GET /api/v1/media-handlers/selectable`. GC evaluates its placement
+//!   predicate against the shared registry at request time, so one answer is
+//!   authoritative for every replica. No availability gauge is read
+//!   (`gc_mh_available` is a fleet state every other suite's MHs move; that
+//!   it is recomputed from the registry is asserted in-process, in
+//!   `crates/gc-service/tests/mh_registry_metrics_integration.rs`).
 //!
 //! # Vacuity controls
 //!
 //! The key table is non-empty. The GC pod set is non-empty
-//! (`require_all_serving` refuses zero pods). The live MH count is asserted
-//! `>= 1` with its own reason token (`no-live-mh`), so `0 >= 0` cannot pass.
-//! Gauge absence, gauge shape, and value mismatch fail with three distinct
-//! texts, as in 01(c)/02.
+//! (`require_all_serving` refuses zero pods). The serving MH slot set is
+//! asserted non-empty with its own reason token (`no-live-mh`), so "every
+//! address of none" cannot pass. Gauge absence, gauge shape, and value
+//! mismatch fail with three distinct texts, as in 01(c)/02.
 //!
 //! # Bounds
 //!
@@ -41,12 +44,11 @@
 //! the live pods' largest `terminationGracePeriodSeconds` plus a removal
 //! margin; past it, a Terminating or not-Ready GC pod fails loudly.
 //!
-//! The availability wait is a FAILURE-ONLY ceiling derived from deployed
-//! config: the staleness bound `B = k × I` (a reporting MH is counted healthy
-//! within B of its first report) plus the `MetricsScrape` ceiling. The scrape
-//! ceiling (30 s) also absorbs GC's health-checker tick, a source constant
-//! (`DEFAULT_CHECK_INTERVAL_SECONDS`).
-//! On a green run the poll returns at the first sample that holds.
+//! The selectability wait is a FAILURE-ONLY ceiling derived from deployed
+//! config: the staleness bound `B = k × I` (`gc_fleet::staleness_bound`; an MH
+//! that has not become selectable within B of registering has not reported
+//! inside the bound). No scrape and no health-checker tick sits between GC
+//! and the read. On a green run the poll returns at the first read.
 //!
 //! # Diagnostic output policy (PII)
 //!
@@ -62,18 +64,18 @@
 use std::time::Duration;
 
 use env_tests::cluster::ClusterConnection;
-use env_tests::eventual::ConsistencyCategory;
 use env_tests::fixtures::deployment_config::{
     check_key_ref, check_shape, cm_value, fetch_configmap, RefKind, ValueShape,
 };
 use env_tests::fixtures::gc_fleet::{
-    deployed_bound_and_interval_ms, live_gc_pods, GC_CONFIGMAP, GC_CONTAINER as CONTAINER,
-    HEALTHY_PER_REPLICA_PROMQL, INTERVAL_KEY, MH_ENDPOINT_ALLOWLIST_KEYS, MH_REGISTRY_KEYS,
+    deployed_bound_and_interval_ms, live_gc_pods, wait_owned_mh_selectable, GC_CONFIGMAP,
+    GC_CONTAINER as CONTAINER, INTERVAL_KEY, MH_ENDPOINT_ALLOWLIST_KEYS, MH_REGISTRY_KEYS,
     MULTIPLIER_KEY,
 };
 use env_tests::fixtures::kube::{live_mh_pods, REDEPLOY_HINT};
 use env_tests::fixtures::metrics::poll_until_pinned_instance;
 use env_tests::fixtures::mh_config::{gauge_verdict, Conversion, GaugeVerdict};
+use env_tests::fixtures::mh_pool;
 use env_tests::fixtures::PrometheusClient;
 
 /// How long a startup gauge may take to be scraped for a pod.
@@ -194,51 +196,40 @@ async fn test_config_reported_by_running_gc_matches_configmap() {
     }
 }
 
-/// Every GC replica counts at least every live MH as healthy (R-24): each live MH
-/// keeps reporting within the staleness bound, so GC's registry recompute must
-/// see it. This is the input to the fleet-level MHDown alert.
+/// GC's placement can select every live, serving MH (R-24): each one registered
+/// and keeps reporting within the staleness bound, so its client-facing
+/// address is in GC's selectable list. Asked of GC's API, which answers from
+/// the shared registry; no gauge is read.
 #[tokio::test]
-async fn test_every_gc_replica_counts_every_live_mh_healthy() {
+async fn test_gc_lists_every_live_serving_mh_as_selectable() {
     let cluster = ClusterConnection::new()
         .await
         .expect("Failed to connect to cluster - ensure port-forwards are running");
-    let prom = PrometheusClient::new(&cluster.prometheus_base_url);
 
-    let live_mhs = live_mh_pods().await.len();
+    // Settle first (every MH pod Ready, none Terminating), then read the slots:
+    // a slot `mh.sh list` reports serving is then a pod that should be
+    // selectable, not one a rollout is still replacing.
+    live_mh_pods().await;
+    let addresses: Vec<String> = mh_pool::list()
+        .serving()
+        .into_iter()
+        .map(|slot| slot.address.clone())
+        .collect();
     assert!(
-        live_mhs >= 1,
-        "PRECONDITION (no-live-mh): zero live MH pods, so `healthy >= 0` would pass vacuously"
+        !addresses.is_empty(),
+        "PRECONDITION (no-live-mh): `$DT_MH_SH list` reports no serving MH slot, so \"every \
+         serving MH is selectable\" would pass vacuously"
     );
-    let gc = live_gc_pods().await;
-    let cm = fetch_configmap(&gc.configmap);
-    let (bound_ms, _, _) = deployed_bound_and_interval_ms(&cm);
-    let budget = Duration::from_millis(bound_ms) + ConsistencyCategory::MetricsScrape.timeout();
 
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "an MH pod count is far below 2^53"
-    )]
-    let floor = live_mhs as f64;
-    // Summed over `region` (own region + "other") WITHIN one replica; the pin
-    // then selects that replica. Never summed across replicas.
-    let promql = HEALTHY_PER_REPLICA_PROMQL;
-    for pod in &gc.serving {
-        poll_until_pinned_instance(
-            &prom,
-            promql,
-            &pod.ip,
-            budget,
-            POLL_INTERVAL,
-            &format!(
-                "AVAILABILITY (pod {}): {live_mhs} live MH pod(s), but this GC replica does not \
-                 count that many as healthy within B={bound_ms} ms + the scrape ceiling. Either \
-                 an MH is not registering or reporting, or this replica's health-checker tick \
-                 is not recomputing gc_mh_available",
-                pod.name
-            ),
-            &format!(">= {live_mhs}"),
-            |v| v >= floor,
-        )
-        .await;
-    }
+    wait_owned_mh_selectable(&cluster, &addresses)
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "SELECTABILITY: {} serving MH slot(s) {addresses:?}, but GC's placement cannot \
+                 select every one of them. An MH is serving yet not registered with GC, not \
+                 reporting load within the staleness bound, or registered under another \
+                 address. {e}",
+                addresses.len()
+            )
+        });
 }

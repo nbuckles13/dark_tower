@@ -195,7 +195,8 @@ impl PrometheusClient {
 
 /// A per-instance snapshot of a series: `instance` label (pod IP:port) →
 /// current value. Read for config gauges and presence only — never to wait on
-/// or assert a counter (`crates/env-tests/README.md` §Counter rule).
+/// or assert a counter or a state gauge (`crates/env-tests/README.md`
+/// §Metric-value rule).
 ///
 /// # Why `instance` (and not `pod`) — @paired-observability, confirmed against
 /// `infra/kubernetes/observability/prometheus.yml` (the file carrying `scrape_configs`):

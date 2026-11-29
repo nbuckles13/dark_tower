@@ -13,10 +13,13 @@
 //     names and kind labels are an sdk-core unit test, the pipe that stores
 //     them is `crates/env-tests/tests/31_gc_telemetry.rs`.
 //   * ONE CONFIG-ECHO gauge for the MH-replacement legs' bounds (MC's
-//     published replacement retry budget), read as a VALUE over the MC
-//     instances scrape health (`up`) names. Nothing here is a wait or a pass
-//     condition: "has GC's view of the MH fleet settled" is asked of GC's own
-//     API (`gcFleet.ts`), never of a series.
+//     published replacement retry budget), read as a VALUE from every MC
+//     instance that publishes it. A config gauge is the only series whose
+//     value may be read (the metric-value rule in
+//     `crates/env-tests/README.md`): no state series is read, `up` included.
+//     Nothing here is a wait or a pass condition: "has GC's view of the MH
+//     fleet settled" is asked of GC's own API (`gcFleet.ts`), never of a
+//     series.
 // No spec reads a log line: a spec asserts what its own pages observe.
 //
 // Per-instance maps: every read is `... by (instance)` as {instance -> value}.
@@ -137,63 +140,35 @@ export async function loadedAlertClientNames(alert: string): Promise<Set<string>
 // Story 4 C3 — the MH-replacement legs' Prometheus read (`mhLeg.ts`). A BOUND
 // ONLY, never per-participant evidence (that is each page's own bus) and never
 // a wait. ADR-0032 semantics: per-instance maps; a config-echo gauge is read
-// for its value and PRESENCE-checked per instance (absence is a loud failure,
-// never 0). No new series.
+// for its value, and publishing by no instance is a loud failure, never 0. No
+// new series.
 // ============================================================================
 
-const MC_REPLACEMENT_RETRY_BUDGET_PROMQL =
-  'max by (instance) (mc_media_handler_replacement_retry_budget_seconds)';
-
-/**
- * The SERVING instances of scrape `job`: `up{job=...} == 1`. The ONE "serving
- * replicas" rule for the C3 read. Differs from Rust's kube-based pod lookups
- * (`kube::settled_serving_pods`) because the browser
- * harness makes no kubectl call (`mhPool.ts`: mh.sh is its only cluster tool).
- * EMPTY is a loud failure: a 0-replica read would make every derived budget 0.
- */
-async function servingInstances(job: string): Promise<readonly string[]> {
-  const promql = `max by (instance) (up{job="${job}"})`;
-  const up = await promInstantByInstance(promql);
-  const serving = [...up.entries()].filter(([, v]) => v === 1).map(([i]) => i);
-  if (serving.length === 0) {
-    throw new Error(
-      `PRECONDITION (${job}-replicas-absent): no instance of \`${promql}\` is 1 ` +
-        `(${formatInstanceMap(up)}); a budget derived from its gauges cannot be read`,
-    );
-  }
-  return serving.sort();
-}
-
-/**
- * `promql` for EVERY instance in `instances`: absence on any one is a loud
- * failure, never a default.
- */
-async function valuesForEvery(
-  promql: string,
-  instances: readonly string[],
-): Promise<ReadonlyMap<string, number>> {
-  const map = await promInstantByInstance(promql);
-  const missing = instances.filter((i) => !map.has(i));
-  if (missing.length > 0) {
-    throw new Error(
-      `PRECONDITION: instance(s) ${missing.join(', ')} publish no \`${promql}\` ` +
-        `(${formatInstanceMap(map)}) — a scrape/startup fault, never a zero`,
-    );
-  }
-  return new Map(instances.map((i) => [i, map.get(i)!]));
-}
+const MC_REPLACEMENT_RETRY_BUDGET_PROMQL = `max by (instance) (mc_media_handler_replacement_retry_budget_seconds{job="${MC_SCRAPE_JOB}"})`;
 
 /**
  * An MC config-echo gauge (`promql`, seconds, one series per instance) as the
- * MAX over every serving MC instance (a ceiling must cover the slowest), each
- * presence-checked, in ms. The twin of Rust `metrics::mc_config_gauge_max`.
+ * MAX over every MC instance that publishes it (a ceiling must cover the
+ * slowest), in ms. The twin of Rust `metrics::mc_config_gauge_max`, which
+ * takes its pod set from the API server; the browser harness makes no kubectl
+ * call (`mhPool.ts`: mh.sh is its only cluster tool), so the instances are
+ * the ones the gauge itself names. Scrape health (`up`) is NOT consulted: it
+ * is a state series, and a ceiling needs no instance filter. NO publishing
+ * instance is a loud failure, never a 0 budget.
  */
 async function mcConfigGaugeMaxMs(promql: string, what: string): Promise<number> {
-  const serving = await servingInstances(MC_SCRAPE_JOB);
-  const values = await valuesForEvery(promql, serving);
+  const values = await promInstantByInstance(promql);
+  if (values.size === 0) {
+    throw new Error(
+      `PRECONDITION (${MC_SCRAPE_JOB}-gauge-absent): no instance publishes \`${promql}\`; ` +
+        `the ${what} cannot be read — a scrape/startup fault, never a zero`,
+    );
+  }
   const max = Math.max(...values.values());
   if (!(max > 0)) {
-    throw new Error(`PRECONDITION: MC publishes a non-positive ${what} (${max})`);
+    throw new Error(
+      `PRECONDITION: MC publishes a non-positive ${what} (${formatInstanceMap(values)})`,
+    );
   }
   return Math.round(max * 1000);
 }
