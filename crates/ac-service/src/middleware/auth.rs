@@ -61,6 +61,11 @@ pub async fn require_service_auth(
     Ok(next.run(req).await)
 }
 
+/// The scope [`require_admin_scope`] demands. In no `ServiceType`'s default
+/// scope set (ADR-0003); held only by the bootstrap admin credential
+/// (`registration_service::ensure_bootstrap_admin`).
+pub const ADMIN_SERVICES_SCOPE: &str = "admin:services";
+
 /// Authentication middleware that validates JWT tokens
 ///
 /// Extracts Bearer token from Authorization header, verifies JWT signature,
@@ -99,7 +104,7 @@ pub async fn require_admin_scope(
     )?;
 
     // Check if token has required scope (admin:services)
-    let required_scope = "admin:services";
+    let required_scope = ADMIN_SERVICES_SCOPE;
     let token_scopes: Vec<&str> = claims.scope.split_whitespace().collect();
 
     if !token_scopes.contains(&required_scope) {

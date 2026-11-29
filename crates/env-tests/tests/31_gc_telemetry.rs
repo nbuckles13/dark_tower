@@ -45,7 +45,6 @@
 #![cfg(feature = "flows")]
 
 use env_tests::cluster::ClusterConnection;
-use env_tests::fixtures::auth_client::{TokenRequest, DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET};
 use env_tests::fixtures::deployment_config::fetch_configmap;
 use env_tests::fixtures::gc_client::GcClient;
 use env_tests::fixtures::gc_fleet::{deployed, live_gc_pods};
@@ -144,14 +143,12 @@ async fn own_user_token(cluster: &ClusterConnection, display_name: &str) -> Stri
         .token
 }
 
-/// A service (client-credentials) token — NOT a user token. The seeded
-/// `test-client` credential (`infra/kind/scripts/deploy.sh:seed_test_data`) is the same one
-/// `24_join_flow.rs` uses for its service-token rejection test.
+/// A service (client-credentials) token — NOT a user token — for a client the calling test
+/// creates for itself. Any valid service token will do, so the client holds no scope.
 async fn service_token(cluster: &ClusterConnection) -> String {
     let auth = AuthClient::new(&cluster.ac_base_url);
-    let request =
-        TokenRequest::client_credentials(DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET, "test:all");
-    auth.issue_token(request)
+    let client = auth.create_owned_client("media-handler", &[]).await;
+    auth.issue_token(client.token_request())
         .await
         .expect("AC should issue a service token")
         .access_token

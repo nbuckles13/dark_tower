@@ -17,7 +17,7 @@
 
 use base64::Engine;
 use env_tests::cluster::ClusterConnection;
-use env_tests::fixtures::auth_client::{TokenRequest, DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET};
+use env_tests::fixtures::auth_client::OwnedClient;
 use env_tests::fixtures::AuthClient;
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,14 @@ struct Claims {
     iat: i64,
     scope: String,
     aud: Option<Vec<String>>,
+}
+
+/// The calling test's own service client. Stands in for a media handler; one scope, so the
+/// scope assertions are not trivially true of an empty set.
+async fn own_client(auth_client: &AuthClient) -> OwnedClient {
+    auth_client
+        .create_owned_client("media-handler", &["service.write.gc"])
+        .await
 }
 
 /// Helper to create a cluster connection for tests.
@@ -45,11 +53,10 @@ async fn test_token_validates_against_jwks() {
     let auth_client = AuthClient::new(&cluster.ac_base_url);
 
     // Issue a token
-    let request =
-        TokenRequest::client_credentials(DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET, "test:all");
+    let client = own_client(&auth_client).await;
 
     let token_response = auth_client
-        .issue_token(request)
+        .issue_token(client.token_request())
         .await
         .expect("Token issuance should succeed");
 
@@ -92,8 +99,16 @@ async fn test_token_validates_against_jwks() {
     let token_data = decode::<Claims>(&token_response.access_token, &decoding_key, &validation)
         .expect("Token should validate against JWKS public key");
 
-    assert_eq!(token_data.claims.sub, DEV_TEST_CLIENT_ID);
-    assert_eq!(token_data.claims.scope, "test:all");
+    assert_eq!(
+        token_data.claims.sub, client.client_id,
+        "`sub` is the id of the client this test created"
+    );
+    assert_eq!(
+        token_data.claims.scope,
+        client.scope(),
+        "`scope` is exactly the client's registered scopes"
+    );
+    assert_eq!(token_data.claims.scope, "service.write.gc");
 }
 
 #[tokio::test]
@@ -102,11 +117,10 @@ async fn test_token_has_expected_claims() {
     let auth_client = AuthClient::new(&cluster.ac_base_url);
 
     // Issue a token
-    let request =
-        TokenRequest::client_credentials(DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET, "test:all");
+    let client = own_client(&auth_client).await;
 
     let token_response = auth_client
-        .issue_token(request)
+        .issue_token(client.token_request())
         .await
         .expect("Token issuance should succeed");
 
@@ -130,16 +144,11 @@ async fn test_cross_replica_token_consistency() {
     // Issue multiple tokens through the load-balanced service
     // With 2 replicas, some requests will hit different pods
     let mut tokens = Vec::new();
+    let client = own_client(&auth_client).await;
 
     for _ in 0..10 {
-        let request = TokenRequest::client_credentials(
-            DEV_TEST_CLIENT_ID,
-            DEV_TEST_CLIENT_SECRET,
-            "test:all",
-        );
-
         let token_response = auth_client
-            .issue_token(request)
+            .issue_token(client.token_request())
             .await
             .expect("Token issuance should succeed");
 
@@ -187,11 +196,10 @@ async fn test_invalid_signature_rejected() {
     let auth_client = AuthClient::new(&cluster.ac_base_url);
 
     // Issue a valid token
-    let request =
-        TokenRequest::client_credentials(DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET, "test:all");
+    let client = own_client(&auth_client).await;
 
     let token_response = auth_client
-        .issue_token(request)
+        .issue_token(client.token_request())
         .await
         .expect("Token issuance should succeed");
 

@@ -10,7 +10,7 @@
 use base64::Engine;
 use chrono::Utc;
 use env_tests::cluster::ClusterConnection;
-use env_tests::fixtures::auth_client::{TokenRequest, DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET};
+use env_tests::fixtures::auth_client::OwnedClient;
 use env_tests::fixtures::AuthClient;
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,14 @@ struct Claims {
     iat: i64,
     scope: String,
     aud: Option<Vec<String>>,
+}
+
+/// The calling test's own service client. Stands in for a media handler; one scope, so the
+/// scope-claim assertions are not trivially true of an empty set.
+async fn own_client(auth_client: &AuthClient) -> OwnedClient {
+    auth_client
+        .create_owned_client("media-handler", &["service.write.gc"])
+        .await
 }
 
 /// Helper to create a cluster connection for tests.
@@ -38,11 +46,10 @@ async fn test_tampered_token_rejected() {
     let auth_client = AuthClient::new(&cluster.ac_base_url);
 
     // Issue a valid token
-    let request =
-        TokenRequest::client_credentials(DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET, "test:all");
+    let client = own_client(&auth_client).await;
 
     let token_response = auth_client
-        .issue_token(request)
+        .issue_token(client.token_request())
         .await
         .expect("Token issuance should succeed");
 
@@ -108,11 +115,10 @@ async fn test_wrong_algorithm_rejected() {
     let auth_client = AuthClient::new(&cluster.ac_base_url);
 
     // Issue a valid EdDSA token
-    let request =
-        TokenRequest::client_credentials(DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET, "test:all");
+    let client = own_client(&auth_client).await;
 
     let token_response = auth_client
-        .issue_token(request)
+        .issue_token(client.token_request())
         .await
         .expect("Token issuance should succeed");
 
@@ -173,11 +179,10 @@ async fn test_missing_required_claims_rejected() {
     let auth_client = AuthClient::new(&cluster.ac_base_url);
 
     // Issue a valid token
-    let request =
-        TokenRequest::client_credentials(DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET, "test:all");
+    let client = own_client(&auth_client).await;
 
     let token_response = auth_client
-        .issue_token(request)
+        .issue_token(client.token_request())
         .await
         .expect("Token issuance should succeed");
 
@@ -212,9 +217,10 @@ async fn test_missing_required_claims_rejected() {
     );
     assert!(claims.exp.unwrap() > 0, "'exp' claim should be positive");
     assert!(claims.iat.unwrap() > 0, "'iat' claim should be positive");
-    assert!(
-        !claims.scope.unwrap().is_empty(),
-        "'scope' claim should not be empty"
+    assert_eq!(
+        claims.scope.unwrap(),
+        client.scope(),
+        "'scope' claim should be exactly the client's registered scopes"
     );
 }
 
@@ -297,11 +303,10 @@ async fn test_iat_claim_is_current() {
     let before_issuance = Utc::now().timestamp();
 
     // Issue a token
-    let request =
-        TokenRequest::client_credentials(DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET, "test:all");
+    let client = own_client(&auth_client).await;
 
     let token_response = auth_client
-        .issue_token(request)
+        .issue_token(client.token_request())
         .await
         .expect("Token issuance should succeed");
 
@@ -354,11 +359,10 @@ async fn test_token_lifetime_is_reasonable() {
     let auth_client = AuthClient::new(&cluster.ac_base_url);
 
     // Issue a token
-    let request =
-        TokenRequest::client_credentials(DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET, "test:all");
+    let client = own_client(&auth_client).await;
 
     let token_response = auth_client
-        .issue_token(request)
+        .issue_token(client.token_request())
         .await
         .expect("Token issuance should succeed");
 
@@ -410,11 +414,10 @@ async fn test_kid_injection_rejected() {
     let auth_client = AuthClient::new(&cluster.ac_base_url);
 
     // Issue a valid token first
-    let request =
-        TokenRequest::client_credentials(DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET, "test:all");
+    let client = own_client(&auth_client).await;
 
     let token_response = auth_client
-        .issue_token(request)
+        .issue_token(client.token_request())
         .await
         .expect("Token issuance should succeed");
 
@@ -491,11 +494,10 @@ async fn test_jwk_header_injection_rejected() {
     let auth_client = AuthClient::new(&cluster.ac_base_url);
 
     // Issue a valid token
-    let request =
-        TokenRequest::client_credentials(DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET, "test:all");
+    let client = own_client(&auth_client).await;
 
     let token_response = auth_client
-        .issue_token(request)
+        .issue_token(client.token_request())
         .await
         .expect("Token issuance should succeed");
 
@@ -567,11 +569,10 @@ async fn test_jku_header_injection_rejected() {
     let auth_client = AuthClient::new(&cluster.ac_base_url);
 
     // Issue a valid token
-    let request =
-        TokenRequest::client_credentials(DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET, "test:all");
+    let client = own_client(&auth_client).await;
 
     let token_response = auth_client
-        .issue_token(request)
+        .issue_token(client.token_request())
         .await
         .expect("Token issuance should succeed");
 

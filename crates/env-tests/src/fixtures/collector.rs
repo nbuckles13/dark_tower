@@ -102,8 +102,9 @@ static TOKEN_KEY_VALUE: LazyLock<Regex> = LazyLock::new(|| {
 /// The ONE secret-field + secret-literal scan, shared by the AC service-log
 /// scan and the collector-log scan so the two cannot drift.
 ///
-/// `known_secrets` are secret VALUES this run used (the dev client secret, plus
-/// any rotated secret); none may appear anywhere in `log`, under any key. An
+/// `known_secrets` are secret VALUES this run used (the secret of the client the
+/// test created, the bootstrap admin secret, plus any rotated secret); none may
+/// appear anywhere in `log`, under any key. An
 /// empty list fails: the literal check is the strongest control.
 ///
 /// # Panics
@@ -140,8 +141,8 @@ pub fn assert_log_has_no_secret_fields(source: &str, log: &str, known_secrets: &
 
 /// Leak-scan a collector log captured AFTER authenticated traffic.
 ///
-/// `known_secrets` are secret VALUES used by this run (e.g. the dev client
-/// secret a caller authenticated with); none may appear anywhere in the log.
+/// `known_secrets` are secret VALUES used by this run (e.g. the client secret
+/// a caller authenticated with); none may appear anywhere in the log.
 ///
 /// Positive controls, so the scan cannot pass vacuously:
 /// - `trace_id` (a fresh id the caller sent as `traceparent` on an
@@ -187,7 +188,10 @@ pub fn assert_collector_log_has_no_secrets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::auth_client::DEV_TEST_CLIENT_SECRET;
+
+    /// A secret-shaped literal for these unit tests only. It is no credential: nothing
+    /// issues or accepts it.
+    const UNIT_TEST_SECRET: &str = "collector-unit-test-secret-not-a-credential";
 
     fn flagged(line: &str) -> bool {
         secret_key_value_pattern().is_match(line) || token_key_value_pattern().is_match(line)
@@ -214,11 +218,11 @@ mod tests {
     }
 
     /// Value-bearing secret fields, in collector `key=value` and JSON
-    /// `"key":"value"` shapes, including the real dev secret.
+    /// `"key":"value"` shapes, including a long secret-shaped value.
     #[test]
     fn secret_fields_with_values_match() {
-        let real = format!("client_secret={DEV_TEST_CLIENT_SECRET}");
-        let real_json = format!(r#""client_secret":"{DEV_TEST_CLIENT_SECRET}""#);
+        let real = format!("client_secret={UNIT_TEST_SECRET}");
+        let real_json = format!(r#""client_secret":"{UNIT_TEST_SECRET}""#);
         for line in [
             real.as_str(),
             real_json.as_str(),
@@ -256,7 +260,7 @@ mod tests {
             &clean_log(),
             TRACE_ID,
             REAL_SHAPED_JWT,
-            &[DEV_TEST_CLIENT_SECRET],
+            &[UNIT_TEST_SECRET],
         );
     }
 
@@ -267,20 +271,15 @@ mod tests {
             "verify_client_secret 0000 1111\n",
             TRACE_ID,
             REAL_SHAPED_JWT,
-            &[DEV_TEST_CLIENT_SECRET],
+            &[UNIT_TEST_SECRET],
         );
     }
 
     #[test]
     #[should_panic(expected = "contains a secret value used by this run")]
     fn known_secret_value_in_log_fails() {
-        let log = format!("{}note {DEV_TEST_CLIENT_SECRET}\n", clean_log());
-        assert_collector_log_has_no_secrets(
-            &log,
-            TRACE_ID,
-            REAL_SHAPED_JWT,
-            &[DEV_TEST_CLIENT_SECRET],
-        );
+        let log = format!("{}note {UNIT_TEST_SECRET}\n", clean_log());
+        assert_collector_log_has_no_secrets(&log, TRACE_ID, REAL_SHAPED_JWT, &[UNIT_TEST_SECRET]);
     }
 
     #[test]
@@ -300,19 +299,14 @@ mod tests {
     #[test]
     #[should_panic(expected = "contains a secret value used by this run")]
     fn secret_literal_under_unknown_key_fails() {
-        let log = format!("x={DEV_TEST_CLIENT_SECRET}\n");
-        assert_log_has_no_secret_fields("test", &log, &[DEV_TEST_CLIENT_SECRET]);
+        let log = format!("x={UNIT_TEST_SECRET}\n");
+        assert_log_has_no_secret_fields("test", &log, &[UNIT_TEST_SECRET]);
     }
 
     #[test]
     #[should_panic(expected = "raw JWTs")]
     fn jwt_shaped_value_in_collector_log_fails() {
         let log = format!("{}leak {REAL_SHAPED_JWT}\n", clean_log());
-        assert_collector_log_has_no_secrets(
-            &log,
-            TRACE_ID,
-            REAL_SHAPED_JWT,
-            &[DEV_TEST_CLIENT_SECRET],
-        );
+        assert_collector_log_has_no_secrets(&log, TRACE_ID, REAL_SHAPED_JWT, &[UNIT_TEST_SECRET]);
     }
 }

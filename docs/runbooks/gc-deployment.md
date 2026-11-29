@@ -931,7 +931,7 @@ kubectl logs deployment/gc-service -n dark-tower --tail=100 | grep -i "token"
 # Test token endpoint directly
 kubectl exec -it <gc-pod> -n dark-tower -- curl -X POST $AC_TOKEN_URL \
   -u "${GC_CLIENT_ID}:${GC_CLIENT_SECRET}" \
-  -d "grant_type=client_credentials"
+  -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials"}'
 
 # Check AC service logs for rejection reasons
 kubectl logs deployment/ac-service -n dark-tower --tail=100 | grep -i "rejected\|invalid"
@@ -1110,10 +1110,12 @@ kill %1
 # Port-forward to pod
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
 
-# Get a service token from AC (requires test credentials)
+# Get a service token from AC. No test client is seeded: create one through AC's admin API
+# first (docs/runbooks/ac-service-deployment.md, "Bootstrap admin client") and export its
+# CLIENT_ID / CLIENT_SECRET.
 TOKEN=$(curl -s -X POST http://ac-service.dark-tower.svc.cluster.local:8082/api/v1/auth/service/token \
-  -u "test-client-id:test-client-secret" \
-  -d "grant_type=client_credentials" | jq -r '.accessToken')
+  -u "$CLIENT_ID:$CLIENT_SECRET" \
+  -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials"}' | jq -r '.accessToken')
 
 # Test authenticated endpoint
 curl -i http://localhost:8080/api/v1/me \
@@ -1123,7 +1125,7 @@ curl -i http://localhost:8080/api/v1/me \
 # HTTP/1.1 200 OK
 # Content-Type: application/json
 #
-# {"sub":"test-client-id","scopes":[...],"serviceType":"..."}
+# {"sub":"<client id>","scopes":[...],"serviceType":"..."}
 
 # Kill port-forward
 kill %1

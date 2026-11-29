@@ -1,0 +1,33 @@
+# Bootstrap admin (strategic merge): hand AC the two optional variables that
+# make it ensure its one `admin:services` credential at startup
+# (crates/ac-service/src/services/registration_service.rs,
+# `ensure_bootstrap_admin`). KIND ONLY: the production base carries no
+# reference to either variable or to this Secret, and with both unset AC
+# bootstraps nothing.
+#
+# The Secret is created by infra/kind/scripts/provision.sh
+# (create_ac_bootstrap_admin_secret) with a random value, only if absent. AC
+# never overwrites the stored secret: if this Secret and the database row
+# disagree, AC refuses to boot (docs/runbooks/ac-service-deployment.md,
+# "Bootstrap admin client").
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: ac-service
+  namespace: dark-tower
+spec:
+  template:
+    spec:
+      containers:
+      - name: ac-service
+        env:
+        - name: AC_BOOTSTRAP_ADMIN_CLIENT_ID
+          valueFrom:
+            secretKeyRef:
+              name: ac-bootstrap-admin
+              key: AC_BOOTSTRAP_ADMIN_CLIENT_ID
+        - name: AC_BOOTSTRAP_ADMIN_CLIENT_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: ac-bootstrap-admin
+              key: AC_BOOTSTRAP_ADMIN_CLIENT_SECRET

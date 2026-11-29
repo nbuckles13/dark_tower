@@ -9,7 +9,7 @@
 
 use env_tests::cluster::ClusterConnection;
 use env_tests::eventual::{assert_eventually, ConsistencyCategory};
-use env_tests::fixtures::auth_client::{TokenRequest, DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET};
+use env_tests::fixtures::auth_client::bootstrap_admin_secret;
 use env_tests::fixtures::collector::{
     assert_collector_log_has_no_secrets, assert_log_has_no_secret_fields, collector_log,
     OTEL_COLLECTOR_SELECTOR,
@@ -185,8 +185,9 @@ async fn test_secrets_not_in_env_vars() {
 
 #[tokio::test]
 async fn test_secrets_not_in_logs() {
-    // Drive secret- and token-bearing traffic FIRST (dev client credentials →
-    // AC, its service token → GC), so both scans below cover it.
+    // Drive secret- and token-bearing traffic FIRST (the bootstrap admin's and
+    // this test's own client's credentials → AC, the client's service token →
+    // GC), so both scans below cover it.
     let traffic = drive_authenticated_traffic().await;
 
     // AC service logs: the same shared secret-field + secret-literal scan as
@@ -236,7 +237,7 @@ async fn test_secrets_not_in_logs() {
          ({} lines in window)",
         logs.lines().count()
     );
-    assert_log_has_no_secret_fields("AC service", &logs, &[DEV_TEST_CLIENT_SECRET]);
+    assert_log_has_no_secret_fields("AC service", &logs, &traffic.secrets());
 
     // JWT tokens are expected in some log contexts (e.g., "issued token"),
     // but shouldn't appear as raw bearer tokens
@@ -251,28 +252,40 @@ async fn test_secrets_not_in_logs() {
 }
 
 /// Token-bearing traffic driven for the leak scans: the fresh trace_id sent on
-/// it and the AC-minted service token.
+/// it, the AC-minted service token, and the two client secrets this run really
+/// sent to AC to get it.
 struct AuthenticatedTraffic {
     trace_id: String,
     token: String,
+    /// The secret of the client this test created (AC also returned it once,
+    /// in the create response).
+    owned_client_secret: String,
+    /// The bootstrap admin secret, sent to AC to create that client.
+    admin_secret: String,
 }
 
-/// Authenticate the dev client with its client secret (AC's client-credentials
-/// path), then send the AC-minted service token to GC `/api/v1/me` — which
-/// validates service tokens — with a fresh `traceparent`. Must get a 2xx so
-/// that request's spans are exported into the scanned window.
+impl AuthenticatedTraffic {
+    /// The secret values the leak scans look for as literals.
+    fn secrets(&self) -> [&str; 2] {
+        [&self.owned_client_secret, &self.admin_secret]
+    }
+}
+
+/// Create this test's own service client (which authenticates the bootstrap
+/// admin with ITS secret), authenticate the new client with its client secret
+/// (AC's client-credentials path), then send the AC-minted service token to GC
+/// `/api/v1/me` — which validates service tokens — with a fresh `traceparent`.
+/// Must get a 2xx so that request's spans are exported into the scanned window.
 async fn drive_authenticated_traffic() -> AuthenticatedTraffic {
     let cluster = cluster().await;
 
     let auth = env_tests::fixtures::AuthClient::new(&cluster.ac_base_url);
+    // Any valid service token will do for `/api/v1/me`: no scope.
+    let client = auth.create_owned_client("media-handler", &[]).await;
     let token = auth
-        .issue_token(TokenRequest::client_credentials(
-            DEV_TEST_CLIENT_ID,
-            DEV_TEST_CLIENT_SECRET,
-            "test:all",
-        ))
+        .issue_token(client.token_request())
         .await
-        .expect("AC should issue the dev client a service token")
+        .expect("AC should issue this test's own client a service token")
         .access_token;
 
     let trace_id = uuid::Uuid::new_v4().simple().to_string();
@@ -296,7 +309,12 @@ async fn drive_authenticated_traffic() -> AuthenticatedTraffic {
         "authenticated GC request should succeed, got {}",
         response.status()
     );
-    AuthenticatedTraffic { trace_id, token }
+    AuthenticatedTraffic {
+        trace_id,
+        token,
+        owned_client_secret: client.client_secret,
+        admin_secret: bootstrap_admin_secret(),
+    }
 }
 
 /// The collector log is a secondary sink for anything a service puts on a span
@@ -306,8 +324,8 @@ async fn drive_authenticated_traffic() -> AuthenticatedTraffic {
 ///
 /// Waits until the traffic's trace_id is in the collector log, then runs the
 /// shared collector scan over that window (trace_id presence, the JWT regex
-/// matching the real token, and the dev client secret literal are its
-/// controls).
+/// matching the real token, and the client secret literals this run sent are
+/// its controls).
 async fn assert_collector_log_has_no_secrets_after_authenticated_traffic(
     traffic: &AuthenticatedTraffic,
 ) {
@@ -324,7 +342,7 @@ async fn assert_collector_log_has_no_secrets_after_authenticated_traffic(
         &log,
         &traffic.trace_id,
         &traffic.token,
-        &[DEV_TEST_CLIENT_SECRET],
+        &traffic.secrets(),
     );
 }
 

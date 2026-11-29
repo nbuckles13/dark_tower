@@ -833,9 +833,16 @@ case "\${args[0]} \${args[1]:-}" in
     [[ "\${STUB_FAIL_AT:-}" != calico ]] || { echo "kubectl stub: calico failed" >&2; exit 1; }
     cp "\${args[2]}" "${MARK}/applied.calico" 2>/dev/null; : > "${MARK}/ran.calico-create"
     exit 0 ;;
+  "get secret")
+    # The bootstrap admin Secret's get-before-create (-o name): present only when a case says so.
+    [[ -z "\${STUB_BOOTSTRAP_ADMIN_EXISTS:-}" ]] || echo "secret/ac-bootstrap-admin"
+    exit 0 ;;
   "create secret")
     [[ "\${STUB_FAIL_AT:-}" != secret ]] || { echo "kubectl stub: secret failed" >&2; exit 1; }
-    printf '%s\n' "\${args[*]}" >> "${MARK}/secrets.calls"; echo "apiVersion: v1"; exit 0 ;;
+    printf '%s\n' "\${args[*]}" >> "${MARK}/secrets.calls"
+    # A value handed over on stdin (--from-file=KEY=/dev/stdin) is recorded apart from argv.
+    case "\${args[*]}" in *=/dev/stdin*) cat > "${MARK}/secret.stdin" ;; esac
+    echo "apiVersion: v1"; exit 0 ;;
   "create namespace") echo "apiVersion: v1"; exit 0 ;;
   "apply -f"|"wait --for=condition=Ready") cat >/dev/null 2>&1 || true; exit 0 ;;
   "get pods") echo "calico-node-x 1/1 Running"; exit 0 ;;
@@ -948,7 +955,23 @@ assert_rc "prov-fresh-secrets-created" 0 "$([[ -s "${MARK}/secrets.calls" ]] && 
 pg_pw="$(awk '/^  POSTGRES_PASSWORD:/{print $2}' "$PTREE/infra/services/postgres/secret.yaml")"
 assert_status "prov-ac-db-url-derived" "DATABASE_URL=postgresql://darktower:${pg_pw}@postgres" "$(cat "${MARK}/secrets.calls" 2>/dev/null)"
 assert_absent "prov-ac-db-url-no-literal-in-script" "dev_password_change_in_production" "$(grep -v '^[[:space:]]*#' "${REPO_ROOT}/infra/kind/scripts/provision.sh")"
+# The AC bootstrap admin Secret: created on a fresh cluster, its own Secret, the random value
+# handed to kubectl on STDIN (never argv), 64 hex characters, never printed.
+assert_status "prov-bootstrap-admin-created" "create secret generic ac-bootstrap-admin --from-literal=AC_BOOTSTRAP_ADMIN_CLIENT_ID=ac-bootstrap-admin --from-file=AC_BOOTSTRAP_ADMIN_CLIENT_SECRET=/dev/stdin" "$(cat "${MARK}/secrets.calls" 2>/dev/null)"
+bootstrap_secret="$(cat "${MARK}/secret.stdin" 2>/dev/null)"
+assert_rc "prov-bootstrap-admin-secret-is-64-hex" 0 "$([[ "$bootstrap_secret" =~ ^[0-9a-f]{64}$ ]] && echo 0 || echo 1)"
+assert_rc "prov-bootstrap-admin-secret-not-in-argv-or-output" 0 "$([[ -n "$bootstrap_secret" ]] && ! grep -qF -- "$bootstrap_secret" "${MARK}/kubectl.calls" "${MARK}/secrets.calls" && ! grep -qF -- "$bootstrap_secret" <<< "$P_OUT" && echo 0 || echo 1)"
 first_hash="$(cat "$PSTATE/rec.hash")"
+
+# --- (P1b) the bootstrap admin Secret is created ONLY IF ABSENT ----------------------------
+# AC refuses to boot when the configured secret is not the stored one, so an existing Secret
+# is never regenerated. Positive control: the step ran (it asked), and create_ac_secrets'
+# own Secret was still created.
+reset_marks
+STUB_BOOTSTRAP_ADMIN_EXISTS=1 psrc 'create_ac_secrets; create_ac_bootstrap_admin_secret' >/dev/null 2>&1
+assert_status "prov-bootstrap-admin-existing-was-asked" "get secret ac-bootstrap-admin" "$(cat "${MARK}/kubectl.calls" 2>/dev/null)"
+assert_status "prov-bootstrap-admin-existing-control" "create secret generic ac-service-secrets" "$(cat "${MARK}/secrets.calls" 2>/dev/null)"
+assert_absent "prov-bootstrap-admin-existing-untouched" "create secret generic ac-bootstrap-admin" "$(cat "${MARK}/secrets.calls" 2>/dev/null)"
 
 # --- (P2) unchanged -> no-op (no delete, no create, no new record) ------------------------
 reset_marks

@@ -827,6 +827,11 @@ There is no getUserMedia, no camera and no browser flag. Each WebCodecs step is 
 | -------------------------------- | --------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
 | `media-codec-profile-unresolved` | Phase 1g cannot resolve exactly one deployed generation, or cannot read it. Decided pre-suite, so neither suite runs. | PRECONDITION_FAILURE, exit 2 |
 | `browser-vp8-unsupported`        | An UNSUPPORTED verdict, and only that.                                                                                | PRECONDITION_FAILURE, exit 2 |
+| `bootstrap-admin-secret-missing` | Phase 1h cannot read AC's bootstrap admin credential from the cluster. Decided pre-suite, so neither suite runs.      | PRECONDITION_FAILURE, exit 2 |
+
+Layer 7 exports that credential to this suite as `E2E_ADMIN_CLIENT_ID` /
+`E2E_ADMIN_CLIENT_SECRET` (the same values the Rust suite gets as `ENV_TEST_ADMIN_*`). No
+spec reads them yet: no spec uses a service token.
 
 How an unsupported verdict is routed:
 

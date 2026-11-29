@@ -465,6 +465,43 @@ create_ac_secrets() {
     log_info "AC service secrets created."
 }
 
+# Create the AC bootstrap admin Secret — ONLY IF ABSENT. AC creates its one
+# `admin:services` credential from these two keys at startup and afterwards
+# refuses to boot when the configured secret is not the stored one (it never
+# overwrites it), so this Secret must not be regenerated beside a database
+# that already holds the row. Hence its own Secret (create_ac_secrets
+# re-applies `ac-service-secrets` whole) and get-before-create.
+#
+# The secret is 32 random bytes, hex-encoded (64 bytes on the wire; AC accepts
+# 32-72), generated here and never printed: it reaches kubectl on stdin, not
+# argv. Consumers read it back from the cluster (scripts/layer7.sh Phase 1h).
+# The env wiring lives in the Kind overlay only
+# (infra/kubernetes/overlays/kind/services/ac-service/statefulset-bootstrap-admin-patch.yaml).
+AC_BOOTSTRAP_ADMIN_SECRET_NAME="ac-bootstrap-admin"
+create_ac_bootstrap_admin_secret() {
+    log_step "Creating the AC bootstrap admin Secret (only if absent)..."
+
+    local existing secret
+    existing="$(${KUBECTL} get secret "${AC_BOOTSTRAP_ADMIN_SECRET_NAME}" -n dark-tower --ignore-not-found -o name)" || return 1
+    if [[ -n "${existing}" ]]; then
+        log_info "Secret ${AC_BOOTSTRAP_ADMIN_SECRET_NAME} already exists; left untouched."
+        return 0
+    fi
+
+    secret="$(head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n')" || return 1
+    if [[ ! "${secret}" =~ ^[0-9a-f]{64}$ ]]; then
+        log_error "Could not generate the AC bootstrap admin secret (expected 64 hex characters from /dev/urandom)"
+        return 1
+    fi
+
+    printf '%s' "${secret}" | ${KUBECTL} create secret generic "${AC_BOOTSTRAP_ADMIN_SECRET_NAME}" \
+        --from-literal=AC_BOOTSTRAP_ADMIN_CLIENT_ID="${AC_BOOTSTRAP_ADMIN_SECRET_NAME}" \
+        --from-file=AC_BOOTSTRAP_ADMIN_CLIENT_SECRET=/dev/stdin \
+        -n dark-tower >/dev/null
+
+    log_info "AC bootstrap admin Secret created."
+}
+
 # Create a WebTransport TLS Secret from the materialized leaf.
 # Usage: create_tls_secret <mc|mh>
 create_tls_secret() {
@@ -698,6 +735,7 @@ main() {
     pstep install_calico
     pstep create_namespaces
     pstep create_ac_secrets
+    pstep create_ac_bootstrap_admin_secret
     pstep create_tls_secret mc
     pstep create_tls_secret mh
     # Record only what was built: a tree edit during the build fails loudly

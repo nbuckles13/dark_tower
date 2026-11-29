@@ -382,6 +382,7 @@ mod tests {
                 crate::config::RECOMMENDED_REGISTRATION_RATE_LIMIT_MAX_ATTEMPTS,
             cluster_name: "test-cluster".to_string(),
             drain_seconds: 0,
+            bootstrap_admin: None,
         };
         let state = Arc::new(auth_handler::AppState {
             pool: pool.clone(),
@@ -437,6 +438,7 @@ mod tests {
                 crate::config::RECOMMENDED_REGISTRATION_RATE_LIMIT_MAX_ATTEMPTS,
             cluster_name: "test-cluster".to_string(),
             drain_seconds: 0,
+            bootstrap_admin: None,
         };
         let state = Arc::new(auth_handler::AppState {
             pool: pool.clone(),

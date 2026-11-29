@@ -23,7 +23,6 @@
 #![cfg(feature = "flows")]
 
 use env_tests::cluster::ClusterConnection;
-use env_tests::fixtures::auth_client::{TokenRequest, DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET};
 use env_tests::fixtures::gc_client::{CreateMeetingRequest, GcClient, GcClientError};
 use env_tests::fixtures::mc_session::{self, McSession};
 use env_tests::fixtures::AuthClient;
@@ -233,10 +232,10 @@ async fn test_gc_join_rejects_service_token() {
     let gc_client = GcClient::new(&cluster.gc_base_url);
 
     // Get a service token (client_credentials flow)
-    let token_request =
-        TokenRequest::client_credentials(DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET, "test:all");
+    // Any valid service token will do: the test's own client, holding no scope.
+    let service_client = auth_client.create_owned_client("media-handler", &[]).await;
     let token_response = auth_client
-        .issue_token(token_request)
+        .issue_token(service_client.token_request())
         .await
         .expect("Should issue service token");
 

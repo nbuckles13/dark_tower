@@ -567,9 +567,18 @@ Before other services (GC, MC, MH) can authenticate, they must be registered wit
 cargo run --bin auth-controller
 ```
 
-**2. Register a service**:
+**2. Register a service** through the admin API, with a token for the bootstrap admin
+client (start AC with `AC_BOOTSTRAP_ADMIN_CLIENT_ID` and `AC_BOOTSTRAP_ADMIN_CLIENT_SECRET`
+set; the secret is 32-72 bytes — see `docs/runbooks/ac-service-deployment.md`, "Bootstrap
+admin client"):
 ```bash
-./scripts/register-service.sh global-controller us-west-1
+ADMIN_TOKEN=$(curl -sf -X POST http://localhost:8082/api/v1/auth/service/token \
+  -H 'Content-Type: application/json' \
+  -d "{\"grant_type\":\"client_credentials\",\"client_id\":\"$AC_BOOTSTRAP_ADMIN_CLIENT_ID\",\"client_secret\":\"$AC_BOOTSTRAP_ADMIN_CLIENT_SECRET\"}" \
+  | jq -r .accessToken)
+curl -sf -X POST http://localhost:8082/api/v1/admin/clients \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"service_type":"global-controller","region":"us-west-1"}'
 ```
 
 This returns `client_id` and `client_secret`. Save these to the service's `.env`:

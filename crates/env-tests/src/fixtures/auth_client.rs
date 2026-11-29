@@ -175,10 +175,57 @@ pub fn org_subdomain() -> Result<String, OrgSubdomainError> {
     Ok(resolved)
 }
 
-/// The dev client-credentials client seeded into every Kind cluster.
-pub const DEV_TEST_CLIENT_ID: &str = "test-client";
-/// Secret of [`DEV_TEST_CLIENT_ID`] (dev-only seed value).
-pub const DEV_TEST_CLIENT_SECRET: &str = "test-client-secret-dev-999";
+/// Environment variable carrying the client id of AC's bootstrap admin credential.
+///
+/// REQUIRED by every test that creates a service client, with NO default: the credential is
+/// random per cluster (`infra/kind/scripts/provision.sh:create_ac_bootstrap_admin_secret`).
+/// `scripts/layer7.sh` Phase 1h reads it from the cluster and exports it.
+pub const ADMIN_CLIENT_ID_VAR: &str = "ENV_TEST_ADMIN_CLIENT_ID";
+/// Environment variable carrying the bootstrap admin credential's secret. Never print it.
+pub const ADMIN_CLIENT_SECRET_VAR: &str = "ENV_TEST_ADMIN_CLIENT_SECRET";
+
+/// AC's bootstrap admin credential, as exported to the suite.
+struct BootstrapAdmin {
+    client_id: String,
+    client_secret: String,
+}
+
+/// Read one of the two bootstrap admin variables; unset or empty is a PRECONDITION panic
+/// naming the variable (never a value).
+fn required_admin_var(name: &str) -> String {
+    match std::env::var(name) {
+        Ok(v) if !v.is_empty() => v,
+        _ => panic!(
+            "PRECONDITION (bootstrap-admin-env-missing): {name} is required but unset or empty.\n\
+             A test creates its own service client through AC's admin API, with a token for \
+             AC's bootstrap admin credential. `scripts/layer7.sh` Phase 1h reads that \
+             credential from the cluster and exports {ADMIN_CLIENT_ID_VAR} and \
+             {ADMIN_CLIENT_SECRET_VAR}; inside a devloop this means Phase 1h did not run or \
+             did not export.\n\
+             For a STANDALONE run, export both from the cluster's Secret:\n\
+             \n    kubectl -n dark-tower get secret ac-bootstrap-admin -o json\n\n\
+             (keys AC_BOOTSTRAP_ADMIN_CLIENT_ID / AC_BOOTSTRAP_ADMIN_CLIENT_SECRET, base64). \
+             There is no seeded test client and no default."
+        ),
+    }
+}
+
+fn bootstrap_admin() -> BootstrapAdmin {
+    BootstrapAdmin {
+        client_id: required_admin_var(ADMIN_CLIENT_ID_VAR),
+        client_secret: required_admin_var(ADMIN_CLIENT_SECRET_VAR),
+    }
+}
+
+/// The bootstrap admin credential's secret — a secret this run really sends to AC, for leak
+/// scans. Never print it.
+///
+/// # Panics
+///
+/// PRECONDITION, when [`ADMIN_CLIENT_SECRET_VAR`] is unset or empty.
+pub fn bootstrap_admin_secret() -> String {
+    required_admin_var(ADMIN_CLIENT_SECRET_VAR)
+}
 
 /// OAuth 2.0 token request.
 #[derive(Debug, Serialize)]
@@ -452,6 +499,180 @@ impl AuthClient {
             display_name: request.display_name,
             token: response.access_token,
             password: request.password,
+        }
+    }
+}
+
+/// A service (client-credentials) client ONE test created for itself through AC's admin API
+/// and owns for its lifetime.
+///
+/// The suite's ownership rule (README, "Ownership rule: a test uses resources it owns and can
+/// uniquely identify"): a test never borrows another test's client. A shared client couples
+/// tests through AC's per-credential failed-attempt lockout — one test's deliberate wrong
+/// secrets lock every other test out — which is why this type has no process-wide cache.
+/// Clients are not cleaned up: AC only soft-deletes, and the secret dies with the process.
+pub struct OwnedClient {
+    /// AC's credential id (the admin API's `{id}`).
+    pub id: Uuid,
+    /// The OAuth client id — the `sub` of this client's tokens.
+    pub client_id: String,
+    /// The client secret, shown once by AC at creation. Never print it.
+    pub client_secret: String,
+    /// The service type this client was created as (its tokens' `service_type` claim).
+    pub service_type: String,
+    /// The scopes AC has registered for this client, in AC's order: exactly what the test
+    /// asked for.
+    pub scopes: Vec<String>,
+}
+
+impl OwnedClient {
+    /// A client-credentials request for this client that asks for no particular scope, so
+    /// AC issues every registered one ([`OwnedClient::scope`]).
+    pub fn token_request(&self) -> TokenRequest {
+        TokenRequest::client_credentials(&self.client_id, &self.client_secret, "")
+    }
+
+    /// The registered scopes as AC renders them in a token response and the `scope` claim:
+    /// space-separated, empty when the client holds none.
+    pub fn scope(&self) -> String {
+        self.scopes.join(" ")
+    }
+}
+
+impl std::fmt::Debug for OwnedClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedClient")
+            .field("id", &self.id)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[REDACTED]")
+            .field("service_type", &self.service_type)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
+}
+
+/// AC's `POST /api/v1/admin/clients` response.
+#[derive(Deserialize)]
+struct CreatedClient {
+    id: Uuid,
+    client_id: String,
+    client_secret: String,
+    service_type: String,
+}
+
+/// AC's `PUT /api/v1/admin/clients/{id}` response (the fields this fixture reads).
+#[derive(Deserialize)]
+struct ClientDetail {
+    scopes: Vec<String>,
+}
+
+impl AuthClient {
+    /// Create a fresh service client for the calling test (the ONE home of "give this test
+    /// its own client"), of `service_type`, holding EXACTLY `scopes`.
+    ///
+    /// `service_type` is the service the test stands in for (`global-controller`,
+    /// `meeting-controller` or `media-handler`); there is deliberately no default, because
+    /// every type's default scope set is a real privilege. AC creates a client with its
+    /// type's default scopes and lets an admin only NARROW them, so `scopes` must be a
+    /// subset of that type's defaults — pass exactly what the test needs, `&[]` when it
+    /// needs only "a valid service token".
+    ///
+    /// Three AC requests: a token for the bootstrap admin credential
+    /// ([`ADMIN_CLIENT_ID_VAR`] / [`ADMIN_CLIENT_SECRET_VAR`]), the create, and the narrowing
+    /// PUT (always sent, so the registered scopes are read back from AC rather than assumed).
+    ///
+    /// # Panics
+    ///
+    /// PRECONDITION when the admin variables are unset or AC refuses the admin credential
+    /// (a provisioning fault, not the test's); otherwise when AC refuses the create or the
+    /// narrowing, or registers different scopes than asked. Messages name the service type,
+    /// the scopes and AC's answer, never a credential.
+    pub async fn create_owned_client(&self, service_type: &str, scopes: &[&str]) -> OwnedClient {
+        let admin = bootstrap_admin();
+        let admin_token = self
+            .issue_token(TokenRequest::client_credentials(
+                &admin.client_id,
+                &admin.client_secret,
+                "",
+            ))
+            .await
+            .unwrap_or_else(|e| match &e {
+                AuthClientError::IssuanceFailed { status: 401, .. } => panic!(
+                    "PRECONDITION (bootstrap-admin-refused): AC refused the bootstrap admin \
+                     credential from {ADMIN_CLIENT_ID_VAR} / {ADMIN_CLIENT_SECRET_VAR} — a \
+                     CREDENTIAL fault: the exported values and AC's stored bootstrap admin \
+                     disagree. Not a fault of the test creating a {service_type} client. {e}"
+                ),
+                AuthClientError::IssuanceFailed { status: 429, .. } => panic!(
+                    "PRECONDITION (bootstrap-admin-locked-out): AC is rate-limiting the \
+                     bootstrap admin credential after failed logins; it clears when AC's \
+                     lockout window passes. Not a fault of the test creating a \
+                     {service_type} client. {e}"
+                ),
+                _ => panic!(
+                    "AC did not issue a token for the bootstrap admin credential (needed to \
+                     create a {service_type} client), and not by refusing the credential: {e}"
+                ),
+            })
+            .access_token;
+
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let response = self
+            .http_client
+            .post(format!("{}/api/v1/admin/clients", self.base_url))
+            .bearer_auth(&admin_token)
+            .json(&serde_json::json!({ "service_type": service_type }))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("AC create-client request for {service_type}: {e}"));
+        let status = response.status();
+        if !status.is_success() {
+            // An error body carries no credential (the secret exists only on success).
+            let body = response.text().await.unwrap_or_default();
+            panic!("AC should create a {service_type} client, got {status}: {body}");
+        }
+        let created: CreatedClient = response.json().await.unwrap_or_else(|e| {
+            panic!("AC create-client response for {service_type} should parse: {e}")
+        });
+
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let response = self
+            .http_client
+            .put(format!(
+                "{}/api/v1/admin/clients/{}",
+                self.base_url, created.id
+            ))
+            .bearer_auth(&admin_token)
+            .json(&serde_json::json!({ "scopes": scopes }))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("AC narrow-scopes request for {service_type}: {e}"));
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            panic!(
+                "AC should narrow the {service_type} client to {scopes:?} (a subset of that \
+                 type's default scopes), got {status}: {body}"
+            );
+        }
+        let detail: ClientDetail = response.json().await.unwrap_or_else(|e| {
+            panic!("AC narrow-scopes response for {service_type} should parse: {e}")
+        });
+        let mut registered: Vec<&str> = detail.scopes.iter().map(String::as_str).collect();
+        let mut asked = scopes.to_vec();
+        registered.sort_unstable();
+        asked.sort_unstable();
+        assert_eq!(
+            registered, asked,
+            "AC should register exactly the scopes asked for the {service_type} client"
+        );
+
+        OwnedClient {
+            id: created.id,
+            client_id: created.client_id,
+            client_secret: created.client_secret,
+            service_type: created.service_type,
+            scopes: detail.scopes,
         }
     }
 }
