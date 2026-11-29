@@ -11,22 +11,15 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use uuid::Uuid;
-
-use crate::cluster::ClusterConnection;
 use crate::eventual::ConsistencyCategory;
 use crate::fixtures::deployment_config::{cm_value, parse_positive, LivePod};
 use crate::fixtures::kube::{
     is_terminating, max_termination_grace, pods_json, resolve_generation, settled_serving_pods,
     REDEPLOY_HINT,
 };
-use crate::fixtures::loki::{
-    control_grpc_path, since_now_ns, Scope, ScopeKey, GC_UNKNOWN_GRPC_PATH,
-};
 use crate::fixtures::metrics::{
     agreed_value, format_instance_map, instance_for_pod_ip, PrometheusClient,
 };
-use crate::fixtures::mh_grpc;
 
 /// The label every GC pod carries (`infra/services/gc-service/deployment.yaml`).
 pub const GC_SELECTOR: &str = "app=gc-service";
@@ -144,129 +137,6 @@ pub async fn live_gc_pods() -> GcPods {
         items,
         serving,
         configmap,
-    }
-}
-
-/// The name of GC's gRPC container port
-/// (`infra/services/gc-service/deployment.yaml`); the NUMBER is read from the
-/// live pod spec.
-pub const GC_GRPC_PORT_NAME: &str = "grpc";
-
-/// PURE: the container port named `name` in `pod`'s spec.
-///
-/// # Errors
-/// No container of the pod declares a port of that name.
-pub fn named_container_port(pod: &Value, name: &str) -> Result<u16, String> {
-    pod.pointer("/spec/containers")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c.get("ports").and_then(Value::as_array))
-        .flatten()
-        .find(|p| p.get("name").and_then(Value::as_str) == Some(name))
-        .and_then(|p| p.get("containerPort").and_then(Value::as_u64))
-        .and_then(|p| u16::try_from(p).ok())
-        .filter(|p| *p != 0)
-        .ok_or_else(|| format!("no container port named `{name}` in the pod spec"))
-}
-
-/// THE ingestion control for an ABSENCE read over GC's log lines ("GC never
-/// rejected this handler", "GC accepted it exactly once").
-///
-/// GC has N replicas, each logging to its own file, so a line of ANOTHER
-/// replica can still be un-ingested when the awaited line of one replica has
-/// arrived. GC writes no periodic line, and the test's requests reach GC
-/// through a load-balanced Service, so no line the scenario awaits anyway is
-/// known to come from every replica. The control therefore makes each serving
-/// GC pod write one line of its own — `mh_grpc::gc_unknown_path_probe`, on a
-/// path carrying a fresh marker — and awaits that line in each pod's own Loki
-/// stream ([`GC_UNKNOWN_GRPC_PATH`]). Promtail tails one pod's file in order
-/// and ships its batches in order, so once a pod's marker line is in Loki,
-/// every line that pod wrote BEFORE the probe is too.
-///
-/// LIMITS, stated where the read is made:
-/// - it bounds lines written before the probe; "none" / "exactly one" are
-///   claims up to that moment, never about the future;
-/// - it covers the replicas serving at [`Self::ingested`]. A replica that
-///   wrote a line and was then REPLACED would escape it, so the control is
-///   taken at the start of the window ([`Self::begin`]) and FAILS
-///   (`gc-pods-changed`) if the serving set differs at the read;
-/// - "in order" is promtail's file-tailing contract, not something Loki
-///   states per query.
-pub struct GcLogControl {
-    pods: Vec<String>,
-}
-
-impl GcLogControl {
-    /// Record the serving GC replica set. Call BEFORE the first moment a line
-    /// under test can be written.
-    ///
-    /// # Panics
-    /// PRECONDITION from [`live_gc_pods`].
-    pub async fn begin() -> Self {
-        Self {
-            pods: live_gc_pods().await.names(),
-        }
-    }
-
-    /// Every GC replica's stream is ingested past NOW: each serving pod is
-    /// made to write its marker line, and each line is awaited in that pod's
-    /// stream (the log-ingest bound; a failure bound only, no sleep). Only
-    /// after this returns is "no such GC line" evidence.
-    ///
-    /// # Panics
-    /// `{phase} (gc-pods-changed)`, `{phase} (gc-log-control-not-ingested)`,
-    /// or a PRECONDITION from the probe.
-    pub async fn ingested(&self, phase: &str, cluster: &ClusterConnection, loki: &str) {
-        let now = live_gc_pods().await;
-        assert_eq!(
-            now.names(),
-            self.pods,
-            "{phase} (gc-pods-changed): the serving GC replica set changed inside the window an \
-             absence is claimed over, so a replaced replica's lines cannot be bounded"
-        );
-        let token = mh_grpc::mc_gc_token(&cluster.ac_base_url).await;
-        let marker = Uuid::new_v4();
-        let path = control_grpc_path(marker);
-        let since_ns = since_now_ns();
-        let mut ports = Vec::new();
-        for item in &now.items {
-            let name = item
-                .pointer("/metadata/name")
-                .and_then(Value::as_str)
-                .expect("a listed pod has a name");
-            let port = named_container_port(item, GC_GRPC_PORT_NAME).unwrap_or_else(|e| {
-                panic!("PRECONDITION (gc-log-control-port): GC pod {name}: {e}")
-            });
-            ports.push((name.to_string(), port));
-        }
-        for (pod, port) in &ports {
-            mh_grpc::gc_unknown_path_probe(pod, *port, &token, &path).await;
-        }
-        let ingest = ConsistencyCategory::LogAggregation.timeout();
-        for (pod, _) in &ports {
-            let key = ScopeKey::grpc_path(marker)
-                .on_pod(pod)
-                .unwrap_or_else(|e| panic!("PRECONDITION (loki-scope): {e}"));
-            Scope {
-                cluster,
-                loki: loki.to_string(),
-                key,
-                since_ns,
-            }
-            .await_entry(
-                GC_UNKNOWN_GRPC_PATH,
-                ingest,
-                Duration::from_secs(1),
-                &format!("{phase} (gc-log-control-not-ingested)"),
-                |es| (!es.is_empty()).then_some(0),
-            )
-            .await;
-        }
-        eprintln!(
-            "{phase}: GC log control ingested from every serving replica {:?}",
-            self.pods
-        );
     }
 }
 
@@ -717,18 +587,6 @@ pub fn const_duration_secs(source: &str, name: &str) -> Result<Duration, String>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_grpc_port_is_read_from_the_pod_spec_by_name() {
-        let pod = serde_json::json!({"spec": {"containers": [
-            {"name": "sidecar"},
-            {"name": "gc-service", "ports": [
-                {"name": "http", "containerPort": 8080},
-                {"name": "grpc", "containerPort": 50051}]}]}});
-        assert_eq!(named_container_port(&pod, GC_GRPC_PORT_NAME), Ok(50051));
-        assert!(named_container_port(&pod, "quic").is_err());
-        assert!(named_container_port(&serde_json::json!({}), "grpc").is_err());
-    }
 
     #[test]
     fn const_duration_secs_reads_one_from_secs_and_fails_closed() {

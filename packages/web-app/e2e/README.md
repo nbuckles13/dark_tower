@@ -23,9 +23,10 @@ authoritative for what it covers.
 
 **No spec waits on or asserts on a Prometheus counter** (the evidence rule in
 `crates/env-tests/README.md`): a counter is process-wide, so it is never
-evidence about one spec's meeting. Server-side proof about a spec's own meeting
-is MC's per-meeting log lines (`e2e/mcLoki.ts`, each pinned to its Rust
-`LogLine` and through it to the emitter). No counter decorates a failure
+evidence about one spec's meeting. **No spec reads a log line either**: a spec
+asserts what its own pages observe (the bus, the DOM, the wire), and a
+server-side reason, trigger or count is asserted in that service's own tests.
+No counter decorates a failure
 message either: the missing-sender (S1) and video failure diagnostics that read
 MH's and MC's counters were deleted (2026-11-28), and a failure carries what
 the pages themselves saw. What `e2e/mcMetrics.ts` — the one home of the suite's
@@ -283,20 +284,22 @@ fixture-teardown slot, so they also run when the test times out:
   couple through a shared counter.
 - **After each leg, on every exit path:** each of these steps is explicit and
   asserted:
-  1. every context leaves and closes (its GC meeting id and MC participant
-     id recorded first);
-  2. EACH meeting the leg opened (placement misses included) is PROVED ended
-     and released on MC from its own Loki lines (`mcLoki.ts`, the twin of
-     Rust `fixtures/meeting_end.rs`), BEFORE the owner teardown: one departure
-     line per participant (`departure-never-seen`), exactly one end
-     (`meeting-not-ended`) and one complete release (`meeting-not-released`).
-     The meeting id comes from the page's own GC join responses
-     (`meeting-id-unresolved`), the incarnation from MC's created line
-     (`created-never-seen`). Needs `E2E_LOKI_URL` (Layer 7 exports it). A
-     departure is ONLY MC's "Participant left (LeaveRequest)" line: the SDK's
-     `disconnect()` sends a LeaveRequest and MC removes the participant at
-     once, so this step costs about one log-ingest latency; a grace-expiry or
-     clean-close departure (a lost leave) FAILS it;
+  1. every context LEAVES and closes, and each leave must be ACKNOWLEDGED by
+     MC (`leaveGracefully`: MC closed the session after the SDK's
+     LeaveRequest, so it removed that participant at once; anything else —
+     the 1 s leave bound, a failed write — FAILS the step). This is every
+     member of every meeting the leg opened, placement misses included,
+     BEFORE the owner teardown;
+  2. THE MEETINGS END BY THOSE LEAVES. A browser has no probe for "MC ended
+     this meeting and released it on its handlers", and no log line is read,
+     so the leg asserts what a page can observe (step 1) and relies on MC's
+     own rule — the last LeaveRequest ends the meeting at once and releases
+     it on every handler — which is asserted in-process
+     (`crates/mc-service/tests/meeting_teardown_integration.rs`:
+     `a_leave_request_removes_at_once_and_the_last_one_ends_the_meeting`,
+     `the_last_leave_releases_every_handler_once_after_its_pushes_stopped`).
+     The Rust legs additionally ask the handlers themselves
+     (`fixtures/meeting_end.rs`);
   3. `mh.sh drain --all --owner <run>` runs, with the leak check;
   4. no GC replica still counts a removed MH as selectable (the
      `gc_fleet::wait_removed_mh_unselectable` twin);
@@ -398,8 +401,8 @@ then check `"$DT_MH_SH" list` (`baseline` slots only, B of them serving).
 
 1. **Kind cluster with AC+GC+MC+MH _and_ the observability stack**:
    `infra/kind/scripts/setup.sh`. Prometheus is **required** (the
-   loaded-alert-rule check, the MH-replacement bounds), and so is Loki
-   (the MH-replacement meeting-end proof);
+   loaded-alert-rule check, the MH-replacement bounds); Loki is not read by
+   any spec;
    the environment root always deploys it, so if it is missing the stack is
    not up or not Ready yet.
 2. **Dev WebTransport certs**: `scripts/generate-dev-certs.sh` (writes
@@ -472,7 +475,6 @@ ports.json, so a pipeline run needs none of the manual env knobs below —
 | `E2E_AC_URL`         | `http://127.0.0.1:8443`                       | AC NodePort (health probe)                                         |
 | `E2E_GC_URL`         | `http://127.0.0.1:8444`                       | GC NodePort (health probe + `bootstrapMeeting`)                    |
 | `E2E_PROMETHEUS_URL` | `http://127.0.0.1:9090`                       | Loaded alert rule, config gauges, MH-leg scrape and settle reads   |
-| `E2E_LOKI_URL`       | **required — no default**                     | MC's per-meeting log lines (`mcLoki.ts`); probed at `/ready`       |
 | `DT_MH_SH`           | **required by `mh-replacement` — no default** | Absolute path of `infra/kind/scripts/mh.sh` (Layer 7 exports it)   |
 | `DT_CLUSTER_NAME`    | **required by `mh-replacement` — no default** | The Kind cluster mh.sh targets (`kind-<name>`; Layer 7 exports it) |
 
@@ -644,8 +646,7 @@ Building blocks for the N+1 specs; each module header carries the detail.
 - **`retries: 0`** (ADR-0028): a failure is real. Fix it or delete the test —
   never mask with retries.
 - **Timeouts**: 120s/test ceiling; assertion-meaningful waits are tighter (5s
-  roster propagation; the log-ingest ceiling for assertion (d), see
-  `mcLoki.ts`).
+  roster propagation).
 
 ## Artifacts & triage
 

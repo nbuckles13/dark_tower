@@ -23,7 +23,6 @@ import {
   GC_SETTLE_RECOMPUTE_SERIES,
   GC_SETTLE_RECOMPUTE_SUCCESS,
   GC_SETTLE_STATES,
-  LOG_AGGREGATION_CEILING_MS,
   METRICS_SCRAPE_CEILING_MS,
   OWNED_MH_NOT_PLACED,
   PLACEMENT_MISS_CEILING,
@@ -302,11 +301,8 @@ describe('drift pins (one Rust home each)', () => {
         eventual,
       )?.[1];
     const scrape = ceiling('MetricsScrape');
-    const logs = ceiling('LogAggregation');
     expect(scrape, 'positive control').toBeTruthy();
-    expect(logs, 'positive control').toBeTruthy();
     expect(METRICS_SCRAPE_CEILING_MS).toBe(Number(scrape) * 1000);
-    expect(LOG_AGGREGATION_CEILING_MS).toBe(Number(logs) * 1000);
   });
 
   test('GC health tick: the TS reader parses the source line the Rust twin reads', () => {

@@ -16,8 +16,7 @@
 //     legs' bounds.
 //   * ONE counter delta, until a GC API replaces it: the GC recompute tick
 //     (`gcRecomputeSuccessByInstance`, `mhLeg.ts`'s settle wait).
-// Server-side proof about a spec's own meeting comes from MC's per-meeting
-// log lines (`mcLoki.ts`).
+// No spec reads a log line: a spec asserts what its own pages observe.
 //
 // Per-instance maps: every read is `... by (instance)` as {instance -> value}.
 // The label is `instance` (NOT `pod`): the mc/mh scrape jobs use `role: pod`
@@ -41,7 +40,7 @@ import {
   type PromResultRow,
 } from './instanceCounters.js';
 import { clientNamesIn } from './clientMetricNames.js';
-import { GC_SCRAPE_JOB, MC_SCRAPE_JOB, MH_SCRAPE_JOB } from './mhLegRules.js';
+import { GC_SCRAPE_JOB, MC_SCRAPE_JOB } from './mhLegRules.js';
 
 interface PromQueryResponse {
   readonly status?: string;
@@ -153,13 +152,6 @@ const GC_SELECTABLE_PROMQL = `sum by (instance) (${GC_SETTLE_HEALTHY_SERIES}{sta
 const GC_RECOMPUTE_PROMQL = `sum by (instance) (${GC_SETTLE_RECOMPUTE_SERIES}{operation="${GC_SETTLE_RECOMPUTE_OPERATION}",${GC_SETTLE_RECOMPUTE_SUCCESS}})`;
 const MC_REPLACEMENT_RETRY_BUDGET_PROMQL =
   'max by (instance) (mc_media_handler_replacement_retry_budget_seconds)';
-
-const MH_UP_PROMQL = `max by (instance) (up{job="${MH_SCRAPE_JOB}"})`;
-
-/** `up{job="mh-service"}` per instance (the up_scraped wait). */
-export async function mhScrapeUpByInstance(): Promise<InstanceCounters> {
-  return promInstantByInstance(MH_UP_PROMQL);
-}
 
 /**
  * The SERVING instances of scrape `job`: `up{job=...} == 1`. The ONE "serving

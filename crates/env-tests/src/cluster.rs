@@ -216,9 +216,10 @@ impl ClusterConnection {
         let (grafana_host, grafana_port) = parse_host_port(&ports.grafana_url)?;
         Self::check_tcp_port(&grafana_host, grafana_port)?;
 
-        // Loki is optional — validate URL format but skip the TCP probe.
-        // Availability is checked at test time via is_loki_available() (HTTP /ready),
-        // which is more reliable than a one-shot TCP probe at init time.
+        // Loki is read by ONE test (the log-pipeline test in 30_observability.rs),
+        // so connecting never depends on it: validate the URL format but skip the
+        // TCP probe. That test checks availability itself via is_loki_available()
+        // (HTTP /ready) and FAILS without it.
         let loki_base_url = if let Some(ref loki_url) = ports.loki_url {
             parse_host_port(loki_url)?; // validate format only
             Some(loki_url.clone())

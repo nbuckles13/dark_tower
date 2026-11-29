@@ -2718,8 +2718,7 @@ impl MeetingActor {
             self.remove_and_broadcast_left(participant_id, LeaveReason::Voluntary)
                 .await;
 
-            // THE departure line for a deliberate leave (pinned:
-            // env-tests `MC_LEAVE_REQUEST`, web-app e2e `mcLoki.ts`).
+            // THE departure line for a deliberate leave (operator triage).
             info!(
                 target: "mc.actor.meeting",
                 meeting_id = %self.meeting_id,

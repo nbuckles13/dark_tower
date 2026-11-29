@@ -1,7 +1,12 @@
 //! P1 Observability Tests
 //!
 //! Tests for Prometheus scraping and Loki log aggregation across all deployed services.
-//! Loki tests auto-skip if the log aggregation stack is not available.
+//!
+//! `test_all_services_have_logs_in_loki` is the ONE env-test that reads Loki:
+//! its SUBJECT is the log pipeline (every service's lines reach Loki through
+//! promtail). No other env-test uses a log line as evidence
+//! (`fixtures/loki.rs`). An unavailable Loki FAILS it
+//! (`PRECONDITION-loki-unavailable`), never skips it.
 //!
 //! Edge-sum (concurrent Σ P×(N+M)): 0
 

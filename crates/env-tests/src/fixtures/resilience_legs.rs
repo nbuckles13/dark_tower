@@ -12,29 +12,12 @@ use std::time::Duration;
 use proto_gen::dark_tower::signaling::v1::StreamAssignments;
 
 use crate::cluster::ClusterConnection;
-use crate::eventual::ConsistencyCategory;
-use crate::fixtures::loki::{
-    Entry, LogLine, MeetingScope, Scope, Token, GC_MH_REPLACEMENT_REQUESTED, MC_HANDLER_REGISTERED,
-    MC_HANDLER_REMOVED,
-};
 use crate::fixtures::mc_session::MhSession;
 use crate::fixtures::media::{assert_relayed_on_slot, bind_until_received};
 use crate::fixtures::participant::{reach, slots_of, HandlerSetView, Participant, AUDIO};
 
 /// Shared poll interval for the config-gauge reads (a cadence, not a bound).
 pub const POLL: Duration = Duration::from_secs(2);
-
-/// How often a leg re-reads Loki for a line it awaits (a cadence).
-pub const LOG_POLL: Duration = Duration::from_secs(1);
-
-/// The failure-only ceiling of every Loki await in the legs: the log-ingest
-/// bound. Every awaited line was already WRITTEN when the leg asks for it
-/// (the leg first observed its effect on a participant's own session), so
-/// only ingestion is waited for.
-#[must_use]
-pub fn log_ingest() -> Duration {
-    ConsistencyCategory::LogAggregation.timeout()
-}
 
 /// Per-sender payload markers (A, B).
 pub const MARK: [u8; 2] = [0xA1, 0xB1];
@@ -48,155 +31,6 @@ pub async fn connected_cluster() -> ClusterConnection {
     cluster.check_ac_health().await.expect("AC must be running");
     cluster.check_gc_health().await.expect("GC must be running");
     cluster
-}
-
-/// The handler id of the member THIS meeting's participants see as
-/// `handler_ref`, from MC's own line for the meeting
-/// ([`MC_HANDLER_REGISTERED`]: the member went Active under that ref). THE
-/// way a leg learns the id of the handler behind a ref of ITS meeting (e.g.
-/// a BASELINE MH it does not own): per-meeting evidence, where
-/// `mh_address::live_handler_id` answers per POD. MC registers a meeting
-/// on a handler before any set names it, so for a ref a participant already
-/// holds the line is written: only ingestion is awaited.
-///
-/// # Panics
-/// `{phase} (handler-id-not-logged)` at the ingest bound;
-/// `{phase} (handler-ref-ambiguous)` if the meeting's lines give one ref two
-/// ids (a ref names one member incarnation for the meeting's life).
-pub async fn handler_id_of_ref(
-    phase: &str,
-    meeting: &MeetingScope<'_>,
-    handler_ref: u32,
-) -> String {
-    let of_ref = move |e: &Entry| e.field_u64("handler_ref") == Some(u64::from(handler_ref));
-    meeting
-        .await_entry(
-            MC_HANDLER_REGISTERED,
-            log_ingest(),
-            LOG_POLL,
-            &format!("{phase} (handler-id-not-logged)"),
-            |es| es.iter().position(of_ref),
-        )
-        .await;
-    let all = meeting.entries(MC_HANDLER_REGISTERED).await;
-    let ids: std::collections::BTreeSet<String> = all
-        .iter()
-        .filter(|e| of_ref(e))
-        .filter_map(|e| e.field("handler_id"))
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .collect();
-    assert!(
-        ids.len() == 1,
-        "{phase} (handler-ref-ambiguous): meeting {} must name exactly one handler id for \
-         handler_ref {handler_ref}, got {ids:?}: {:?}",
-        meeting.meeting_id,
-        fields_of(&all)
-    );
-    ids.into_iter().next().expect("one")
-}
-
-/// MC's own record that it removed `handler_id` from THIS meeting
-/// ([`MC_HANDLER_REMOVED`]), declared with `trigger`. Awaited (ingest bound),
-/// then the trigger is asserted: a removal of that handler under any other
-/// trigger fails here, it is not waited past.
-///
-/// # Panics
-/// `{phase} (handler-removal-not-logged)` at the ingest bound;
-/// `{phase} (handler-removal-trigger)` on another trigger.
-pub async fn await_removed(
-    phase: &str,
-    meeting: &MeetingScope<'_>,
-    handler_id: &str,
-    trigger: Token,
-) -> Entry {
-    let removed = meeting
-        .await_entry(
-            MC_HANDLER_REMOVED,
-            log_ingest(),
-            LOG_POLL,
-            &format!("{phase} (handler-removal-not-logged)"),
-            |es| {
-                es.iter()
-                    .position(|e| e.field("handler_id") == Some(handler_id))
-            },
-        )
-        .await;
-    assert!(
-        removed.is("trigger", trigger),
-        "{phase} (handler-removal-trigger): MC removed handler {handler_id} from meeting {} as \
-         {:?}, expected {:?}: {}",
-        meeting.meeting_id,
-        removed.field("trigger"),
-        trigger.value,
-        removed.json
-    );
-    removed
-}
-
-/// GC's own answer to an acquisition REPLACING `replaced` (a handler-scoped
-/// read, [`GC_MH_REPLACEMENT_REQUESTED`]): a line with `trigger` and
-/// `outcome`, awaited at the ingest bound. GC's line names the replaced
-/// handler, never a meeting; the meeting's side of the same answer is MC's
-/// line, which the caller reads from its meeting scope.
-///
-/// # Panics
-/// `{phase} (gc-answer-not-logged)` at the ingest bound.
-pub async fn await_gc_answer(
-    phase: &str,
-    replaced: &Scope<'_>,
-    trigger: Token,
-    outcome: Token,
-) -> Entry {
-    replaced
-        .await_entry(
-            GC_MH_REPLACEMENT_REQUESTED,
-            log_ingest(),
-            LOG_POLL,
-            &format!("{phase} (gc-answer-not-logged)"),
-            |es| {
-                es.iter()
-                    .position(|e| e.is("trigger", trigger) && e.is("outcome", outcome))
-            },
-        )
-        .await
-}
-
-/// Every entry of `line` in `entries` whose `field` is `value`.
-#[must_use]
-pub fn with_field<'a>(entries: &'a [Entry], field: &str, value: &str) -> Vec<&'a Entry> {
-    entries
-        .iter()
-        .filter(|e| e.field(field) == Some(value))
-        .collect()
-}
-
-/// The compact form of `entries` a failure prints: each line's `fields`.
-#[must_use]
-pub fn fields_of(entries: &[Entry]) -> Vec<String> {
-    entries
-        .iter()
-        .map(|e| e.json.get("fields").unwrap_or(&e.json).to_string())
-        .collect()
-}
-
-/// AN ABSENCE READ, made only after the caller's positive control (a later
-/// line of the same pod that did arrive, or — for a GC line, which any
-/// replica may write — `gc_fleet::GcLogControl::ingested`; `fixtures::loki`
-/// module doc): `scope` holds NO `line`.
-///
-/// # Panics
-/// `{phase}` with the lines found.
-pub async fn assert_none(phase: &str, scope: &Scope<'_>, line: LogLine) {
-    let found = scope.entries(line).await;
-    assert!(
-        found.is_empty(),
-        "{phase}: {} `{}` line(s) for {}, expected none: {:?}",
-        found.len(),
-        line.message,
-        scope.key,
-        fields_of(&found)
-    );
 }
 
 /// Both participants reach ONLY the handler at `url`, declare their receive

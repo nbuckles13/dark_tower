@@ -223,9 +223,6 @@ pub struct Participant {
     /// removes a cleanly-closed participant at once, an abruptly lost one
     /// only after its disconnect grace). Ids only; never logged.
     pub left: BTreeSet<String>,
-    /// Host wall clock (Loki ns) just before this participant joined MC: the
-    /// start of the meeting-end proof's scan ([`crate::fixtures::meeting_end`]).
-    pub joined_ns: u128,
 }
 
 impl Participant {
@@ -233,18 +230,11 @@ impl Participant {
         self.join.sender_id.expect("MC allocates a sender id")
     }
 
-    /// Leave the meeting gracefully ([`mc_session::leave`]) and return what
-    /// the meeting-end proof needs ([`crate::fixtures::meeting_end`]).
-    #[must_use]
-    pub fn leave(self) -> crate::fixtures::meeting_end::Departure {
+    /// Leave the meeting gracefully ([`mc_session::leave`]). A suite that
+    /// must PROVE the meeting ended witnesses it first
+    /// ([`crate::fixtures::meeting_end::EndProbe`]).
+    pub fn leave(self) {
         mc_session::leave(self.session.connection());
-        crate::fixtures::meeting_end::Departure {
-            meeting_id: self.gc.meeting_id,
-            participant_id: self.join.participant_id.clone(),
-            label: self.label,
-            had_handlers: self.sets.current().is_some_and(|v| !v.urls().is_empty()),
-            joined_ns: self.joined_ns,
-        }
         // `self` (and with it the connection handle) drops here; the close
         // is already queued.
     }
@@ -540,21 +530,29 @@ pub async fn reach(phase: &str, p: &Participant, url: &str) -> mc_session::MhSes
 /// `p`'s current `media_dial` token for the handler at `url`.
 ///
 /// # Panics
-/// If `url` is not in `p`'s current set, or its entry carries no token — both
-/// MC defects (MC mints a token for EVERY member of every set). The token is
-/// never named in the message.
+/// As [`try_dial_token_for`]'s errors.
 #[must_use]
 pub fn dial_token_for(phase: &str, p: &Participant, url: &str) -> DialToken {
+    try_dial_token_for(phase, p, url).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// [`dial_token_for`] for a caller that must clean up before it fails.
+///
+/// # Errors
+/// `url` is not in `p`'s current set, or its entry carries no token — both
+/// MC defects (MC mints a token for EVERY member of every set). The token is
+/// never named in the message.
+pub fn try_dial_token_for(phase: &str, p: &Participant, url: &str) -> Result<DialToken, String> {
     let who = p.label;
-    let handler_ref = p.sets.ref_for_url(url).unwrap_or_else(|| {
-        panic!(
+    let handler_ref = p.sets.ref_for_url(url).ok_or_else(|| {
+        format!(
             "{phase}: {who} was asked to dial {url}, which is not in its current \
              MediaHandlerSet {:?} (MC defect or a stale test view)",
             p.sets.urls()
         )
-    });
-    p.sets.dial_token(handler_ref).cloned().unwrap_or_else(|| {
-        panic!(
+    })?;
+    p.sets.dial_token(handler_ref).cloned().ok_or_else(|| {
+        format!(
             "{phase}: {who}'s MediaHandlerSet entry for {url} (handler_ref {handler_ref}) \
              carries no media_dial token — MC mints one for every member (MC defect)"
         )
@@ -616,7 +614,6 @@ pub async fn mc_join_with(
     display_name: &str,
     declaration: &JoinDeclaration,
 ) -> Participant {
-    let joined_ns = crate::fixtures::loki::now_ns();
     let mut session = McSession::connect(&mc_url(gc)).await;
     let join = mc_session::mc_join_with(
         &mut session,
@@ -641,7 +638,6 @@ pub async fn mc_join_with(
         gc: gc.clone(),
         sets,
         left: BTreeSet::new(),
-        joined_ns,
     }
 }
 
@@ -658,6 +654,49 @@ pub fn filled_senders(view: &StreamAssignments, kind: MediaKind) -> Vec<u32> {
         .into_iter()
         .filter_map(|a| a.sender_id)
         .collect()
+}
+
+/// Users registered ONCE, for a fixture that creates SEVERAL meetings with
+/// them (a bounded placement search, the address dial proof): AC limits
+/// registrations per source IP, so a search must never register per attempt.
+/// THE one home of "register, then create a meeting as the first user";
+/// [`Invited::new`] is the one-meeting form.
+pub struct RegisteredUsers {
+    /// `(user access token, display name)` per user, in registration order.
+    users: Vec<(String, String)>,
+}
+
+impl RegisteredUsers {
+    /// Register `count` users (>= 1), named `"{title} {i}"`.
+    ///
+    /// # Panics
+    /// `count` is 0; an AC failure panics as itself.
+    pub async fn register(auth: &AuthClient, title: &str, count: usize) -> Self {
+        assert!(count >= 1, "{title}: a meeting needs its creating user");
+        let mut users = Vec::new();
+        for i in 0..count {
+            users.push(
+                auth.register_owned_user(format!("{title} {i}"))
+                    .await
+                    .token_and_name(),
+            );
+        }
+        Self { users }
+    }
+
+    /// Create a NEW meeting as user 0, with every registered user invited
+    /// (none joined yet). Callable once per attempt: it registers nobody.
+    pub async fn invite<'a>(&self, gc: &'a GcClient, title: &str) -> Invited<'a> {
+        let created = gc
+            .create_meeting(&self.users[0].0, &CreateMeetingRequest::new(title))
+            .await
+            .expect("GC should create the meeting");
+        Invited {
+            gc,
+            meeting_code: created.meeting_code,
+            users: self.users.clone(),
+        }
+    }
 }
 
 /// A meeting created as its first user, with `users.len()` registered users
@@ -679,23 +718,10 @@ impl Invited<'_> {
         title: &str,
         count: usize,
     ) -> Invited<'a> {
-        let mut users = Vec::new();
-        for i in 0..count {
-            users.push(
-                auth.register_owned_user(format!("{title} {i}"))
-                    .await
-                    .token_and_name(),
-            );
-        }
-        let created = gc
-            .create_meeting(&users[0].0, &CreateMeetingRequest::new(title))
+        RegisteredUsers::register(auth, title, count)
             .await
-            .expect("GC should create the meeting");
-        Invited {
-            gc,
-            meeting_code: created.meeting_code,
-            users,
-        }
+            .invite(gc, title)
+            .await
     }
 
     /// A fresh GC meeting token for user `i` (each MC join presents its own).

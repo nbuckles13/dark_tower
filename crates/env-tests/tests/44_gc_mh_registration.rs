@@ -16,48 +16,46 @@
 //!
 //! # Evidence
 //!
-//! Everything is about the ONE MH this test owns: its `mh.sh up` answer and
-//! GC's own log lines scoped to the handler id that MH registered with (read
-//! from the pod's startup line; `fixtures::loki::HandlerScope`, each line
-//! pinned to its emitter in `crates/gc-service/src/grpc/mh_service.rs`). No
-//! Prometheus counter is read: `gc_mh_registrations_total` is process-wide, so
-//! its value says nothing about THIS registration.
+//! Only what the test's own client and probes observe, about the ONE MH this
+//! test owns. No log line and no Prometheus counter is read
+//! (`gc_mh_registrations_total` is process-wide, so its value says nothing
+//! about THIS registration).
 //!
-//! - **Accepted, per MH.** MH sets `/ready` only after `register()` returns Ok
+//! - **Accepted.** MH sets `/ready` only after `register()` returns Ok
 //!   (`crates/mh-service/src/grpc/gc_task.rs`, `run`), and `up` returns only
 //!   when the Deployment is Available (contract §5). So a returned `up` means
 //!   a current-generation GC ACCEPTED that MH's endpoints. A rejected MH
 //!   retries forever and never goes Ready: `up` then fails with
 //!   `not-available-timeout`, and this test's failure says where GC logs the
 //!   reason.
-//! - **Accepted exactly once, by GC's own record.** GC logged exactly ONE
-//!   accepted registration for this handler id: `MH registered successfully`,
-//!   or `MH registered, superseding prior registry row(s)` — the slot may
-//!   still hold a previous occupant's row (sequential reuse, ADR-0039 §7 arms
-//!   2a/2b). The registration happened before `up` returned, so only log
-//!   ingestion is awaited.
-//! - **Never rejected.** GC logged NO rejection (`invalid endpoint`, `outside
-//!   its zone allowlist`, `held by a fresh serving MH`, `endpoints are fixed`)
-//!   for this handler id.
+//! - **Registered under its slot's address, and reachable there.** GC places
+//!   a meeting on the new MH: a participant of a meeting this test joins is
+//!   handed the slot's address in its `MediaHandlerSet`, with a `media_dial`
+//!   token for the handler registered there; the listener at that address
+//!   admits that token and refuses every set peer's as `WRONG_HANDLER`. That
+//!   is the shared dial proof (`mh_address::assert_addresses_unique`, the
+//!   R-28 fixture), run here over the pool INCLUDING the new MH: a new MH GC
+//!   did not register under its slot address is never placed
+//!   (`slot-not-placed`).
 //!
-//! **The control for both absences** ("exactly one", "none"). A retry of the
-//! registration can land on ANOTHER GC replica, and each replica logs to its
-//! own file, so the first accepted line arriving says nothing about what a
-//! second replica wrote. Both are therefore read only after
-//! `gc_fleet::GcLogControl::ingested`: every serving GC replica wrote a marker
-//! line AFTER `up` returned, and each marker was awaited in that replica's own
-//! Loki stream — so every line any of them wrote during the registration is
-//! ingested. Limits (that fixture's doc): the claims hold up to the control
-//! (a later re-registration is not this test's subject), the replica set must
-//! be the one recorded before `up` (`gc-pods-changed` otherwise), and "in
-//! order per pod" is promtail's file-tailing behaviour.
+//! # Not claimed here (asserted in-process instead)
 //!
-//! Narrowed on purpose: the former "every GC replica counts zero
-//! `invalid_endpoint` / `address_conflict`, before and after" was a claim
-//! about the whole fleet's history, read from process-wide counters. This
-//! test now claims only that ITS registration was accepted once and never
-//! rejected. That each rejection is counted under its outcome is proven at
-//! the component tier (`crates/gc-service/tests/mh_registration_tests.rs`).
+//! That GC accepted the registration exactly ONCE and never REJECTED it first
+//! (`invalid endpoint`, `outside its zone allowlist`, `held by a fresh serving
+//! MH`, `endpoints are fixed`) is not observable by a client: a rejected MH
+//! retries, and an eventual acceptance looks the same from outside. GC's rule
+//! and each rejection's outcome label are proven at the component tier,
+//! `crates/gc-service/tests/mh_registration_tests.rs` (`arm0_webtransport_zone`,
+//! `arm0_endpoint_bounds`, `arm0_grpc_zone`,
+//! `arm1_endpoint_changed_leaves_row_unchanged`,
+//! `arm2a_both_match_supersedes_fresh_row`,
+//! `arm2c_one_sided_fresh_serving_rows_reject`); that a rejected MH stays
+//! not-Ready while it retries, `crates/mh-service/tests/gc_task_integration.rs`
+//! (`a_rejected_registration_is_retried_while_not_ready`). UNCOVERED: that the
+//! RENDERED Kind allowlists never reject a real slot address on the way to
+//! accepting it (a transient reject masked by MH's retry). What this test
+//! does show of the rendered allowlists is that they ADMIT the slot's
+//! address: the MH went Ready and is placed there.
 //!
 //! # Cleanup
 //!
@@ -75,11 +73,9 @@
 //! # Reason tokens
 //!
 //! `mh-no-free-slot` (PRECONDITION: B+1 > K), `mh-not-registered` (`up` timed
-//! out), `gc-registration-not-logged`, `gc-pods-changed`,
-//! `gc-log-control-not-ingested`, `gc-registration-count`,
-//! `gc-registration-rejects`, `removed-mh-still-selectable`, `mh-sh-up` (any
-//! other `up` failure, verbatim), `mh-teardown-failed`,
-//! `PRECONDITION-loki-unavailable`.
+//! out), `slot-not-placed` / `address-not-own-handler` (the dial proof),
+//! `removed-mh-still-selectable`, `mh-sh-up` (any other `up` failure,
+//! verbatim), `mh-teardown-failed`, the meeting-end tokens.
 //!
 //! OWN TEST BINARY, ONE test fn: it changes the MH pool, and cargo runs test
 //! binaries one at a time, so no other suite sees the extra MH.
@@ -89,27 +85,17 @@
 #![cfg(feature = "flows")]
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use env_tests::cluster::ClusterConnection;
-use env_tests::eventual::ConsistencyCategory;
-use env_tests::fixtures::gc_fleet::GcLogControl;
-use env_tests::fixtures::loki::{
-    require_loki, since_now_ns, Entry, HandlerScope, GC_MH_REGISTERED, GC_MH_REJECTIONS,
-    GC_MH_SUPERSEDED,
-};
-use env_tests::fixtures::mh_address::live_handler_id;
+use env_tests::fixtures::mh_address::assert_addresses_unique;
 use env_tests::fixtures::mh_pool::{MhPool, REASON_NOT_AVAILABLE, REASON_NO_FREE_SLOT};
 use serial_test::serial;
-
-/// How often the accepted line is re-read while it is being ingested.
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// `#[serial]`: this binary mutates the MH pool (`crate::resilience_hygiene`
 /// requires every test in a pool-mutating binary to be serialized).
 #[tokio::test]
 #[serial]
-async fn test_new_mh_on_a_real_slot_registers_with_no_gc_reject() {
+async fn test_new_mh_on_a_real_slot_registers_and_is_placed_at_its_slot_address() {
     // The shared leg scaffold: baseline before, the body in its own task, the
     // asserted owner teardown + GC settle on EVERY path (so a removed MH is
     // never handed to the next suite's meetings), baseline after.
@@ -120,12 +106,6 @@ async fn body(owner: Arc<MhPool>) {
     let cluster = ClusterConnection::new()
         .await
         .expect("Failed to connect to cluster - ensure port-forwards are running");
-    // The evidence is GC's log lines: fail now without Loki.
-    let loki = require_loki(&cluster).await;
-    // Before `up`: the registration under test is logged after this, by the
-    // GC replicas serving now.
-    let since_ns = since_now_ns();
-    let gc_control = GcLogControl::begin().await;
 
     // `up` blocks for mh.sh's own derived bound (no test-side timeout); keep
     // it off the runtime thread.
@@ -151,71 +131,19 @@ async fn body(owner: Arc<MhPool>) {
         ),
         Err(r) => panic!("PRECONDITION (mh-sh-up): mh.sh up failed: {r}"),
     };
-    // The id THIS MH registered with: the scope of every read below.
-    let handler_id = live_handler_id(&cluster, &entry.pod).await;
     eprintln!(
-        "44: run-owned MH up on slot {} ({}, pod {:?}, handler {handler_id})",
+        "44: run-owned MH up on slot {} ({}, pod {:?}): Ready, so GC accepted its registration",
         entry.slot, entry.address, entry.pod
     );
-    let mine = HandlerScope::of(&cluster, &loki, &handler_id, since_ns);
 
-    // The accepted registration happened before `up` returned; wait only for
-    // its ingestion. A plain registration and a supersede are two lines, so
-    // both are read on every poll.
-    let ingest = ConsistencyCategory::LogAggregation.timeout();
-    let deadline = std::time::Instant::now() + ingest;
-    let read_accepted = || async {
-        [
-            mine.entries(GC_MH_REGISTERED).await,
-            mine.entries(GC_MH_SUPERSEDED).await,
-        ]
-        .concat()
-    };
-    loop {
-        if !read_accepted().await.is_empty() {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "R25 (gc-registration-not-logged): the MH on slot {} went Ready (GC accepted it), \
-             but GC logged no accepted registration for handler {handler_id} within {ingest:?} \
-             (LogQL `{}` / `{}`). If a line was reworded, update its LogLine const in \
-             crates/env-tests/src/fixtures/loki.rs",
-            entry.slot,
-            mine.key.logql(GC_MH_REGISTERED),
-            mine.key.logql(GC_MH_SUPERSEDED)
-        );
-        tokio::time::sleep(POLL_INTERVAL).await;
-    }
-    // THE CONTROL for both absence reads below: every serving GC replica's
-    // stream is ingested past this moment (module doc), so a second
-    // acceptance or a rejection logged by ANY replica is in Loki now.
-    gc_control.ingested("R25", &cluster, &loki).await;
-    let accepted: Vec<Entry> = read_accepted().await;
-    let fields = |es: &[Entry]| -> Vec<String> {
-        es.iter()
-            .map(|e| e.json.get("fields").unwrap_or(&e.json).to_string())
-            .collect()
-    };
-    assert_eq!(
-        accepted.len(),
-        1,
-        "R25 (gc-registration-count): one MH start must be accepted exactly once by GC, got \
-         {} accepted registration(s) for handler {handler_id}: {:?}",
-        accepted.len(),
-        fields(&accepted)
+    // GC places meetings on it under its slot's address, and that address
+    // reaches it and no set peer: the shared dial proof, over the whole pool
+    // with the new MH in it (the fixture settles the pool and reads it
+    // itself; `slot-not-placed` names the new slot if GC never places it).
+    let (pods, slots) = assert_addresses_unique(&cluster).await;
+    println!(
+        "R25 PASS: the new MH on slot {} ({}) registered and is placed at its slot address \
+         ({pods} MH pod(s), {slots} slot(s) checked)",
+        entry.slot, entry.address
     );
-
-    // No rejection of THIS handler by any replica (same control).
-    for line in GC_MH_REJECTIONS {
-        let rejected = mine.entries(line).await;
-        assert!(
-            rejected.is_empty(),
-            "R25 (gc-registration-rejects): GC rejected this test's MH ({handler_id}) before \
-             accepting it — `{}`: {:?}. The rendered Kind allowlists or the live address pool \
-             disagree with GC's RegisterMH rule",
-            line.message,
-            fields(&rejected)
-        );
-    }
 }

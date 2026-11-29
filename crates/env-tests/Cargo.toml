@@ -11,7 +11,7 @@ repository.workspace = true
 # No default features - tests require explicit --features flag
 smoke = []                           # Fast cluster health (30s)
 flows = []                           # Service flows (2-3min)
-observability = []                   # Metrics/logs validation (Loki optional)
+observability = []                   # Metrics validation; the log-pipeline test (Loki required)
 resilience = ["observability"]       # Pod restarts, chaos (requires observability)
 all = ["smoke", "flows", "observability", "resilience"]
 
@@ -86,21 +86,12 @@ media-protocol = { path = "../media-protocol" }
 # since that helper moved into the lib (story 2 task 10); env-tests is still
 # never part of a service image's build graph (see the wtransport note above).
 tonic = { workspace = true }
-# The prost codec for the ONE untyped gRPC call the suite makes: the per-pod GC
-# log-control probe on a path no service serves (`mh_grpc::gc_unknown_path_probe`).
-# Already in the graph through `proto-gen`.
-tonic-prost = { workspace = true }
 
 # Ed25519 for the ONE fixture `media_dial` verification key every direct
 # (test-injected) `RegisterMeeting` carries (`src/fixtures/mh_grpc.rs`
 # `fixture_dial_public_key`, story 4 MH-1: MH refuses a registration whose
 # `media_dial_public_key` is not exactly 32 bytes). Same crate MC mints with.
 ring = { workspace = true }
-
-# RFC 3339 parsing of a pod's container `startedAt` (`src/fixtures/mh_address.rs`
-# `container_started_ns`: the lower bound of the MH startup-line read), and the
-# tests' own timestamp checks.
-chrono = { workspace = true }
 
 [dev-dependencies]
 # Paused tokio time for the hermetic video-fixture self-tests (`src/fixtures/video`):
@@ -115,6 +106,9 @@ base64 = { workspace = true }
 
 # Serial test execution for stateful tests
 serial_test = "4.0"
+
+# The tests' own timestamp checks (`tests/25_auth_security.rs`).
+chrono = { workspace = true }
 
 # Token-level scan of the test sources for the `#[serial]` isolation rule
 # (`src/resilience_hygiene.rs`): attribute order, `serial(group)` and

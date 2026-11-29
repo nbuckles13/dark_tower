@@ -759,41 +759,6 @@ export async function signInExpectingRejection(
   return response.status();
 }
 
-/** GC's join: `GET /api/v1/meetings/{code}` (create is a POST to the collection). */
-const GC_JOIN_PATH = /^\/api\/v1\/meetings\/[^/]+$/;
-
-/**
- * One member page's GC joins: the `meetingId` of EVERY 2xx GC join response the
- * page received (the SDK's join retry can make several). The listener is
- * installed when the member OPENS, before anything can trigger a join. Only
- * `meetingId` is read from the parsed body; the body (it carries the meeting
- * token) is never kept, logged or annotated.
- */
-export interface JoinWatch {
-  readonly meetingIds: string[];
-  readonly pending: Promise<void>[];
-}
-
-export function watchGcJoins(page: Page): JoinWatch {
-  const watch: JoinWatch = { meetingIds: [], pending: [] };
-  page.on('response', (response) => {
-    if (response.request().method() !== 'GET' || !response.ok()) return;
-    if (!GC_JOIN_PATH.test(new URL(response.url()).pathname)) return;
-    watch.pending.push(
-      response.json().then(
-        (body: unknown) => {
-          const id = (body as { meetingId?: unknown } | null)?.meetingId;
-          watch.meetingIds.push(typeof id === 'string' ? id : '<no meetingId>');
-        },
-        () => {
-          watch.meetingIds.push('<unparseable join response>');
-        },
-      ),
-    );
-  });
-  return watch;
-}
-
 /**
  * Intercept GC's join response for `meetingCode` and rewrite ONLY `meetingId`
  * to a random UUID (task #19 mc-token-rejection): the SDK proceeds holding the

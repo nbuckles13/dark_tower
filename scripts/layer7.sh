@@ -1136,7 +1136,8 @@ __generate_org_subdomain() {
 
 # Export ENV_TEST_{AC,GC,PROMETHEUS,GRAFANA,LOKI}_URL from /tmp/devloop/ports.json's
 # .container_urls.* (the in-container service URLs the helper writes; ADR-0030). Loki is
-# optional — omit the var if empty so env-tests fall back to their auto-skip path.
+# optional — omit the var if empty; the ONE test that needs it (30_observability's log-pipeline
+# test) then fails loudly with PRECONDITION-loki-unavailable, never skips.
 # Args: (none)  Returns: 0 on success, 1 if ports.json is missing/unreadable.
 __env_test_export_urls() {
   local ports="$ENV_TEST_PORTS_JSON"  # DEVLOOP_TEST-gated at the top of this file
@@ -1294,8 +1295,9 @@ __layer7_main() {
   #     observability stack flaked a Phase-2 test (the cold-Loki flake from the first live run).
   #     PER-PROBE disposition (@semantic-guard: NOT a blanket `|| true` that could swallow a hard
   #     fail): Prometheus HARD — `30_observability.rs` one-shot-`.expect()`s an `up{}` query, so a
-  #     cold Prometheus flakes it independently of Loki → PRECONDITION_FAILURE; Loki SOFT — the
-  #     crate's declared optional-Loki/auto-skip semantics + ~15s cold-start, so warm-or-WARN
+  #     cold Prometheus flakes it independently of Loki → PRECONDITION_FAILURE; Loki SOFT — only
+  #     the log-pipeline test reads it (no test verifies anything else through logs) + ~15s
+  #     cold-start, so warm-or-WARN
   #     (a loud, self-attributing breadcrumb; never a silent swallow). Grafana SKIPPED — no suite
   #     queries its HTTP API; its init TCP check is covered by pods-healthy. Probes the SAME
   #     ENV_TEST_*_URL the suite will use (no gate-vs-suite URL drift). Bounded by DEVLOOP_HEALTH_BUDGET.
@@ -1309,7 +1311,7 @@ __layer7_main() {
   fi
   if [[ -n "${ENV_TEST_LOKI_URL:-}" ]]; then
     __wait_http_ready "${ENV_TEST_LOKI_URL}/ready" "$obs_budget" \
-      || printf 'WARN LOKI_NOT_READY_AFTER=%ss — proceeding; every Loki-dependent test WILL fail and that failure is the observability stack, NOT your diff: test_all_services_have_logs_in_loki, 47_mc_join_window, the injection suites (26 S4/churn, 38), every 40_resilience pool leg and the browser MH-replacement legs (tokens PRECONDITION-loki-unavailable / loki-query-failed). See docs/runbooks/devloop-validation.md §8.\n' "$obs_budget" >&2
+      || printf 'WARN LOKI_NOT_READY_AFTER=%ss — proceeding; the one Loki-dependent test, test_all_services_have_logs_in_loki (30_observability), WILL fail and that failure is the observability stack, NOT your diff (tokens PRECONDITION-loki-unavailable / loki-query-failed). See docs/runbooks/devloop-validation.md §8.\n' "$obs_budget" >&2
   fi
   emit_step_duration observability-ready "$t_step"
 
@@ -1419,8 +1421,8 @@ __layer7_main() {
   # would produce exit 127 on every probe and surface as a phantom ac-unreachable against a
   # perfectly healthy AC.
   # ABSENT AC URL IS A FAILURE, NOT A SKIP (@operations). This deliberately INVERTS the `-n`
-  # shape used for Prometheus/Loki at 1f: those are genuinely optional (the crate's documented
-  # auto-skip semantics when their URL is absent), so guarding them on presence is
+  # shape used for Prometheus/Loki at 1f: those are optional to Layer 7's own bring-up (a suite
+  # that needs one fails loudly on its absence), so guarding them on presence is
   # correct. AC is NOT optional — both suites acquire their tokens through it — so the same
   # shape here would mean the opposite thing. Reachable, not theoretical: Phase 1d's
   # __env_test_export_urls returns 0 when ports.json EXISTS but lacks `.container_urls.ac`
@@ -1671,11 +1673,6 @@ __layer7_main() {
     # copy is drift nothing could catch.
     if [[ -n "${ENV_TEST_PROMETHEUS_URL:-}" ]]; then
       export E2E_PROMETHEUS_URL="$ENV_TEST_PROMETHEUS_URL"
-    fi
-    # The MH-replacement legs prove each meeting ended from per-meeting MC log
-    # lines (e2e/mcLoki.ts); unset, they fail loudly.
-    if [[ -n "${ENV_TEST_LOKI_URL:-}" ]]; then
-      export E2E_LOKI_URL="$ENV_TEST_LOKI_URL"
     fi
 
     local browser_rc

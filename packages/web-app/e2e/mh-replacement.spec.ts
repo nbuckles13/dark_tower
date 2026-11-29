@@ -3,8 +3,8 @@
 // Story 4 C3 — SURVIVE HANDLER LOSS in real browsers (R-1, R-2, R-3, R-20,
 // R-39; ADR-0039 §4 and §9; test-gates.md §Browser, §Round 3 "Browser stranded
 // A/B leg", §Crash assertions). Three legs, each inside `mhLeg.ts:legTest`'s `leg` fixture
-// (baseline BEFORE; explicit, asserted leave / per-meeting end proof / owner
-// teardown / removed-MH settle / baseline AFTER, on every exit path):
+// (baseline BEFORE; explicit, asserted, MC-acknowledged leave of every member /
+// owner teardown / removed-MH settle / baseline AFTER, on every exit path):
 //
 //   CRASH     `kill -KILL` the run-owned MH carrying the meeting (mh.sh signal,
 //             a debug container; NEVER a forced, zero-grace pod delete,
@@ -224,7 +224,7 @@ test.describe('story 4 C3: survive handler loss (MH replacement)', () => {
   test("CRASH: kill -KILL the carrying MH; tone resumes, new handler_ref, B's overlay observed", async ({
     leg,
   }) => {
-    const owned = await leg.upScraped();
+    const owned = await leg.pool.up();
     const { probe: a, meetingCode, survivors } = await leg.placeOnOwned(0, owned, 'E2E C3 crash');
     const b = await joinMember(await leg.open(1, { blockHandlers: survivors }), meetingCode, {
       expectAllHandlers: false,
@@ -329,7 +329,7 @@ test.describe('story 4 C3: survive handler loss (MH replacement)', () => {
   test('PLANNED: up a target, drain the carrying MH; add-then-remove, no overlay, no fault, tone continues', async ({
     leg,
   }) => {
-    const owned = await leg.upScraped();
+    const owned = await leg.pool.up();
     const { probe: a, meetingCode, survivors } = await leg.placeOnOwned(0, owned, 'E2E C3 planned');
     const b = await joinMember(await leg.open(1, { blockHandlers: survivors }), meetingCode, {
       expectAllHandlers: false,
@@ -346,7 +346,7 @@ test.describe('story 4 C3: survive handler loss (MH replacement)', () => {
       await Promise.all(members.map(async (m) => [m, await preEvent(m, owned.address)] as const)),
     );
 
-    const target = await leg.upScraped();
+    const target = await leg.pool.up();
     // Blocking drain: returns once the pod is gone (mh.sh's own derived bound,
     // the pod's grace + margin), by which time MC must have cut over.
     await leg.pool.drain(owned.slot);
@@ -411,7 +411,7 @@ test.describe('story 4 C3: survive handler loss (MH replacement)', () => {
   test('STRANDED: A and B blocked from the survivor; after the kill they hear each other on the replacement', async ({
     leg,
   }) => {
-    const owned = await leg.upScraped();
+    const owned = await leg.pool.up();
     // C (index 2, unblocked) probes the placement; A and B then join stranded.
     const {
       probe: c,

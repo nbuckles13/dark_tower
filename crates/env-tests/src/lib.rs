@@ -8,14 +8,14 @@
 //!
 //! - `smoke`: Fast cluster health checks (30s)
 //! - `flows`: Service flow tests (2-3min), including cross-service AC+GC flows
-//! - `observability`: Metrics and logs validation (Loki optional)
+//! - `observability`: Metrics validation, and the one log-pipeline test (Loki required by it alone)
 //! - `resilience`: Pod restart and chaos tests (5min+)
 //! - `all`: Enable all test categories
 //!
 //! # Prerequisites
 //!
 //! 1. Kind cluster running: `./infra/kind/scripts/setup.sh`
-//! 2. Port-forwards active: AC (8082), GC (8080), Prometheus (9090), Grafana (3000), Loki (3100 optional)
+//! 2. Port-forwards active: AC (8082), GC (8080), Prometheus (9090), Grafana (3000), Loki (3100; read only by the log-pipeline test in `30_observability.rs`)
 //! 3. kubectl in PATH for NetworkPolicy diagnostics
 //!
 //! # Usage

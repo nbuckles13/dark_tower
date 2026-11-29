@@ -65,13 +65,6 @@ function validatedUrl(name: string, raw: string): string {
   return trimmed;
 }
 
-/** An optional URL with NO default: `undefined` when unset or empty. */
-function readOptionalUrl(name: string): Resolved | undefined {
-  const raw = process.env[name];
-  if (raw === undefined || raw === '') return undefined;
-  return { value: validatedUrl(name, raw), source: 'env' };
-}
-
 // ANCHOR (DRY): mirrors `SUBDOMAIN_REGEX` in
 // packages/sdk-core/src/validation/limits.ts — the SSoT for the org-subdomain
 // shape, itself anchored to AC's server-side rule
@@ -168,11 +161,6 @@ if (devServerHost !== DEV_SERVER_HOST) {
 const acUrl = readUrl('E2E_AC_URL', 'http://127.0.0.1:8443');
 const gcUrl = readUrl('E2E_GC_URL', 'http://127.0.0.1:8444');
 const prometheusUrl = readUrl('E2E_PROMETHEUS_URL', 'http://127.0.0.1:9090');
-// No default: its consumer (`mcLoki.ts`: the MH-replacement legs' per-meeting
-// end proof and the happy-path join's MC connectivity proof) FAILS LOUDLY when
-// it is unset rather than querying a guessed port —
-// Layer 7 exports it from ENV_TEST_LOKI_URL (scripts/layer7.sh).
-const lokiUrl = readOptionalUrl('E2E_LOKI_URL');
 
 /** Resolved browser-E2E environment (see module header for the default sources). */
 export const e2eEnv = {
@@ -212,8 +200,6 @@ export const e2eEnv = {
   gcUrl: gcUrl.value,
   /** Prometheus (diagnostics, client-series presence, config gauges — see mcMetrics.ts). */
   prometheusUrl: prometheusUrl.value,
-  /** Loki, or `undefined` when unset (`mcLoki.ts` fails loudly on use). */
-  lokiUrl: lokiUrl?.value,
   /**
    * Org subdomain used by sign-up/sign-in — a PER-RUN organization provisioned
    * by layer 7 (R-7), NOT the shared `demo` org: this suite creates ~7 meetings
@@ -285,8 +271,5 @@ export function describeEnv(): string[] {
     ['E2E_GC_URL', gcUrl],
     ['E2E_PROMETHEUS_URL', prometheusUrl],
   ];
-  return [
-    ...entries.map(([name, r]) => `${name}=${r.value} (${r.source})`),
-    `E2E_LOKI_URL=${lokiUrl === undefined ? '(unset)' : `${lokiUrl.value} (env)`}`,
-  ];
+  return entries.map(([name, r]) => `${name}=${r.value} (${r.source})`);
 }
