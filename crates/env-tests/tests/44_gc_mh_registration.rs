@@ -65,8 +65,9 @@
 //! `MhPool::for_run`), because `up`'s not-available-timeout deliberately
 //! leaves its pod in place. A failed teardown fails the test even when the body
 //! passed, naming the REASON and the reclaim command. After a successful
-//! drain, teardown also waits until no GC replica still counts the removed MH
-//! as selectable (`removed-mh-still-selectable`;
+//! drain, teardown also waits until GC's selectable list (`GET
+//! /api/v1/media-handlers/selectable`) no longer holds the address of the MH
+//! this run removed (`removed-mh-still-selectable`;
 //! `gc_fleet::wait_removed_mh_unselectable`). Without that wait, the next
 //! suite's meeting could be placed on it inside the staleness bound.
 //!
@@ -74,7 +75,7 @@
 //!
 //! `mh-no-free-slot` (PRECONDITION: B+1 > K), `mh-not-registered` (`up` timed
 //! out), `slot-not-placed` / `address-not-own-handler` (the dial proof),
-//! `removed-mh-still-selectable`, `mh-sh-up` (any other `up` failure,
+//! `owned-mh-not-selectable`, `removed-mh-still-selectable`, `mh-sh-up` (any other `up` failure,
 //! verbatim), `mh-teardown-failed`, the meeting-end tokens.
 //!
 //! OWN TEST BINARY, ONE test fn: it changes the MH pool, and cargo runs test
@@ -135,6 +136,16 @@ async fn body(owner: Arc<MhPool>) {
         "44: run-owned MH up on slot {} ({}, pod {:?}): Ready, so GC accepted its registration",
         entry.slot, entry.address, entry.pod
     );
+
+    // Ready is "registered", not yet "placeable": GC selects the MH only once
+    // it has its first load report. Wait for THIS MH's address in GC's own
+    // selectable list before the dial proof counts on meetings landing on it.
+    env_tests::fixtures::gc_fleet::wait_owned_mh_selectable(
+        &cluster,
+        std::slice::from_ref(&entry.address),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("R25: {e}"));
 
     // GC places meetings on it under its slot's address, and that address
     // reaches it and no set peer: the shared dial proof, over the whole pool

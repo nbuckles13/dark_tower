@@ -10,32 +10,29 @@ import { readRepo as read, strConst } from './_rustSource.js';
 import type { BusHandlerSet } from '../src/lib/e2eBus.js';
 import { instanceForPodIp } from '../e2e/instanceCounters.js';
 import {
+  GC_MH_LOAD_REPORT_INTERVAL_KEY,
+  GC_MH_STALENESS_MULTIPLIER_KEY,
   overlayFilesPatchingResilienceKeys,
-  parseGcHealthTickSeconds,
   readResilienceTimings,
-  readRustU64Const,
   resilienceTimings,
 } from '../e2e/configEnv.js';
 import { runLeakVerdict, servingSlotCount, type PoolSnapshot } from '../e2e/mhPool.js';
 import {
-  GC_SETTLE_HEALTHY_SERIES,
-  GC_SETTLE_RECOMPUTE_OPERATION,
-  GC_SETTLE_RECOMPUTE_SERIES,
-  GC_SETTLE_RECOMPUTE_SUCCESS,
-  GC_SETTLE_STATES,
-  METRICS_SCRAPE_CEILING_MS,
   OWNED_MH_NOT_PLACED,
+  OWNED_MH_NOT_SELECTABLE,
   PLACEMENT_MISS_CEILING,
-  SETTLE_RECOMPUTES,
+  REMOVED_MH_STILL_SELECTABLE,
+  listedOf,
   makeBeforeBreak,
   newRefs,
   placementAttempts,
   placementHit,
-  rebaseline,
   refOf,
   refUnion,
-  replicaSettled,
+  removedAddresses,
   resilienceCeilings,
+  runOwnedAddresses,
+  unlistedOf,
 } from '../e2e/mhLegRules.js';
 
 const set = (version: number, refs: number[]): BusHandlerSet => ({
@@ -75,28 +72,59 @@ describe('placementAttempts (twin of owned_placement::placement_attempts)', () =
   });
 });
 
-describe('removed-MH settle kernels (twins of gc_fleet.rs)', () => {
-  test('rebaseline: reset -> 0, unseen adopts the first sample, else keeps', () => {
-    expect(rebaseline(10, 3)).toBe(0);
-    expect(rebaseline(undefined, 7)).toBe(7);
-    expect(rebaseline(undefined, undefined)).toBeUndefined();
-    expect(rebaseline(10, 12)).toBe(10);
+describe('selectable-list kernels (twins of gc_fleet.rs / mh_pool.rs)', () => {
+  const mine = ['https://h:1', 'https://h:2'];
+  const listed = ['https://h:2', 'https://h:9'];
+
+  test("listedOf / unlistedOf are scoped to the caller's own addresses", () => {
+    expect(listedOf(mine, listed)).toEqual(['https://h:2']);
+    expect(unlistedOf(mine, listed)).toEqual(['https://h:1']);
+    // Another test's MH in the list never enters either verdict.
+    expect(listedOf(['https://h:1'], listed)).toEqual([]);
+    expect(unlistedOf(['https://h:2'], listed)).toEqual([]);
+    // Exact match only; nothing owned -> nothing pending; an empty list.
+    expect(listedOf(['https://h:'], listed)).toEqual([]);
+    expect(listedOf([], listed)).toEqual([]);
+    expect(unlistedOf([], listed)).toEqual([]);
+    expect(unlistedOf(mine, [])).toEqual(mine);
+    expect(listedOf(mine, [])).toEqual([]);
   });
 
-  test('replicaSettled needs a WHOLE recompute and selectable <= live', () => {
-    const ok = { selectable: 2, recomputeBaseline: 5, recomputeNow: 5 + SETTLE_RECOMPUTES };
-    expect(replicaSettled(ok, 2)).toBe(true);
-    expect(replicaSettled({ ...ok, recomputeNow: 6 }, 2), 'one recompute is not whole').toBe(false);
-    expect(replicaSettled({ ...ok, selectable: 3 }, 2), 'a removed row still selectable').toBe(
-      false,
+  test('runOwnedAddresses: every slot the run owns, in any state, and only those', () => {
+    const before = [
+      { address: 'a0', state: 'serving', pod: 'mh-0', owner: 'baseline' },
+      { address: 'a1', state: 'serving', pod: 'mh-1', owner: 'run' },
+      // `up` failed with not-available-timeout: left in place, never reported
+      // by a successful `up`, drained by the owner teardown.
+      { address: 'a2', state: 'starting', pod: 'mh-2', owner: 'run' },
+      { address: 'a3', state: 'draining', pod: 'mh-3', owner: 'run' },
+      { address: 'a4', state: 'serving', pod: 'mh-4', owner: 'other' },
+      { address: 'a5', state: 'free', pod: null, owner: null },
+    ];
+    expect(runOwnedAddresses(before, 'run')).toEqual(['a1', 'a2', 'a3']);
+    expect(runOwnedAddresses(before, 'nobody')).toEqual([]);
+    // After the teardown those slots are free: all three count as removed.
+    const after = before.map((s) =>
+      s.owner === 'run' ? { ...s, state: 'free', pod: null, owner: null } : s,
     );
-    expect(replicaSettled({ ...ok, selectable: undefined }, 2), 'absent is not settled').toBe(
-      false,
-    );
-    expect(
-      replicaSettled({ selectable: 0, recomputeBaseline: 0, recomputeNow: 0 }, 2),
-      'a frozen zero-init counter observed nothing',
-    ).toBe(false);
+    expect(removedAddresses(runOwnedAddresses(before, 'run'), after)).toEqual(['a1', 'a2', 'a3']);
+  });
+
+  test('removedAddresses: touched addresses no starting/serving MH holds', () => {
+    const slots = [
+      { address: 'a0', state: 'serving' },
+      { address: 'a1', state: 'free' },
+      { address: 'a2', state: 'draining' },
+      { address: 'a3', state: 'terminating' },
+      { address: 'a4', state: 'starting' },
+    ];
+    // A slot reused by a live MH (another pool's `up`) is nobody's removal.
+    expect(removedAddresses(['a0', 'a1', 'a2', 'a3', 'a4'], slots)).toEqual(['a1', 'a2', 'a3']);
+    // Scoped: an untouched address is never returned.
+    expect(removedAddresses(['a1'], slots)).toEqual(['a1']);
+    expect(removedAddresses([], slots)).toEqual([]);
+    // An address no slot carries is kept, never silently dropped.
+    expect(removedAddresses(['nowhere'], slots)).toEqual(['nowhere']);
   });
 });
 
@@ -173,15 +201,14 @@ describe('instanceForPodIp (twin of metrics::instance_for_pod_ip)', () => {
 
 describe('configEnv C3 readers', () => {
   const f = (text: string, source: string) => ({ text, source });
-  const tick = f('pub const DEFAULT_CHECK_INTERVAL_SECONDS: u64 = 5;\n', 'tick.rs');
   const inputs = {
     mc: f('MC_MH_HEARTBEAT_TIMEOUT_MS=6000\nMC_MEDIA_CONNECT_SETTLE_MS=1500\n', 'mc.env'),
     mh: f('MH_MAX_IDLE_TIMEOUT_MS="6000"\n', 'mh.env'),
     gc: f(
-      '# GC_MH_INITIAL_HANDLERS_PER_MEETING=9\nGC_MH_INITIAL_HANDLERS_PER_MEETING=2\n',
+      '# GC_MH_INITIAL_HANDLERS_PER_MEETING=9\nGC_MH_INITIAL_HANDLERS_PER_MEETING=2\n' +
+        'GC_MH_LOAD_REPORT_INTERVAL_MS=10000\nGC_MH_STALENESS_MULTIPLIER=3\n',
       'gc.env',
     ),
-    gcTick: tick,
   };
 
   test('reads every input (a comment is not a key)', () => {
@@ -190,7 +217,8 @@ describe('configEnv C3 readers', () => {
       connectSettleMs: 1500,
       mhIdleTimeoutMs: 6000,
       initialHandlers: 2,
-      gcHealthTickMs: 5000,
+      // B = k x I, the expression GC's MhRegistryConfig::new uses.
+      gcStalenessBoundMs: 30_000,
     });
   });
 
@@ -198,14 +226,16 @@ describe('configEnv C3 readers', () => {
     expect(() => readResilienceTimings({ ...inputs, mh: f('', 'mh.env') })).toThrow(
       /mh\.env declares no MH_MAX_IDLE_TIMEOUT_MS/,
     );
-    expect(() => parseGcHealthTickSeconds('const X: u64 = 5;', 'tick.rs')).toThrow('tick.rs');
-  });
-
-  test('readRustU64Const: pub or private, anchored at line start', () => {
-    expect(readRustU64Const('pub const A: u64 = 7;\n', 'A', 'x.rs')).toBe(7);
-    expect(readRustU64Const('  const A: u64 = 3;', 'A', 'x.rs')).toBe(3);
-    expect(() => readRustU64Const('// pub const A: u64 = 7;', 'A', 'x.rs')).toThrow('x.rs');
-    expect(() => readRustU64Const('pub const AB: u64 = 7;', 'A', 'x.rs')).toThrow('no longer');
+    // The staleness bound needs BOTH of its keys: neither defaults.
+    expect(() =>
+      readResilienceTimings({
+        ...inputs,
+        gc: f(
+          'GC_MH_INITIAL_HANDLERS_PER_MEETING=2\nGC_MH_LOAD_REPORT_INTERVAL_MS=10000\n',
+          'gc.env',
+        ),
+      }),
+    ).toThrow(/gc\.env declares no GC_MH_STALENESS_MULTIPLIER/);
   });
 
   test('an overlay file naming a resilience key is reported (fail closed)', () => {
@@ -271,7 +301,6 @@ describe('pool snapshot predicates (mhPool.ts)', () => {
 describe('drift pins (one Rust home each)', () => {
   const placement = read('crates/env-tests/src/fixtures/owned_placement.rs');
   const gcFleet = read('crates/env-tests/src/fixtures/gc_fleet.rs');
-  const eventual = read('crates/env-tests/src/eventual.rs');
 
   test('owned_placement.rs: token and miss ceiling', () => {
     expect(strConst(placement, 'OWNED_MH_NOT_PLACED')).toBe(OWNED_MH_NOT_PLACED);
@@ -280,34 +309,26 @@ describe('drift pins (one Rust home each)', () => {
     expect(Number(ceiling)).toBe(PLACEMENT_MISS_CEILING);
   });
 
-  test('gc_fleet.rs: SETTLE_* tokens and SETTLE_RECOMPUTES', () => {
-    expect(strConst(gcFleet, 'SETTLE_HEALTHY_SERIES')).toBe(GC_SETTLE_HEALTHY_SERIES);
-    expect(strConst(gcFleet, 'SETTLE_STATES')).toBe(GC_SETTLE_STATES);
-    expect(strConst(gcFleet, 'SETTLE_RECOMPUTE_SERIES')).toBe(GC_SETTLE_RECOMPUTE_SERIES);
-    expect(strConst(gcFleet, 'SETTLE_RECOMPUTE_OPERATION')).toBe(GC_SETTLE_RECOMPUTE_OPERATION);
-    // Rust escapes the inner quotes: status=\"success\".
-    const success = /pub const SETTLE_RECOMPUTE_SUCCESS: &str = "((?:[^"\\]|\\.)*)";/.exec(
-      gcFleet,
+  test('gc_fleet.rs: the selectable-list wait tokens and the staleness-bound keys', () => {
+    expect(strConst(gcFleet, 'REMOVED_MH_STILL_SELECTABLE')).toBe(REMOVED_MH_STILL_SELECTABLE);
+    expect(strConst(gcFleet, 'OWNED_MH_NOT_SELECTABLE')).toBe(OWNED_MH_NOT_SELECTABLE);
+    expect(strConst(gcFleet, 'INTERVAL_KEY')).toBe(GC_MH_LOAD_REPORT_INTERVAL_KEY);
+    expect(strConst(gcFleet, 'MULTIPLIER_KEY')).toBe(GC_MH_STALENESS_MULTIPLIER_KEY);
+  });
+
+  test('the selectable-handlers path and scope are the ones GC serves and requires', () => {
+    const gcFleetTs = read('packages/web-app/e2e/gcFleet.ts');
+    const gcClient = read('crates/env-tests/src/fixtures/gc_client.rs');
+    const path = '/api/v1/media-handlers/selectable';
+    expect(read('crates/gc-service/src/routes/mod.rs')).toContain(`"${path}"`);
+    expect(gcFleetTs).toContain(path);
+    expect(gcClient).toContain(path);
+    // The scope: GC's one home is its gRPC auth layer's REQUIRED_SCOPE.
+    const scope = /^pub\(crate\) const REQUIRED_SCOPE: &str = "([^"\\\n]+)";$/m.exec(
+      read('crates/gc-service/src/grpc/auth_layer.rs'),
     )?.[1];
-    expect(success?.replace(/\\"/g, '"')).toBe(GC_SETTLE_RECOMPUTE_SUCCESS);
-    const recomputes = /pub const SETTLE_RECOMPUTES: f64 = ([0-9.]+);/.exec(gcFleet)?.[1];
-    expect(recomputes, 'positive control').toBeTruthy();
-    expect(Number(recomputes)).toBe(SETTLE_RECOMPUTES);
-  });
-
-  test('eventual.rs MetricsScrape and LogAggregation ceilings', () => {
-    const ceiling = (category: string) =>
-      new RegExp(`ConsistencyCategory::${category} => Duration::from_secs\\((\\d+)\\)`).exec(
-        eventual,
-      )?.[1];
-    const scrape = ceiling('MetricsScrape');
-    expect(scrape, 'positive control').toBeTruthy();
-    expect(METRICS_SCRAPE_CEILING_MS).toBe(Number(scrape) * 1000);
-  });
-
-  test('GC health tick: the TS reader parses the source line the Rust twin reads', () => {
-    const src = read('crates/gc-service/src/tasks/generic_health_checker.rs');
-    expect(parseGcHealthTickSeconds(src, 'generic_health_checker.rs')).toBeGreaterThan(0);
-    expect(gcFleet).toContain('crates/gc-service/src/tasks/generic_health_checker.rs');
+    expect(scope, 'positive control').toBeTruthy();
+    expect(strConst(gcFleet, 'FLEET_READER_SCOPE')).toBe(scope);
+    expect(gcFleetTs).toContain(`const FLEET_READER_SCOPE = '${scope}';`);
   });
 });

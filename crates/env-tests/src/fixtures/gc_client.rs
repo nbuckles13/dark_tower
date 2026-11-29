@@ -352,6 +352,26 @@ pub struct CreateMeetingResponse {
     pub created_at: String,
 }
 
+/// One handler of `GET /api/v1/media-handlers/selectable`. Mirror of
+/// `gc_service::handlers::media_handlers::SelectableHandler` (the suite links
+/// no service crate, ADR-0028).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectableHandler {
+    /// The handler's registered id.
+    pub handler_id: String,
+    /// The client-facing address: the slot `address` `mh.sh list` reports.
+    pub webtransport_endpoint: String,
+}
+
+/// Response of `GET /api/v1/media-handlers/selectable`. `handlers` is
+/// REQUIRED: a body without it is a parse error, never an empty list.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SelectableHandlersResponse {
+    handlers: Vec<SelectableHandler>,
+}
+
 /// Client for interacting with the Global Controller service.
 pub struct GcClient {
     base_url: String,
@@ -524,6 +544,35 @@ impl GcClient {
             .await?;
 
         self.handle_response(response).await
+    }
+
+    /// EVERY media handler placement could select right now (GC evaluates its
+    /// placement predicate at request time against the shared registry, so
+    /// any one replica's answer is authoritative). The ONE home of this call.
+    ///
+    /// # Arguments
+    ///
+    /// * `token` - a SERVICE token holding scope `service.write.gc` (401
+    ///   without a token, 403 without the scope)
+    ///
+    /// # Endpoint
+    ///
+    /// `GET /api/v1/media-handlers/selectable`
+    pub async fn selectable_media_handlers(
+        &self,
+        token: &str,
+    ) -> Result<Vec<SelectableHandler>, GcClientError> {
+        let url = format!("{}/api/v1/media-handlers/selectable", self.base_url);
+
+        let response = self
+            .http_client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await?;
+
+        let parsed: SelectableHandlersResponse = self.handle_response(response).await?;
+        Ok(parsed.handlers)
     }
 
     /// Make a raw request to create a meeting and return the response.
@@ -723,6 +772,28 @@ mod tests {
             response.mc_assignment.grpc_endpoint,
             "https://mc.example.com:50051"
         );
+    }
+
+    #[test]
+    fn test_selectable_handlers_response_deserialization() {
+        let json = r#"{"handlers":[
+            {"handlerId":"mh-a","webtransportEndpoint":"https://172.18.0.2:24421"},
+            {"handlerId":"mh-b","webtransportEndpoint":"https://172.18.0.2:24422"}
+        ]}"#;
+        let parsed: SelectableHandlersResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.handlers.len(), 2);
+        assert_eq!(
+            parsed
+                .handlers
+                .first()
+                .map(|h| h.webtransport_endpoint.as_str()),
+            Some("https://172.18.0.2:24421")
+        );
+        // No handler selectable is a real answer...
+        let empty: SelectableHandlersResponse = serde_json::from_str(r#"{"handlers":[]}"#).unwrap();
+        assert!(empty.handlers.is_empty());
+        // ...but a body without `handlers` is not "none selectable".
+        assert!(serde_json::from_str::<SelectableHandlersResponse>("{}").is_err());
     }
 
     #[test]

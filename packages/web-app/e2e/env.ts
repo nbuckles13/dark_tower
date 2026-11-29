@@ -22,8 +22,12 @@
 // vite/devServer.ts (shared with vite.config.ts), and this module derives the
 // default page-origin port and the loopback host from it — see `loopbackBase`.
 //
-// ONE exception to "env-overridable value with a documented default":
-// `E2E_ORG_SUBDOMAIN` is REQUIRED and has no default (R-7). See `readSubdomain`.
+// TWO exceptions to "env-overridable value with a documented default":
+// `E2E_ORG_SUBDOMAIN` is REQUIRED and has no default (R-7), see `readSubdomain`;
+// and AC's bootstrap admin credential (`E2E_ADMIN_CLIENT_ID` /
+// `E2E_ADMIN_CLIENT_SECRET`) is a per-cluster random secret with no default,
+// read at CALL time by `bootstrapAdminCredential` so only a spec that needs a
+// service token requires it.
 
 /** One resolved setting plus where it came from (env override vs default). */
 import { DEV_SERVER_HOST, DEV_SERVER_PORT } from '../vite/devServer.js';
@@ -260,6 +264,56 @@ export function toLoopbackUrl(browserUrl: string): string {
   return parsed.toString();
 }
 
+/** AC's bootstrap admin credential, as Layer 7 exports it. Never print `clientSecret`. */
+export interface BootstrapAdminCredential {
+  readonly clientId: string;
+  readonly clientSecret: string;
+}
+
+/** The env var carrying the bootstrap admin credential's client id. */
+export const ADMIN_CLIENT_ID_VAR = 'E2E_ADMIN_CLIENT_ID';
+/** The env var carrying the bootstrap admin credential's secret. Never print its value. */
+export const ADMIN_CLIENT_SECRET_VAR = 'E2E_ADMIN_CLIENT_SECRET';
+
+/**
+ * PURE core of {@link bootstrapAdminCredential} (twin of Rust
+ * `auth_client.rs:required_admin_var`): both variables, or a PRECONDITION that
+ * names the missing VARIABLE and never a value. No default: the credential is
+ * random per cluster (`infra/kind/scripts/provision.sh`).
+ */
+export function bootstrapAdminCredentialFrom(
+  env: Readonly<Record<string, string | undefined>>,
+): BootstrapAdminCredential {
+  const required = (name: string): string => {
+    const raw = env[name];
+    if (raw === undefined || raw === '') {
+      throw new Error(
+        `PRECONDITION (bootstrap-admin-env-missing): ${name} is required but unset or empty. ` +
+          `A spec creates its own service client through AC's admin API, with a token for ` +
+          `AC's bootstrap admin credential. scripts/layer7.sh reads that credential from the ` +
+          `cluster (Phase 1h) and exports ${ADMIN_CLIENT_ID_VAR} and ${ADMIN_CLIENT_SECRET_VAR}. ` +
+          `For a standalone run, export both from the cluster's Secret (kubectl -n dark-tower ` +
+          `get secret ac-bootstrap-admin -o json; keys AC_BOOTSTRAP_ADMIN_CLIENT_ID / ` +
+          `AC_BOOTSTRAP_ADMIN_CLIENT_SECRET, base64). There is no seeded test client and no default.`,
+      );
+    }
+    return raw;
+  };
+  return {
+    clientId: required(ADMIN_CLIENT_ID_VAR),
+    clientSecret: required(ADMIN_CLIENT_SECRET_VAR),
+  };
+}
+
+/**
+ * AC's bootstrap admin credential from the process environment, read at CALL
+ * time (a spec that needs no service token never requires it). The ONE reader
+ * of {@link ADMIN_CLIENT_ID_VAR} / {@link ADMIN_CLIENT_SECRET_VAR}.
+ */
+export function bootstrapAdminCredential(): BootstrapAdminCredential {
+  return bootstrapAdminCredentialFrom(process.env);
+}
+
 /** Provenance lines for the global-setup log (env override vs documented default). */
 export function describeEnv(): string[] {
   const entries: Array<[string, Resolved]> = [
@@ -271,5 +325,12 @@ export function describeEnv(): string[] {
     ['E2E_GC_URL', gcUrl],
     ['E2E_PROMETHEUS_URL', prometheusUrl],
   ];
-  return entries.map(([name, r]) => `${name}=${r.value} (${r.source})`);
+  // PRESENCE only for the bootstrap admin credential: neither value is printed.
+  const presence = (name: string): string =>
+    `${name}=<${process.env[name] === undefined || process.env[name] === '' ? 'unset' : 'set'}> (env)`;
+  return [
+    ...entries.map(([name, r]) => `${name}=${r.value} (${r.source})`),
+    presence(ADMIN_CLIENT_ID_VAR),
+    presence(ADMIN_CLIENT_SECRET_VAR),
+  ];
 }

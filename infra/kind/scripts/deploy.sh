@@ -1397,18 +1397,13 @@ converge_mh_pool() {
 # MH (upgrade's old-MH delete, or a baseline-shrink drain) must not hand on a
 # cluster where the next meeting may be placed on a dead handler.
 #
-# ANCHOR (DRY): the bash twin of
-# crates/env-tests/src/fixtures/gc_fleet.rs::wait_removed_mh_unselectable (Rust
-# cannot share code with bash). The shared tokens are kept LITERAL here, and an
-# env-tests hermetic guard reads this file and pins them against the Rust side:
-# the series gc_mh_available, the state set MH_SETTLE_STATES, the live-MH state
-# MH_SETTLE_LIVE_STATE, the recompute count MH_SETTLE_RECOMPUTES, the recompute control series
-# gc_db_queries_total{operation="count_available_mh",status="success"}, and the
-# tick source crates/gc-service/src/tasks/generic_health_checker.rs. Guard:
-# crates/env-tests (hermetic) settle_predicate_matches_deploy_sh. Deliberate
-# difference: an ABSENT baseline is a failure here (a direct /metrics read of a
-# zero-initialised counter, so absent = a broken pod) but is adopted at first
-# appearance in Rust (a Prometheus scrape gap).
+# This predicate's ONE home is here. The env-test and browser fixtures no
+# longer share it: they ask GC's `GET /api/v1/media-handlers/selectable` about
+# the addresses they removed themselves
+# (crates/env-tests/src/fixtures/gc_fleet.rs::wait_removed_mh_unselectable).
+# This wait is fleet-wide on purpose: a converge owns the whole pool. An ABSENT
+# baseline is a failure (a direct /metrics read of a zero-initialised counter,
+# so absent = a broken pod).
 #
 # Evidence is GC's OWN view (never a re-derivation of its selection rule), per
 # live GC pod, never summed across pods:
@@ -1431,15 +1426,14 @@ converge_mh_pool() {
 #       re-baselined at 0, so the new process must recompute twice itself.
 # Read straight from each pod's /metrics through the apiserver proxy: no
 # Prometheus, no port-forward, and mh.sh never reads GC (its contract).
-# Residual (shared with the fixture): an unhealthy live MH could hide the removed
-# row; env-test 03's healthy >= live check covers that state.
+# Residual: an unhealthy live MH could hide the removed row; env-test 03's
+# healthy >= live check covers that state.
 #
 # The ceiling is FAILURE-ONLY: B = the largest gc_mh_staleness_threshold_seconds
 # the RUNNING GC pods publish (the process truth, which env-test 03 pins equal to
 # the live ConfigMap's k x I), plus MH_SETTLE_MARGIN_SECONDS (default: two GC
-# health-checker ticks, read from the source constant the GC image is built from;
-# the env-test fixture adds its scrape ceiling instead, since it reads through
-# Prometheus).
+# health-checker ticks, read from the source constant the GC image is built
+# from).
 # Poll interval for the wait (a knob so the self-test runs instantly).
 MH_SETTLE_POLL_SECONDS="${DT_MH_SETTLE_POLL_SECONDS:-2}"
 # The gc_mh_available states that are or can become selectable (predicate (a)).

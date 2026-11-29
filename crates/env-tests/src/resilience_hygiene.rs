@@ -383,7 +383,7 @@ mod tests {
         let api = api_on_tree();
         for verb in [
             "up",
-            "up_scraped",
+            "up_selectable",
             "drain",
             "drain_no_wait",
             "kill",

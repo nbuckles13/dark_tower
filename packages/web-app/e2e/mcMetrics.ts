@@ -12,10 +12,11 @@
 //     configuration, no series. No client series is read back here any more:
 //     names and kind labels are an sdk-core unit test, the pipe that stores
 //     them is `crates/env-tests/tests/31_gc_telemetry.rs`.
-//   * CONFIG-ECHO gauges and scrape health (`up`) for the MH-replacement
-//     legs' bounds.
-//   * ONE counter delta, until a GC API replaces it: the GC recompute tick
-//     (`gcRecomputeSuccessByInstance`, `mhLeg.ts`'s settle wait).
+//   * ONE CONFIG-ECHO gauge for the MH-replacement legs' bounds (MC's
+//     published replacement retry budget), read as a VALUE over the MC
+//     instances scrape health (`up`) names. Nothing here is a wait or a pass
+//     condition: "has GC's view of the MH fleet settled" is asked of GC's own
+//     API (`gcFleet.ts`), never of a series.
 // No spec reads a log line: a spec asserts what its own pages observe.
 //
 // Per-instance maps: every read is `... by (instance)` as {instance -> value}.
@@ -27,20 +28,13 @@
 
 import { e2eEnv } from './env.js';
 import {
-  GC_SETTLE_HEALTHY_SERIES,
-  GC_SETTLE_RECOMPUTE_OPERATION,
-  GC_SETTLE_RECOMPUTE_SERIES,
-  GC_SETTLE_RECOMPUTE_SUCCESS,
-  GC_SETTLE_STATES,
-} from './mhLegRules.js';
-import {
   formatInstanceMap,
   resultsToInstanceMap,
   type InstanceCounters,
   type PromResultRow,
 } from './instanceCounters.js';
 import { clientNamesIn } from './clientMetricNames.js';
-import { GC_SCRAPE_JOB, MC_SCRAPE_JOB } from './mhLegRules.js';
+import { MC_SCRAPE_JOB } from './mhLegRules.js';
 
 interface PromQueryResponse {
   readonly status?: string;
@@ -140,23 +134,20 @@ export async function loadedAlertClientNames(alert: string): Promise<Set<string>
 }
 
 // ============================================================================
-// Story 4 C3 — the MH-replacement legs' Prometheus reads (`mhLeg.ts`). HYGIENE
-// AND BOUNDS ONLY, never per-participant evidence (that is each page's own bus).
-// ADR-0032 semantics: per-instance maps; a config-echo gauge is read for its
-// value and PRESENCE-checked per instance (absence is a loud failure, never 0);
-// the GC recompute counter is read as a per-replica delta. No new series.
+// Story 4 C3 — the MH-replacement legs' Prometheus read (`mhLeg.ts`). A BOUND
+// ONLY, never per-participant evidence (that is each page's own bus) and never
+// a wait. ADR-0032 semantics: per-instance maps; a config-echo gauge is read
+// for its value and PRESENCE-checked per instance (absence is a loud failure,
+// never 0). No new series.
 // ============================================================================
 
-const GC_STALENESS_PROMQL = 'max by (instance) (gc_mh_staleness_threshold_seconds)';
-const GC_SELECTABLE_PROMQL = `sum by (instance) (${GC_SETTLE_HEALTHY_SERIES}{state=~"${GC_SETTLE_STATES}"})`;
-const GC_RECOMPUTE_PROMQL = `sum by (instance) (${GC_SETTLE_RECOMPUTE_SERIES}{operation="${GC_SETTLE_RECOMPUTE_OPERATION}",${GC_SETTLE_RECOMPUTE_SUCCESS}})`;
 const MC_REPLACEMENT_RETRY_BUDGET_PROMQL =
   'max by (instance) (mc_media_handler_replacement_retry_budget_seconds)';
 
 /**
  * The SERVING instances of scrape `job`: `up{job=...} == 1`. The ONE "serving
- * replicas" rule for the C3 reads. Differs from Rust's kube-based pod lookups
- * (`gc_fleet::live_gc_pods`, `kube::settled_serving_pods`) because the browser
+ * replicas" rule for the C3 read. Differs from Rust's kube-based pod lookups
+ * (`kube::settled_serving_pods`) because the browser
  * harness makes no kubectl call (`mhPool.ts`: mh.sh is its only cluster tool).
  * EMPTY is a loud failure: a 0-replica read would make every derived budget 0.
  */
@@ -173,14 +164,9 @@ async function servingInstances(job: string): Promise<readonly string[]> {
   return serving.sort();
 }
 
-/** The SERVING GC replicas (see {@link servingInstances}). */
-export async function servingGcInstances(): Promise<readonly string[]> {
-  return servingInstances(GC_SCRAPE_JOB);
-}
-
 /**
  * `promql` for EVERY instance in `instances`: absence on any one is a loud
- * failure (twin of Rust `gc_fleet::gc_replica_values`), never a default.
+ * failure, never a default.
  */
 async function valuesForEvery(
   promql: string,
@@ -195,23 +181,6 @@ async function valuesForEvery(
     );
   }
   return new Map(instances.map((i) => [i, map.get(i)!]));
-}
-
-/** GC's published staleness bound B, per serving replica (presence-checked), in seconds. */
-export async function gcStalenessSecondsByReplica(
-  replicas: readonly string[],
-): Promise<ReadonlyMap<string, number>> {
-  return valuesForEvery(GC_STALENESS_PROMQL, replicas);
-}
-
-/** Per-replica count of rows in {@link GC_SETTLE_STATES} (absent instances omitted). */
-export async function gcSelectableByInstance(): Promise<InstanceCounters> {
-  return promInstantByInstance(GC_SELECTABLE_PROMQL);
-}
-
-/** Per-replica successful `gc_mh_available` recomputes (absent instances omitted). */
-export async function gcRecomputeSuccessByInstance(): Promise<InstanceCounters> {
-  return promInstantByInstance(GC_RECOMPUTE_PROMQL);
 }
 
 /**

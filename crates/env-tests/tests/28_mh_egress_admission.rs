@@ -363,7 +363,7 @@ async fn leg(pool: Arc<MhPool>, prom_url: &str) {
     let gc = GcClient::new(&cluster.gc_base_url);
 
     // ---- PRECONDITION: the run-owned MH, and everything read from it --------
-    let slot = pool.up_scraped(&prom).await;
+    let slot = pool.up_selectable(&cluster).await;
     let owned = slot.address.clone();
     let pod_ip = slot.pod_ip.clone();
     // EVERY live MH pod, found by label ONCE (no fixed name or count), AFTER

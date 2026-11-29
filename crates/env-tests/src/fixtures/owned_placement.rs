@@ -210,8 +210,9 @@ pub async fn place_on_owned<'a>(
     panic!(
         "{OWNED_MH_NOT_PLACED}: {attempts} meetings (derived for a miss probability <= \
          {PLACEMENT_MISS_CEILING}) and none was placed on the run-owned MH at {owned_address}{}. \
-         Observed sets: {observed:?}. Check that the owned MH is GC-selectable \
-         (gc_mh_available) and that {INITIAL_HANDLERS_KEY} matches the expected member count",
+         Observed sets: {observed:?}. The owned MH was GC-selectable when the search began \
+         (`MhPool::up_selectable`); check that it still is (GET \
+         /api/v1/media-handlers/selectable) and that {INITIAL_HANDLERS_KEY} matches the expected member count",
         members.map_or_else(String::new, |n| format!(" with exactly {n} members"))
     );
 }

@@ -122,21 +122,6 @@ export function serviceConfigEnvPath(service: string): string {
 /** MC's KEK rotation debounce W, the ConfigMap's REQUIRED key (story 2 R-12). */
 export const MC_KEK_ROTATION_DEBOUNCE_KEY = 'MC_KEK_ROTATION_DEBOUNCE_SECONDS';
 
-/**
- * THE reader of a Rust `pub const NAME: u64 = N;` (or `const`) from a source
- * file the suite treats as a value's one home. Throws, naming the source and the
- * constant, when it is not found.
- */
-export function readRustU64Const(sourceText: string, name: string, source: string): number {
-  const match = new RegExp(`^\\s*(?:pub\\s+)?const ${name}:\\s*u64\\s*=\\s*(\\d+)\\s*;`, 'm').exec(
-    sourceText,
-  );
-  if (match?.[1] === undefined) {
-    throw new Error(`${source} no longer declares ${name}`);
-  }
-  return Number(match[1]);
-}
-
 /** MC timings the rotation scenario (S6) budgets against. */
 export interface McRotationTimings {
   /** W: rotation happens at most once per W after the OLDEST un-rotated removal. */
@@ -293,6 +278,10 @@ export const MC_MEDIA_CONNECT_SETTLE_KEY = 'MC_MEDIA_CONNECT_SETTLE_MS';
 export const MH_MAX_IDLE_TIMEOUT_KEY = 'MH_MAX_IDLE_TIMEOUT_MS';
 /** GC's handlers per new meeting (the owned-placement search's `s`). */
 export const GC_MH_INITIAL_HANDLERS_KEY = 'GC_MH_INITIAL_HANDLERS_PER_MEETING';
+/** GC's MH load-report interval I (Rust `gc_fleet::INTERVAL_KEY`). */
+export const GC_MH_LOAD_REPORT_INTERVAL_KEY = 'GC_MH_LOAD_REPORT_INTERVAL_MS';
+/** GC's staleness multiplier k: `B = k x I` (Rust `gc_fleet::MULTIPLIER_KEY`). */
+export const GC_MH_STALENESS_MULTIPLIER_KEY = 'GC_MH_STALENESS_MULTIPLIER';
 
 /** The config inputs of the resilience legs. All in ms except `initialHandlers`. */
 export interface ResilienceTimings {
@@ -300,22 +289,15 @@ export interface ResilienceTimings {
   readonly connectSettleMs: number;
   readonly mhIdleTimeoutMs: number;
   readonly initialHandlers: number;
-  /** GC's health-checker tick (the removal-settle budget's `2 x tick` term). */
-  readonly gcHealthTickMs: number;
-}
-
-/**
- * GC's health-checker tick from its ONE home, the source constant
- * (`crates/gc-service/src/tasks/generic_health_checker.rs`
- * `DEFAULT_CHECK_INTERVAL_SECONDS`; the Rust twin is `gc_fleet::gc_health_tick`
- * over the same line). Throws if the constant cannot be found.
- */
-export function parseGcHealthTickSeconds(sourceText: string, source: string): number {
-  const seconds = readRustU64Const(sourceText, 'DEFAULT_CHECK_INTERVAL_SECONDS', source);
-  if (seconds <= 0) {
-    throw new Error(`${source} DEFAULT_CHECK_INTERVAL_SECONDS is not positive (${seconds})`);
-  }
-  return seconds;
+  /**
+   * GC's staleness bound `B = k x I` (the expression `MhRegistryConfig::new`
+   * uses; twin of Rust `gc_fleet::staleness_bound`): the failure-only ceiling
+   * of the legs' selectable-list waits and baseline polls. A removed MH whose
+   * DRAINING report never landed stays selectable until its last heartbeat is
+   * older than B and no longer, and GC's list is its placement predicate
+   * evaluated at request time, so nothing is added for a tick or a scrape.
+   */
+  readonly gcStalenessBoundMs: number;
 }
 
 /** The keys the resilience legs read from the BASE config.env files. */
@@ -324,6 +306,8 @@ export const RESILIENCE_CONFIG_KEYS = [
   MC_MEDIA_CONNECT_SETTLE_KEY,
   MH_MAX_IDLE_TIMEOUT_KEY,
   GC_MH_INITIAL_HANDLERS_KEY,
+  GC_MH_LOAD_REPORT_INTERVAL_KEY,
+  GC_MH_STALENESS_MULTIPLIER_KEY,
 ] as const;
 
 /**
@@ -341,12 +325,11 @@ export function overlayFilesPatchingResilienceKeys(
     .map((f) => f.path);
 }
 
-/** PURE: the resilience timings from the three config.env texts and GC's tick source. */
+/** PURE: the resilience timings from the three config.env texts. */
 export function readResilienceTimings(inputs: {
   readonly mc: { readonly text: string; readonly source: string };
   readonly mh: { readonly text: string; readonly source: string };
   readonly gc: { readonly text: string; readonly source: string };
-  readonly gcTick: { readonly text: string; readonly source: string };
 }): ResilienceTimings {
   const mc = parseConfigEnv(inputs.mc.text);
   const mh = parseConfigEnv(inputs.mh.text);
@@ -357,15 +340,10 @@ export function readResilienceTimings(inputs: {
     connectSettleMs: requirePositiveInt(mc, MC_MEDIA_CONNECT_SETTLE_KEY, inputs.mc.source, why),
     mhIdleTimeoutMs: requirePositiveInt(mh, MH_MAX_IDLE_TIMEOUT_KEY, inputs.mh.source, why),
     initialHandlers: requirePositiveInt(gc, GC_MH_INITIAL_HANDLERS_KEY, inputs.gc.source, why),
-    gcHealthTickMs: parseGcHealthTickSeconds(inputs.gcTick.text, inputs.gcTick.source) * 1000,
+    gcStalenessBoundMs:
+      requirePositiveInt(gc, GC_MH_STALENESS_MULTIPLIER_KEY, inputs.gc.source, why) *
+      requirePositiveInt(gc, GC_MH_LOAD_REPORT_INTERVAL_KEY, inputs.gc.source, why),
   };
-}
-
-/** GC's health-checker source, as an absolute path (Rust `gc_fleet::GC_HEALTH_TICK_SRC`). */
-export function gcHealthTickSrcPath(): string {
-  return fileURLToPath(
-    new URL('../../../crates/gc-service/src/tasks/generic_health_checker.rs', import.meta.url),
-  );
 }
 
 /** The Kind overlay tree (`infra/kubernetes/overlays/kind`), as an absolute path. */
@@ -400,6 +378,5 @@ export function resilienceTimings(): ResilienceTimings {
     mc: file(serviceConfigEnvPath('mc-service')),
     mh: file(serviceConfigEnvPath('mh-service')),
     gc: file(serviceConfigEnvPath('gc-service')),
-    gcTick: file(gcHealthTickSrcPath()),
   });
 }

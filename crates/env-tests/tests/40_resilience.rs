@@ -75,7 +75,6 @@ use env_tests::cluster::ClusterConnection;
 use env_tests::fixtures::kube::blocking;
 use env_tests::fixtures::mh_address::assert_addresses_unique;
 use env_tests::fixtures::mh_pool::MhPool;
-use env_tests::fixtures::PrometheusClient;
 use serial_test::serial;
 
 // ============================================================================
@@ -83,15 +82,17 @@ use serial_test::serial;
 // ============================================================================
 
 /// The pool fixture end to end on the live cluster: `up` (returns at MH
-/// /ready) -> Prometheus scrapes it by pod IP -> explicit, asserted `drain`
-/// -> owner teardown leaves nothing owned by the run -> baseline restored.
-/// No assertion reads the exiting MH's series (drain outcomes are MH-free).
+/// /ready) -> GC lists its address as selectable -> explicit, asserted `drain`
+/// -> owner teardown leaves nothing owned by the run and GC no longer lists
+/// the address -> baseline restored. No assertion reads a metric.
 #[tokio::test]
 #[serial]
-async fn mh_pool_fixture_up_scrape_drain_restores_baseline() {
-    MhPool::run_leg(|pool, prom_url| async move {
-        let prom = PrometheusClient::new(&prom_url);
-        let slot = pool.up_scraped(&prom).await;
+async fn mh_pool_fixture_up_selectable_drain_restores_baseline() {
+    MhPool::run_leg(|pool, _prom_url| async move {
+        let cluster = ClusterConnection::new()
+            .await
+            .expect("Failed to connect to cluster - ensure port-forwards are running");
+        let slot = pool.up_selectable(&cluster).await;
         let listed = {
             let s = slot.clone();
             blocking(move || s.entry()).await
@@ -110,14 +111,16 @@ async fn mh_pool_fixture_up_scrape_drain_restores_baseline() {
 /// The injector end to end on a fixture-owned MH: freeze (mh.sh observes
 /// `/proc/<pid>/stat` = T: the freeze TOOK EFFECT) -> resume inside the live
 /// liveness budget with restart_count and pod_uid unchanged -> kill with an
-/// in-place restart (same pod_uid, restart_count + 1) -> scrape re-waited ->
+/// in-place restart (same pod_uid, restart_count + 1) -> GC lists it again ->
 /// teardown -> the R-28 address invariant still holds.
 #[tokio::test]
 #[serial]
 async fn mh_injector_freeze_resume_then_kill_restarts_in_place() {
-    MhPool::run_leg(|pool, prom_url| async move {
-        let prom = PrometheusClient::new(&prom_url);
-        let slot = pool.up_scraped(&prom).await;
+    MhPool::run_leg(|pool, _prom_url| async move {
+        let cluster = ClusterConnection::new()
+            .await
+            .expect("Failed to connect to cluster - ensure port-forwards are running");
+        let slot = pool.up_selectable(&cluster).await;
         let before = slot.restart_count;
 
         let frozen = blocking(move || slot.freeze()).await;
@@ -130,11 +133,11 @@ async fn mh_injector_freeze_resume_then_kill_restarts_in_place() {
             frozen.stop_call(),
             frozen.budget()
         );
-        let mut slot = frozen.resume(&prom).await;
+        let mut slot = frozen.resume().await;
         assert_eq!(slot.restart_count, before, "freeze/resume never restarts");
 
         let uid = slot.pod_uid.clone();
-        slot.kill(&prom).await;
+        slot.kill().await;
         assert_eq!(
             slot.restart_count,
             before + 1,
@@ -146,9 +149,14 @@ async fn mh_injector_freeze_resume_then_kill_restarts_in_place() {
         );
         // R-28 on the RESTARTED incarnation (its fresh startup log and its slot
         // address) while it is still in the pool; the gather settles all pods.
-        let cluster = ClusterConnection::new()
-            .await
-            .expect("Failed to connect to cluster - ensure port-forwards are running");
+        // The dial proof needs a meeting placed on the restarted MH too: wait
+        // until GC lists its address as selectable again.
+        env_tests::fixtures::gc_fleet::wait_owned_mh_selectable(
+            &cluster,
+            std::slice::from_ref(&slot.address),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
         assert_addresses_unique(&cluster).await;
     })
     .await;

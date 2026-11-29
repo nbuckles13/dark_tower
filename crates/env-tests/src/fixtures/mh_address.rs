@@ -813,7 +813,8 @@ pub async fn assert_each_address_reaches_its_own_handler(
          {INITIAL_HANDLERS_KEY}={per_meeting}); observed sets {observed:?}. That MH is Ready but \
          GC does not place meetings on it under its slot's address: not registered, not \
          selectable, or registered under another address — the dial proof cannot say which, \
-         because nothing can be dialled with its token (`$DT_MH_SH list`; gc_mh_available)",
+         because nothing can be dialled with its token (`$DT_MH_SH list`; GC's GET \
+         /api/v1/media-handlers/selectable)",
         targets.len()
     );
     eprintln!(
