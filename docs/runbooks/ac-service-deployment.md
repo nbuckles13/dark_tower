@@ -583,10 +583,20 @@ persisted depends on it.
 
 `auth-admin` is not a service type the admin API knows: the API can neither create a client
 of that type nor change the scopes of one, and no service accepts it as a caller type. It
-also cannot revoke one: `DELETE /api/v1/admin/clients/{id}` on the bootstrap admin answers
-`409` and leaves the row active (a revoked row would make every later AC start refuse to
-boot, and nothing reactivates a client). It can rotate the bootstrap admin's secret like
-any other client's — see **Rotation** below before doing so.
+also cannot revoke the **configured** bootstrap admin: `DELETE /api/v1/admin/clients/{id}`
+on the row whose client id is `AC_BOOTSTRAP_ADMIN_CLIENT_ID` answers `409` and leaves the
+row active (a revoked row would make every later AC start refuse to boot, and nothing
+reactivates a client). Only that row is protected: with both variables unset, no row is.
+It can rotate the bootstrap admin's secret like any other client's — see **Rotation**
+below before doing so.
+
+**Changing `AC_BOOTSTRAP_ADMIN_CLIENT_ID` leaves the old row active.** AC creates (or
+verifies) the row the new id names and never touches the previous one, so the previous
+admin client keeps `admin:services` and its secret still gets tokens. Retire it through
+the admin API once AC runs with the new id: get a token with the new credential, find the
+old client's `id` with `GET /api/v1/admin/clients`, and `DELETE
+/api/v1/admin/clients/{id}`. The old row is no longer the configured bootstrap admin, so
+the revoke succeeds. Tokens it was already issued stay valid until they expire.
 
 **AC refuses to boot — `Bootstrap admin check failed`.** The message names the mismatch:
 
@@ -601,8 +611,9 @@ any other client's — see **Rotation** below before doing so.
   `database` owner — there is deliberately no flag that makes AC adopt a new secret.
 - *`is deactivated`* — the row is inactive. The admin API refuses to revoke the bootstrap
   admin, so this is a row deactivated before that refusal existed or directly in the
-  database. AC never reactivates it. Configure a different client id (a new row is created)
-  or unset both variables.
+  database, or a retired admin row (revoked after the id was changed) that the
+  configuration names again. AC never reactivates it. Configure a different client id (a
+  new row is created) or unset both variables.
 - *`its scopes are [...]`* / *`an existing credential of service_type ...`* — the configured
   id names a row that is not the bootstrap admin AC would have created. Configure another id.
 

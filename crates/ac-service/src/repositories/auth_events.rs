@@ -197,7 +197,16 @@ pub async fn count_registration_attempts_by_ip(
     Ok(count.0)
 }
 
-/// Get count of failed authentication attempts for a credential since a given time
+/// Count a credential's failed TOKEN-ISSUANCE attempts since a given time:
+/// the input of the token endpoint's lockout.
+///
+/// Only `service_token_failed` rows count. A credential also collects
+/// `success = false` rows as the TARGET of refused admin operations (a
+/// refused re-scope, a refused revoke of the bootstrap admin, a refused
+/// rotation). Those are someone else's refused requests, not failed logins
+/// of this credential; counting them would let any admin caller lock a
+/// credential — the bootstrap admin included — out of token issuance by
+/// repeating a request AC refuses.
 pub async fn get_failed_attempts_count(
     pool: &PgPool,
     credential_id: &Uuid,
@@ -209,12 +218,14 @@ pub async fn get_failed_attempts_count(
         SELECT COUNT(*)
         FROM auth_events
         WHERE credential_id = $1
+          AND event_type = $3
           AND success = false
           AND created_at >= $2
         "#,
     )
     .bind(credential_id)
     .bind(since)
+    .bind(AuthEventType::ServiceTokenFailed.as_str())
     .fetch_one(pool)
     .await;
     let status = if result.is_ok() { "success" } else { "error" };
@@ -669,6 +680,76 @@ mod tests {
 
         assert_eq!(count, 5, "Should count only failed attempts");
 
+        Ok(())
+    }
+
+    /// The lockout input counts failed token issuance only: `success = false`
+    /// rows written about a credential as the target of a refused admin
+    /// operation are not failed logins of that credential.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn failed_attempts_count_ignores_refused_admin_operations(
+        pool: PgPool,
+    ) -> Result<(), AcError> {
+        let credential = service_credentials::create_service_credential(
+            &pool,
+            "test-count-admin-ops",
+            "hash",
+            "global-controller",
+            None,
+            &["test:scope".to_string()],
+        )
+        .await?;
+        let credential_id = credential.credential_id;
+        let since = Utc::now() - Duration::minutes(15);
+
+        for (event, reason) in [
+            (
+                AuthEventType::ServiceDeactivated,
+                "bootstrap_admin_protected",
+            ),
+            (AuthEventType::ServiceScopesUpdated, "scope_not_permitted"),
+            (AuthEventType::ServiceSecretRotated, "client_deactivated"),
+        ] {
+            for _ in 0..5 {
+                log_event(
+                    &pool,
+                    event.as_str(),
+                    None,
+                    Some(credential_id),
+                    false,
+                    Some(reason),
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+            }
+        }
+        assert_eq!(
+            get_failed_attempts_count(&pool, &credential_id, since).await?,
+            0,
+            "refused admin operations must not feed the token lockout"
+        );
+
+        for _ in 0..2 {
+            log_event(
+                &pool,
+                AuthEventType::ServiceTokenFailed.as_str(),
+                None,
+                Some(credential_id),
+                false,
+                Some("Invalid client secret"),
+                None,
+                None,
+                None,
+            )
+            .await?;
+        }
+        assert_eq!(
+            get_failed_attempts_count(&pool, &credential_id, since).await?,
+            2,
+            "failed token issuance still counts"
+        );
         Ok(())
     }
 

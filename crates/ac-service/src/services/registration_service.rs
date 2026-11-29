@@ -274,21 +274,29 @@ pub async fn update_service_scopes(
 /// transition. Tokens already issued stay valid until `exp` (stateless JWTs,
 /// ADR-0007). Unknown id → `NotFound`.
 ///
-/// The bootstrap admin credential ([`BOOTSTRAP_ADMIN_SERVICE_TYPE`]) is
-/// REFUSED with `Conflict`, whatever its state, and a `success=false` row
-/// with `failure_reason = "bootstrap_admin_protected"`: an inactive bootstrap
-/// row makes every later AC start refuse to boot
-/// ([`BootstrapAdminRefusal::Inactive`]), and nothing in the admin API
+/// The CONFIGURED bootstrap admin credential — the row whose `client_id` is
+/// `bootstrap_admin_client_id` (`AC_BOOTSTRAP_ADMIN_CLIENT_ID`) — is REFUSED
+/// with `Conflict`, whatever its state, and a `success=false` row with
+/// `failure_reason = "bootstrap_admin_protected"`: an inactive bootstrap row
+/// makes every later AC start refuse to boot
+/// ([`BootstrapAdminError::Inactive`]), and nothing in the admin API
 /// reactivates a credential.
+///
+/// The protection is keyed on the configured id, NOT on
+/// [`BOOTSTRAP_ADMIN_SERVICE_TYPE`]: when an operator changes
+/// `AC_BOOTSTRAP_ADMIN_CLIENT_ID`, the previous admin row stays active and
+/// keeps `admin:services`, and revoking it here is the only way to retire it.
+/// With no bootstrap admin configured (`None`) no row is protected.
 pub async fn deactivate_service(
     pool: &PgPool,
     credential_id: Uuid,
     actor_sub: &str,
+    bootstrap_admin_client_id: Option<&str>,
 ) -> Result<ServiceCredential, AcError> {
-    // `service_type` never changes after creation, so this read cannot go
-    // stale before the UPDATE below.
+    // `client_id` never changes after creation, so this read cannot go stale
+    // before the UPDATE below.
     let credential = get_service(pool, credential_id).await?;
-    if credential.service_type == BOOTSTRAP_ADMIN_SERVICE_TYPE {
+    if bootstrap_admin_client_id == Some(credential.client_id.as_str()) {
         log_admin_event(
             pool,
             AuthEventType::ServiceDeactivated,
@@ -1327,9 +1335,10 @@ mod tests {
             .expect("Credential should exist");
         assert!(credential.is_active);
 
-        let deactivated = deactivate_service(&pool, credential.credential_id, "admin").await?;
+        let deactivated =
+            deactivate_service(&pool, credential.credential_id, "admin", None).await?;
         assert!(!deactivated.is_active);
-        let again = deactivate_service(&pool, credential.credential_id, "admin").await?;
+        let again = deactivate_service(&pool, credential.credential_id, "admin", None).await?;
         assert!(!again.is_active);
 
         Ok(())
@@ -1338,7 +1347,7 @@ mod tests {
     /// Unknown credential id → NotFound.
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_deactivate_service_not_found(pool: PgPool) -> Result<(), AcError> {
-        let result = deactivate_service(&pool, Uuid::new_v4(), "admin").await;
+        let result = deactivate_service(&pool, Uuid::new_v4(), "admin", None).await;
         assert!(matches!(result, Err(AcError::NotFound(_))));
         Ok(())
     }
@@ -1658,7 +1667,8 @@ mod tests {
         ensure(&pool, ADMIN_SECRET).await.expect("created");
         let row = admin_row(&pool).await;
         for _ in 0..2 {
-            let result = deactivate_service(&pool, row.credential_id, "admin").await;
+            let result =
+                deactivate_service(&pool, row.credential_id, "admin", Some(ADMIN_ID)).await;
             assert!(
                 matches!(result, Err(AcError::Conflict(msg)) if msg == BOOTSTRAP_ADMIN_PROTECTED_MESSAGE),
                 "revoking the bootstrap admin must be refused"
@@ -1688,9 +1698,59 @@ mod tests {
             .expect("read back")
             .expect("registered row")
             .credential_id;
-        let revoked = deactivate_service(&pool, other_id, "admin")
+        let revoked = deactivate_service(&pool, other_id, "admin", Some(ADMIN_ID))
             .await
             .expect("an ordinary client is revocable");
+        assert!(!revoked.is_active);
+    }
+
+    /// Only the CONFIGURED bootstrap admin is protected. A retired one — an
+    /// `auth-admin` row left active after the operator changed
+    /// `AC_BOOTSTRAP_ADMIN_CLIENT_ID` — is revoked like any client, while
+    /// the row the new id names stays protected.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn retired_bootstrap_admin_row_is_revocable(pool: PgPool) {
+        const NEW_ID: &str = "bootstrap-admin-replacement";
+        ensure(&pool, ADMIN_SECRET)
+            .await
+            .expect("old admin created");
+        let replacement = BootstrapAdmin {
+            client_id: NEW_ID.to_string(),
+            client_secret: SecretString::from(ADMIN_SECRET.to_string()),
+        };
+        ensure_bootstrap_admin(&pool, Some(&replacement), MIN_BCRYPT_COST)
+            .await
+            .expect("new admin created");
+        let old = admin_row(&pool).await;
+        assert_eq!(old.service_type, BOOTSTRAP_ADMIN_SERVICE_TYPE);
+        assert!(old.is_active, "changing the id leaves the old row active");
+
+        let revoked = deactivate_service(&pool, old.credential_id, "admin", Some(NEW_ID))
+            .await
+            .expect("a retired bootstrap admin is revocable");
+        assert!(!revoked.is_active);
+        assert!(!admin_row(&pool).await.is_active);
+
+        let current = service_credentials::get_by_client_id(&pool, NEW_ID)
+            .await
+            .expect("query")
+            .expect("the configured admin row exists");
+        let result = deactivate_service(&pool, current.credential_id, "admin", Some(NEW_ID)).await;
+        assert!(
+            matches!(result, Err(AcError::Conflict(msg)) if msg == BOOTSTRAP_ADMIN_PROTECTED_MESSAGE),
+            "the configured bootstrap admin stays protected"
+        );
+    }
+
+    /// With no bootstrap admin configured, no row is protected: an
+    /// `auth-admin` row is revoked like any client.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn auth_admin_row_is_revocable_when_bootstrap_is_unset(pool: PgPool) {
+        ensure(&pool, ADMIN_SECRET).await.expect("created");
+        let row = admin_row(&pool).await;
+        let revoked = deactivate_service(&pool, row.credential_id, "admin", None)
+            .await
+            .expect("nothing is protected when bootstrap is unset");
         assert!(!revoked.is_active);
     }
 
