@@ -28,8 +28,9 @@ mod test_common;
 
 use ac_service::handlers::admin_handler::{
     handle_create_client, handle_delete_client, handle_get_client, handle_list_clients,
-    handle_register_service, handle_rotate_client_secret, handle_update_client,
-    ClientDetailResponse, CreateClientRequest, RegisterServiceRequest, UpdateClientRequest,
+    handle_register_service, handle_revoke_ephemeral_clients, handle_rotate_client_secret,
+    handle_update_client, ClientDetailResponse, CreateClientRequest, RegisterServiceRequest,
+    UpdateClientRequest,
 };
 use axum::extract::{Path, State};
 use axum::Json;
@@ -44,13 +45,21 @@ use test_common::test_state::{admin_claims, make_app_state};
 /// rotate_secret; status: success, error). Used for `assert_delta(0)`
 /// adjacency on every sibling combo (label-swap-bug catcher per ADR-0032
 /// §Pattern #3).
-const ALL_OPERATIONS: &[&str] = &["list", "get", "create", "update", "delete", "rotate_secret"];
+const ALL_OPERATIONS: &[&str] = &[
+    "list",
+    "get",
+    "create",
+    "update",
+    "delete",
+    "rotate_secret",
+    "revoke_ephemeral",
+];
 const ALL_STATUSES: &[&str] = &["success", "error"];
 
 /// Assert the named (operation, status) cell has `expected_delta` and every
-/// other cell in the 12-cell (op × status) matrix is 0. Closes the @team-lead
+/// other cell in the 14-cell (op × status) matrix is 0. Closes the @team-lead
 /// scope-reduction gap on Cluster 13: every test must enforce the full
-/// 12-cell adjacency, not just the asserted cell + a few siblings.
+/// 14-cell adjacency, not just the asserted cell + a few siblings.
 fn assert_only_cell(
     snap: &common::observability::testing::MetricSnapshot,
     expected_op: &str,
@@ -98,6 +107,7 @@ async fn credential_op_get_success_emits_label(pool: PgPool) {
         Json(CreateClientRequest {
             service_type: "global-controller".to_string(),
             region: None,
+            ephemeral: false,
         }),
     )
     .await
@@ -138,6 +148,7 @@ async fn credential_op_create_success_emits_label(pool: PgPool) {
         Json(CreateClientRequest {
             service_type: "global-controller".to_string(),
             region: None,
+            ephemeral: false,
         }),
     )
     .await
@@ -181,6 +192,7 @@ async fn credential_op_update_success_emits_label(pool: PgPool) {
         Json(CreateClientRequest {
             service_type: "global-controller".to_string(),
             region: None,
+            ephemeral: false,
         }),
     )
     .await
@@ -236,6 +248,7 @@ async fn credential_op_delete_success_emits_label(pool: PgPool) {
         Json(CreateClientRequest {
             service_type: "global-controller".to_string(),
             region: None,
+            ephemeral: false,
         }),
     )
     .await
@@ -273,6 +286,7 @@ async fn credential_op_rotate_secret_success_emits_label(pool: PgPool) {
         Json(CreateClientRequest {
             service_type: "global-controller".to_string(),
             region: None,
+            ephemeral: false,
         }),
     )
     .await
@@ -298,4 +312,45 @@ async fn credential_op_rotate_secret_error_emits_label(pool: PgPool) {
     // Not-found records rotate_secret/error, like update and delete (the
     // shared failure path in admin_handler.rs).
     assert_only_cell(&snap, "rotate_secret", "error", 1);
+}
+
+// ---------------------------------------------------------------------------
+// revoke_ephemeral / success and revoke_ephemeral / error
+// ---------------------------------------------------------------------------
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn credential_op_revoke_ephemeral_success_emits_label(pool: PgPool) {
+    let state = make_app_state(pool.clone());
+    let _ = handle_create_client(
+        State(state.clone()),
+        Json(CreateClientRequest {
+            service_type: "media-handler".to_string(),
+            region: None,
+            ephemeral: true,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let snap = MetricAssertion::snapshot();
+    let response = handle_revoke_ephemeral_clients(State(state), admin_claims())
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(response.revoked, 1);
+
+    assert_only_cell(&snap, "revoke_ephemeral", "success", 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn credential_op_revoke_ephemeral_error_emits_label(pool: PgPool) {
+    let state = make_app_state(pool.clone());
+    // The only failure the sweep has is the database: close the pool.
+    pool.close().await;
+    let snap = MetricAssertion::snapshot();
+    let _ = handle_revoke_ephemeral_clients(State(state), admin_claims())
+        .await
+        .unwrap_err();
+
+    assert_only_cell(&snap, "revoke_ephemeral", "error", 1);
 }

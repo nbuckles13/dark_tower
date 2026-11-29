@@ -211,11 +211,11 @@ All AC service metrics follow ADR-0011 naming conventions with the `ac_` prefix.
 - **Type**: Counter
 - **Description**: Total number of service credential management operations
 - **Labels**:
-  - `operation`: Credential operation type (`list`, `get`, `create`, `update`, `delete`, `rotate_secret`)
+  - `operation`: Credential operation type (`list`, `get`, `create`, `update`, `delete`, `rotate_secret`, `revoke_ephemeral`)
   - `status`: Operation outcome (`success`, `error`)
-- **Cardinality**: Low (6 operations x 2 statuses = 12 series)
+- **Cardinality**: Low (7 operations x 2 statuses = 14 series)
 - **Usage**: Track credential management API usage patterns and failure rates
-- **Call Sites**: `admin_handler::handle_register_service`, `handle_list_clients`, `handle_get_client`, `handle_create_client`, `handle_update_client`, `handle_delete_client`, `handle_rotate_client_secret`
+- **Call Sites**: `admin_handler::handle_register_service`, `handle_list_clients`, `handle_get_client`, `handle_create_client`, `handle_update_client`, `handle_delete_client`, `handle_rotate_client_secret`, `handle_revoke_ephemeral_clients`
 
 ---
 

@@ -5,7 +5,7 @@ use sqlx::PgPool;
 use std::time::Instant;
 use uuid::Uuid;
 
-/// Create a new service credential
+/// Create a new service credential (not ephemeral: one a service runs on).
 pub async fn create_service_credential(
     pool: &PgPool,
     client_id: &str,
@@ -14,13 +14,38 @@ pub async fn create_service_credential(
     region: Option<&str>,
     scopes: &[String],
 ) -> Result<ServiceCredential, AcError> {
+    create_service_credential_as(
+        pool,
+        client_id,
+        client_secret_hash,
+        service_type,
+        region,
+        scopes,
+        false,
+    )
+    .await
+}
+
+/// Create a new service credential, ephemeral or not. `ephemeral` is fixed at
+/// creation: no statement in this module updates it, which is what lets
+/// [`deactivate_ephemeral`] never reach a credential a service runs on.
+pub async fn create_service_credential_as(
+    pool: &PgPool,
+    client_id: &str,
+    client_secret_hash: &str,
+    service_type: &str,
+    region: Option<&str>,
+    scopes: &[String],
+    ephemeral: bool,
+) -> Result<ServiceCredential, AcError> {
     let credential = sqlx::query_as::<_, ServiceCredential>(
         r#"
-        INSERT INTO service_credentials (client_id, client_secret_hash, service_type, region, scopes)
-        VALUES ($1, $2, $3, $4, $5)
+        INSERT INTO service_credentials
+            (client_id, client_secret_hash, service_type, region, scopes, ephemeral)
+        VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING
             credential_id, client_id, client_secret_hash, service_type, region, scopes,
-            is_active, created_at, updated_at
+            is_active, ephemeral, created_at, updated_at
         "#,
     )
     .bind(client_id)
@@ -28,6 +53,7 @@ pub async fn create_service_credential(
     .bind(service_type)
     .bind(region)
     .bind(scopes)
+    .bind(ephemeral)
     .fetch_one(pool)
     .await
     .map_err(|e| AcError::Database(format!("Failed to create service credential: {}", e)))?;
@@ -52,7 +78,7 @@ pub async fn create_if_absent(
         ON CONFLICT (client_id) DO NOTHING
         RETURNING
             credential_id, client_id, client_secret_hash, service_type, region, scopes,
-            is_active, created_at, updated_at
+            is_active, ephemeral, created_at, updated_at
         "#,
     )
     .bind(client_id)
@@ -74,7 +100,7 @@ pub async fn get_by_client_id(
         r#"
         SELECT
             credential_id, client_id, client_secret_hash, service_type, region, scopes,
-            is_active, created_at, updated_at
+            is_active, ephemeral, created_at, updated_at
         FROM service_credentials
         WHERE client_id = $1
         "#,
@@ -124,7 +150,7 @@ pub async fn update_scopes(
         WHERE s.credential_id = o.credential_id
         RETURNING
             s.credential_id, s.client_id, s.client_secret_hash, s.service_type, s.region,
-            s.scopes, s.is_active, s.created_at, s.updated_at, o.old_scopes
+            s.scopes, s.is_active, s.ephemeral, s.created_at, s.updated_at, o.old_scopes
         "#,
     )
     .bind(credential_id)
@@ -153,13 +179,36 @@ pub async fn deactivate(
         WHERE credential_id = $1 AND is_active = true
         RETURNING
             credential_id, client_id, client_secret_hash, service_type, region, scopes,
-            is_active, created_at, updated_at
+            is_active, ephemeral, created_at, updated_at
         "#,
     )
     .bind(credential_id)
     .fetch_optional(pool)
     .await
     .map_err(|e| AcError::Database(format!("Failed to deactivate credential: {}", e)))
+}
+
+/// Deactivate EVERY active ephemeral credential, in one statement, and return
+/// the rows it deactivated (oldest first). The `ephemeral = true` predicate is
+/// the whole selection: a non-ephemeral credential — a deployed service's, the
+/// bootstrap admin's — cannot match it. Already-inactive rows are not
+/// returned, so a repeat call returns nothing.
+pub async fn deactivate_ephemeral(pool: &PgPool) -> Result<Vec<ServiceCredential>, AcError> {
+    let mut deactivated = sqlx::query_as::<_, ServiceCredential>(
+        r#"
+        UPDATE service_credentials
+        SET is_active = false, updated_at = NOW()
+        WHERE ephemeral = true AND is_active = true
+        RETURNING
+            credential_id, client_id, client_secret_hash, service_type, region, scopes,
+            is_active, ephemeral, created_at, updated_at
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| AcError::Database(format!("Failed to deactivate ephemeral credentials: {}", e)))?;
+    deactivated.sort_by_key(|c| c.created_at);
+    Ok(deactivated)
 }
 
 /// Get all active service credentials by service type
@@ -171,7 +220,7 @@ pub async fn get_active_by_service_type(
         r#"
         SELECT
             credential_id, client_id, client_secret_hash, service_type, region, scopes,
-            is_active, created_at, updated_at
+            is_active, ephemeral, created_at, updated_at
         FROM service_credentials
         WHERE service_type = $1 AND is_active = true
         ORDER BY created_at DESC
@@ -191,7 +240,7 @@ pub async fn get_all(pool: &PgPool) -> Result<Vec<ServiceCredential>, AcError> {
         r#"
         SELECT
             credential_id, client_id, client_secret_hash, service_type, region, scopes,
-            is_active, created_at, updated_at
+            is_active, ephemeral, created_at, updated_at
         FROM service_credentials
         ORDER BY created_at DESC
         "#,
@@ -212,7 +261,7 @@ pub async fn get_by_credential_id(
         r#"
         SELECT
             credential_id, client_id, client_secret_hash, service_type, region, scopes,
-            is_active, created_at, updated_at
+            is_active, ephemeral, created_at, updated_at
         FROM service_credentials
         WHERE credential_id = $1
         "#,
@@ -242,7 +291,7 @@ pub async fn rotate_secret(
         WHERE credential_id = $1 AND is_active = true
         RETURNING
             credential_id, client_id, client_secret_hash, service_type, region, scopes,
-            is_active, created_at, updated_at
+            is_active, ephemeral, created_at, updated_at
         "#,
     )
     .bind(credential_id)

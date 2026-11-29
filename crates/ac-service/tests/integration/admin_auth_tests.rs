@@ -1297,4 +1297,230 @@ mod admin_clients {
         assert_eq!(cache_control(&jwks).as_deref(), Some("max-age=3600"));
         Ok(())
     }
+
+    // ---- ephemeral clients -------------------------------------------------
+
+    fn revoke_ephemeral(f: &Fixture) -> reqwest::RequestBuilder {
+        f.server.client().post(format!(
+            "{}/api/v1/admin/clients/revoke-ephemeral",
+            f.server.url()
+        ))
+    }
+
+    async fn create_ephemeral_client(f: &Fixture) -> Result<Client, anyhow::Error> {
+        let resp = f
+            .server
+            .client()
+            .post(format!("{}/api/v1/admin/clients", f.server.url()))
+            .bearer_auth(&f.admin)
+            .json(&json!({ "service_type": "media-handler", "ephemeral": true }))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await?;
+        assert_eq!(
+            body.get("ephemeral"),
+            Some(&json!(true)),
+            "create echoes the flag: {body}"
+        );
+        let field = |name: &str| {
+            body.get(name)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        Ok(Client {
+            id: field("id"),
+            client_id: field("client_id"),
+            secret: field("client_secret"),
+        })
+    }
+
+    async fn listed(f: &Fixture, id: &str) -> Result<Value, anyhow::Error> {
+        let list: Value = f
+            .server
+            .client()
+            .get(format!("{}/api/v1/admin/clients", f.server.url()))
+            .bearer_auth(&f.admin)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        list.as_array()
+            .and_then(|clients| {
+                clients
+                    .iter()
+                    .find(|c| c.get("id").and_then(Value::as_str) == Some(id))
+            })
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("client {id} is not in the list"))
+    }
+
+    /// `ephemeral` is optional on create (default false), and create, detail
+    /// and list all report what was stored.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn create_stores_and_reports_the_ephemeral_flag(
+        pool: PgPool,
+    ) -> Result<(), anyhow::Error> {
+        let f = fixture(pool).await?;
+        let resp = f
+            .server
+            .client()
+            .post(format!("{}/api/v1/admin/clients", f.server.url()))
+            .bearer_auth(&f.admin)
+            .json(&json!({ "service_type": "media-handler" }))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let plain: Value = resp.json().await?;
+        assert_eq!(plain["ephemeral"], false, "default is false: {plain}");
+        let plain_id = plain["id"].as_str().unwrap_or_default().to_string();
+        let ephemeral = create_ephemeral_client(&f).await?;
+
+        for (id, want) in [(plain_id.as_str(), false), (ephemeral.id.as_str(), true)] {
+            let detail = get_detail(&f, id).await?;
+            assert_eq!(detail["ephemeral"], want, "detail: {detail}");
+            assert_no_secret_keys(&detail);
+            assert_eq!(listed(&f, id).await?["ephemeral"], want);
+        }
+
+        // Not a boolean: refused by the extractor, nothing created.
+        let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM service_credentials")
+            .fetch_one(f.server.pool())
+            .await?;
+        let resp = f
+            .server
+            .client()
+            .post(format!("{}/api/v1/admin/clients", f.server.url()))
+            .bearer_auth(&f.admin)
+            .json(&json!({ "service_type": "media-handler", "ephemeral": "yes" }))
+            .send()
+            .await?;
+        assert!(resp.status().is_client_error(), "got {}", resp.status());
+        let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM service_credentials")
+            .fetch_one(f.server.pool())
+            .await?;
+        assert_eq!(after, before);
+        Ok(())
+    }
+
+    /// The sweep needs `admin:services` like its neighbours: no token → 401,
+    /// a token without the scope → 403, and neither revokes or audits anything.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn revoke_ephemeral_requires_admin_scope(pool: PgPool) -> Result<(), anyhow::Error> {
+        let f = fixture(pool).await?;
+        let c = create_ephemeral_client(&f).await?;
+        let before = total_events(f.server.pool()).await?;
+
+        let resp = revoke_ephemeral(&f).send().await?;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(resp.headers().contains_key("www-authenticate"));
+        let resp = revoke_ephemeral(&f)
+            .bearer_auth(&f.non_admin)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: Value = resp.json().await?;
+        assert_eq!(body["error"]["code"], "INSUFFICIENT_SCOPE");
+        // An ephemeral client's own token cannot sweep either.
+        let own: Value = service_token(&f, &c.client_id, &c.secret, None)
+            .await?
+            .json()
+            .await?;
+        let own = own["accessToken"].as_str().unwrap_or_default().to_string();
+        let resp = revoke_ephemeral(&f).bearer_auth(&own).send().await?;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        // The route is POST only.
+        let resp = f
+            .server
+            .client()
+            .get(format!(
+                "{}/api/v1/admin/clients/revoke-ephemeral",
+                f.server.url()
+            ))
+            .bearer_auth(&f.admin)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        assert_eq!(get_detail(&f, &c.id).await?["is_active"], true);
+        let events = total_events(f.server.pool()).await?;
+        // The one token issued above is the only new event.
+        assert_eq!(events - before, 1, "no revocation was audited");
+        Ok(())
+    }
+
+    /// The sweep revokes every ACTIVE EPHEMERAL client and nothing else,
+    /// returns the count, audits each revocation, and is idempotent. A swept
+    /// client gets no further token; an untouched one still does.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn revoke_ephemeral_revokes_only_active_ephemeral_clients(
+        pool: PgPool,
+    ) -> Result<(), anyhow::Error> {
+        let f = fixture(pool).await?;
+        let service = create_client(&f, "media-handler").await?;
+        let first = create_ephemeral_client(&f).await?;
+        let second = create_ephemeral_client(&f).await?;
+        let already_revoked = create_ephemeral_client(&f).await?;
+        let resp = request(&f, Route::Delete, &already_revoked.id)
+            .bearer_auth(&f.admin)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Before the sweep an ephemeral client is an ordinary working client.
+        let issued = service_token(&f, &first.client_id, &first.secret, None).await?;
+        assert_eq!(issued.status(), StatusCode::OK);
+
+        let before = total_events(f.server.pool()).await?;
+        let resp = revoke_ephemeral(&f).bearer_auth(&f.admin).send().await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.json::<Value>().await?, json!({ "revoked": 2 }));
+        assert_eq!(total_events(f.server.pool()).await? - before, 2);
+
+        for c in [&first, &second] {
+            let detail = get_detail(&f, &c.id).await?;
+            assert_eq!(detail["is_active"], false);
+            assert_eq!(detail["ephemeral"], true);
+            let (metadata,): (Value,) = sqlx::query_as(
+                "SELECT metadata FROM auth_events WHERE credential_id = $1::uuid \
+                 AND event_type = 'service_deactivated' AND success",
+            )
+            .bind(&c.id)
+            .fetch_one(f.server.pool())
+            .await?;
+            assert_eq!(
+                metadata,
+                json!({ "actor_sub": "admin-operator", "reason": "ephemeral_sweep" })
+            );
+            // No further token — the same refusal a wrong secret gets.
+            let revoked = service_token(&f, &c.client_id, &c.secret, None).await?;
+            assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+            let wrong = service_token(&f, &c.client_id, "wrong-secret", None).await?;
+            assert_eq!(revoked.json::<Value>().await?, wrong.json::<Value>().await?);
+        }
+        // The service client: active, not ephemeral, still issued tokens.
+        let detail = get_detail(&f, &service.id).await?;
+        assert_eq!(detail["is_active"], true);
+        assert_eq!(detail["ephemeral"], false);
+        let issued = service_token(&f, &service.client_id, &service.secret, None).await?;
+        assert_eq!(issued.status(), StatusCode::OK);
+        // The one revoked beforehand has its single DELETE audit row only.
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM auth_events WHERE credential_id = $1::uuid \
+             AND event_type = 'service_deactivated'",
+        )
+        .bind(&already_revoked.id)
+        .fetch_one(f.server.pool())
+        .await?;
+        assert_eq!(rows, 1);
+
+        // Repeat: nothing left, nothing written.
+        let before = total_events(f.server.pool()).await?;
+        let resp = revoke_ephemeral(&f).bearer_auth(&f.admin).send().await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.json::<Value>().await?, json!({ "revoked": 0 }));
+        assert_eq!(total_events(f.server.pool()).await?, before);
+        Ok(())
+    }
 }

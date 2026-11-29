@@ -30,6 +30,21 @@ pub async fn register_service(
     region: Option<String>,
     bcrypt_cost: u32,
 ) -> Result<RegisterServiceResponse, AcError> {
+    register_service_as(pool, service_type, region, bcrypt_cost, false).await
+}
+
+/// [`register_service`], with the credential's kind chosen by the caller:
+/// `ephemeral = true` marks a credential created for a bounded job (a test
+/// run, a deploy-time check). The flag is stored at creation, recorded on the
+/// `service_registered` audit row, and never changed afterwards; it is the
+/// only thing [`deactivate_ephemeral_services`] selects on.
+pub async fn register_service_as(
+    pool: &PgPool,
+    service_type: &str,
+    region: Option<String>,
+    bcrypt_cost: u32,
+    ephemeral: bool,
+) -> Result<RegisterServiceResponse, AcError> {
     // Validate and parse service_type
     let svc_type = ServiceType::from_str(service_type)
         .map_err(|_| AcError::BadRequest(INVALID_SERVICE_TYPE_MESSAGE))?;
@@ -48,13 +63,14 @@ pub async fn register_service(
     let scopes = svc_type.default_scopes();
 
     // Store in database
-    let credential = service_credentials::create_service_credential(
+    let credential = service_credentials::create_service_credential_as(
         pool,
         &client_id,
         &client_secret_hash,
         service_type,
         region.as_deref(),
         &scopes,
+        ephemeral,
     )
     .await?;
 
@@ -69,6 +85,7 @@ pub async fn register_service(
             "service_type": service_type,
             "region": region,
             "scopes": scopes,
+            "ephemeral": ephemeral,
         }),
     )
     .await;
@@ -324,6 +341,47 @@ pub async fn deactivate_service(
         serde_json::json!({ "actor_sub": actor_sub }),
     )
     .await;
+    Ok(deactivated)
+}
+
+/// `metadata.reason` on the `service_deactivated` row of a credential revoked
+/// by [`deactivate_ephemeral_services`] (a single-client DELETE records none).
+pub const EPHEMERAL_SWEEP_REASON: &str = "ephemeral_sweep";
+
+/// Revoke EVERY active ephemeral credential
+/// (POST `/api/v1/admin/clients/revoke-ephemeral`) and return the credentials
+/// it deactivated.
+///
+/// Selection is the `ephemeral` column alone
+/// ([`service_credentials::deactivate_ephemeral`]): a credential created
+/// without the flag — every deployed service's, and the bootstrap admin's,
+/// which the schema forbids from carrying it — cannot be reached, whatever its
+/// id or type. That is why this needs no protected list and no
+/// bootstrap-admin check of its own.
+///
+/// One `service_deactivated` audit row per credential (an audit row's subject
+/// is a credential, so there is no place for one summary row), each with
+/// `metadata.reason = "ephemeral_sweep"`. Only the call that performed the
+/// active→inactive transition gets the row back, so concurrent sweeps record
+/// each revocation once. Idempotent: with nothing active to revoke it returns
+/// an empty list and writes nothing. Tokens already issued stay valid until
+/// `exp` (stateless JWTs, ADR-0007).
+pub async fn deactivate_ephemeral_services(
+    pool: &PgPool,
+    actor_sub: &str,
+) -> Result<Vec<ServiceCredential>, AcError> {
+    let deactivated = service_credentials::deactivate_ephemeral(pool).await?;
+    for credential in &deactivated {
+        log_admin_event(
+            pool,
+            AuthEventType::ServiceDeactivated,
+            credential.credential_id,
+            true,
+            None,
+            serde_json::json!({ "actor_sub": actor_sub, "reason": EPHEMERAL_SWEEP_REASON }),
+        )
+        .await;
+    }
     Ok(deactivated)
 }
 
@@ -1783,5 +1841,190 @@ mod tests {
         for t in ServiceType::ALL {
             assert!(!t.default_scopes().iter().any(|s| s == ADMIN_SERVICES_SCOPE));
         }
+    }
+
+    // ============================================================================
+    // Ephemeral credentials (register_service_as, deactivate_ephemeral_services)
+    // ============================================================================
+
+    async fn registered(pool: &PgPool, ephemeral: bool) -> ServiceCredential {
+        let response = register_service_as(pool, "media-handler", None, MIN_BCRYPT_COST, ephemeral)
+            .await
+            .expect("register");
+        service_credentials::get_by_client_id(pool, &response.client_id)
+            .await
+            .expect("read back")
+            .expect("registered row")
+    }
+
+    async fn row(pool: &PgPool, credential_id: Uuid) -> ServiceCredential {
+        get_service(pool, credential_id).await.expect("row")
+    }
+
+    /// The `service_deactivated` success rows of one credential: their metadata.
+    async fn deactivation_rows(pool: &PgPool, credential_id: Uuid) -> Vec<serde_json::Value> {
+        sqlx::query_scalar(
+            "SELECT metadata FROM auth_events WHERE credential_id = $1 \
+             AND event_type = $2 AND success ORDER BY created_at",
+        )
+        .bind(credential_id)
+        .bind(AuthEventType::ServiceDeactivated.as_str())
+        .fetch_all(pool)
+        .await
+        .expect("audit rows")
+    }
+
+    /// The flag is stored as given (default false through `register_service`)
+    /// and recorded on the registration audit row.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn ephemeral_flag_is_stored_at_registration(pool: PgPool) {
+        let plain = register_service(&pool, "media-handler", None, MIN_BCRYPT_COST)
+            .await
+            .expect("register");
+        let plain = service_credentials::get_by_client_id(&pool, &plain.client_id)
+            .await
+            .expect("read back")
+            .expect("registered row");
+        assert!(
+            !plain.ephemeral,
+            "register_service creates a service credential"
+        );
+        let ephemeral = registered(&pool, true).await;
+        assert!(ephemeral.ephemeral);
+        assert!(ephemeral.is_active);
+        for (credential, want) in [(&plain, false), (&ephemeral, true)] {
+            let recorded: serde_json::Value = sqlx::query_scalar(
+                "SELECT metadata -> 'ephemeral' FROM auth_events \
+                 WHERE credential_id = $1 AND event_type = 'service_registered'",
+            )
+            .bind(credential.credential_id)
+            .fetch_one(&pool)
+            .await
+            .expect("registration audit row");
+            assert_eq!(recorded, serde_json::json!(want));
+        }
+    }
+
+    /// The sweep revokes exactly the ACTIVE EPHEMERAL credentials: a service
+    /// credential, the bootstrap admin and an already-revoked ephemeral one are
+    /// untouched; each revocation is audited once; a repeat does nothing.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn ephemeral_sweep_revokes_only_active_ephemeral_credentials(pool: PgPool) {
+        ensure(&pool, ADMIN_SECRET).await.expect("bootstrap admin");
+        let service = registered(&pool, false).await;
+        let first = registered(&pool, true).await;
+        let second = registered(&pool, true).await;
+        let already_revoked = registered(&pool, true).await;
+        deactivate_service(
+            &pool,
+            already_revoked.credential_id,
+            "admin",
+            Some(ADMIN_ID),
+        )
+        .await
+        .expect("revoke one beforehand");
+        let revoked_at = row(&pool, already_revoked.credential_id).await.updated_at;
+
+        let swept = deactivate_ephemeral_services(&pool, "sweeper")
+            .await
+            .expect("sweep");
+        let mut swept_ids: Vec<Uuid> = swept.iter().map(|c| c.credential_id).collect();
+        swept_ids.sort();
+        let mut want = vec![first.credential_id, second.credential_id];
+        want.sort();
+        assert_eq!(swept_ids, want, "exactly the active ephemeral credentials");
+        assert!(swept.iter().all(|c| c.ephemeral && !c.is_active));
+
+        for id in [first.credential_id, second.credential_id] {
+            assert!(!row(&pool, id).await.is_active);
+            assert_eq!(
+                deactivation_rows(&pool, id).await,
+                vec![serde_json::json!({
+                    "actor_sub": "sweeper",
+                    "reason": EPHEMERAL_SWEEP_REASON,
+                })]
+            );
+        }
+        assert!(
+            row(&pool, service.credential_id).await.is_active,
+            "a service credential is never swept"
+        );
+        assert!(deactivation_rows(&pool, service.credential_id)
+            .await
+            .is_empty());
+        let admin = admin_row(&pool).await;
+        assert!(admin.is_active, "the bootstrap admin is never swept");
+        assert!(!admin.ephemeral);
+        assert!(deactivation_rows(&pool, admin.credential_id)
+            .await
+            .is_empty());
+        ensure(&pool, ADMIN_SECRET).await.expect("AC still boots");
+        // The one revoked beforehand: not re-revoked, not re-audited.
+        let earlier = row(&pool, already_revoked.credential_id).await;
+        assert_eq!(earlier.updated_at, revoked_at);
+        assert_eq!(
+            deactivation_rows(&pool, already_revoked.credential_id).await,
+            vec![serde_json::json!({ "actor_sub": "admin" })]
+        );
+
+        // Idempotent: nothing left to revoke, nothing written.
+        let events_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM auth_events")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        let again = deactivate_ephemeral_services(&pool, "sweeper")
+            .await
+            .expect("second sweep");
+        assert!(again.is_empty());
+        let events_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM auth_events")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        assert_eq!(events_after, events_before);
+    }
+
+    /// With nothing ephemeral in the table the sweep is a no-op, whatever else
+    /// is there.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn ephemeral_sweep_without_ephemeral_credentials_revokes_nothing(pool: PgPool) {
+        ensure(&pool, ADMIN_SECRET).await.expect("bootstrap admin");
+        let service = registered(&pool, false).await;
+        let swept = deactivate_ephemeral_services(&pool, "sweeper")
+            .await
+            .expect("sweep");
+        assert!(swept.is_empty());
+        assert!(row(&pool, service.credential_id).await.is_active);
+        assert!(admin_row(&pool).await.is_active);
+    }
+
+    /// The schema refuses an ephemeral `auth-admin` row, on insert and on
+    /// update: the bootstrap admin cannot be made sweepable by any writer.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn bootstrap_admin_row_can_never_be_ephemeral(pool: PgPool) {
+        ensure(&pool, ADMIN_SECRET).await.expect("bootstrap admin");
+        let update =
+            sqlx::query("UPDATE service_credentials SET ephemeral = true WHERE client_id = $1")
+                .bind(ADMIN_ID)
+                .execute(&pool)
+                .await;
+        let message = update.expect_err("the CHECK refuses it").to_string();
+        assert!(
+            message.contains("auth_admin_never_ephemeral"),
+            "unexpected error: {message}"
+        );
+        assert!(!admin_row(&pool).await.ephemeral);
+
+        let insert = service_credentials::create_service_credential_as(
+            &pool,
+            "another-admin",
+            "hash",
+            BOOTSTRAP_ADMIN_SERVICE_TYPE,
+            None,
+            &[ADMIN_SERVICES_SCOPE.to_string()],
+            true,
+        )
+        .await;
+        assert!(matches!(insert, Err(AcError::Database(_))));
+        assert_eq!(credential_count(&pool).await, 1);
     }
 }
