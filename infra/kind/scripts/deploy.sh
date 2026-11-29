@@ -39,7 +39,8 @@
 #     mh-pool-failed (EVERY other mh.sh token — kubectl-failed, mh-pool-busy, no-template,
 #     drain-timeout, stuck-terminating, ...: a pool/tool fault, never folded into a rollout).
 #     mh-removed-still-selectable is deploy's own (not an mh.sh token): after a converge that
-#     removed an MH, a live GC pod still counted more healthy MHs than are live past B + margin
+#     removed an MH, GC's selectable list (GET /api/v1/media-handlers/selectable) still held an
+#     address no serving MH has past B, or could not be asked at all
 #     (wait_removed_mh_unselectable), MH_TOKEN=-, WORKLOADS=deployment/gc-service.
 #     mh.sh prerequisite-missing maps to prerequisite-missing, and every UNMAPPED token is first
 #     run through classify_env_failure: a dead apiserver/runtime is apiserver-unreachable /
@@ -69,6 +70,8 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 source "${SCRIPT_DIR}/lib/common.sh"
 # shellcheck source=lib/cluster-db.sh
 source "${SCRIPT_DIR}/lib/cluster-db.sh"
+# shellcheck source=lib/ac-clients.sh
+source "${SCRIPT_DIR}/lib/ac-clients.sh"
 # shellcheck source=../../lib/cargo-lock-version.sh
 source "${PROJECT_ROOT}/infra/lib/cargo-lock-version.sh"
 # shellcheck source=../../lib/rust-toolchain.sh
@@ -1338,7 +1341,7 @@ mh_template_repo() {
 # names the cause (mh_run).
 converge_mh_pool() {
     log_step "Converging the MH pool (mh.sh upgrade, then baseline top-up)..."
-    local list k_slots b have k i removed live
+    local list k_slots b have k i removed
     mh_run list || return 1; list="${MH_OUT}"
     k_slots="$(jq -r '.slots | length' <<< "${list}")"
     b="$(jq -r '.baseline' <<< "${list}")"
@@ -1380,130 +1383,165 @@ converge_mh_pool() {
     fi
     log_info "MH pool: ${have} baseline MHs serving (B=${b}, K=${k_slots})."
     (( removed > 0 )) || return 0
-    # Every live, REGISTERED MH (any owner): serving = Ready = RegisterMH accepted
-    # (MH sets /ready only after register() returns Ok). A starting MH may hold no
-    # row yet, so counting it would let a dead row hide behind it.
-    live="$(jq -r --arg st "${MH_SETTLE_LIVE_STATE}" '[.slots[] | select(.state == $st)] | length' <<< "${list}")"
-    wait_removed_mh_unselectable "${removed}" "${live}"
+    wait_removed_mh_unselectable "${removed}"
 }
 
 # --- A removed MH must stop being selectable before deploy returns ---------------
 #
 # An MH reports DRAINING to GC on SIGTERM (story 4 MH-3), which excludes its row
-# at once, so this wait is normally about two health-checker ticks (the recompute
-# control below). It still bounds the case where that report never lands (an MH
-# killed before it could send it): GC then keeps the removed MH's row selectable
-# until its heartbeat ages past the staleness bound B. A converge that removed an
-# MH (upgrade's old-MH delete, or a baseline-shrink drain) must not hand on a
-# cluster where the next meeting may be placed on a dead handler.
+# at once, so this wait normally ends at its first read. It still bounds the
+# case where that report never lands (an MH killed before it could send it): GC
+# then keeps the removed MH's row selectable until its heartbeat ages past the
+# staleness bound B. A converge that removed an MH (upgrade's old-MH delete, or
+# a baseline-shrink drain) must not hand on a cluster where the next meeting may
+# be placed on a dead handler.
 #
-# This predicate's ONE home is here. The env-test and browser fixtures no
-# longer share it: they ask GC's `GET /api/v1/media-handlers/selectable` about
-# the addresses they removed themselves
-# (crates/env-tests/src/fixtures/gc_fleet.rs::wait_removed_mh_unselectable).
-# This wait is fleet-wide on purpose: a converge owns the whole pool. An ABSENT
-# baseline is a failure (a direct /metrics read of a zero-initialised counter,
-# so absent = a broken pod).
+# EVIDENCE is GC's own answer to the question placement asks — never a metric,
+# and never a re-derivation of its selection rule: `GET
+# /api/v1/media-handlers/selectable` lists every MH placement could select NOW
+# (the predicate evaluated at request time, against the shared registry, so one
+# answer through the Service speaks for every replica). The wait passes when
+# every listed `webtransportEndpoint` is the address of a `serving` slot in
+# `mh.sh list` (serving = Ready = RegisterMH accepted), the pool being re-read
+# on every poll, as the env-test and browser waits do. It is fleet-wide on
+# purpose: a converge owns the whole pool, so an address GC lists that no
+# serving MH holds is a removed MH. (The env-test and browser fixtures ask the
+# same endpoint about only the addresses THEY removed:
+# crates/env-tests/src/fixtures/gc_fleet.rs::wait_removed_mh_unselectable.)
+# Residual: addresses are per SLOT, so a removed MH whose slot the same converge
+# refilled is indistinguishable from its successor here.
 #
-# Evidence is GC's OWN view (never a re-derivation of its selection rule), per
-# live GC pod, never summed across pods:
-#   (a) predicate: the FRESH rows that are or can become selectable,
-#       sum(gc_mh_available{state=~"pending|healthy|degraded"}), number at most the
-#       registered live MHs (`mh.sh list` slots in state serving: MH is Ready only
-#       after RegisterMH succeeded, so a starting MH may hold no row and must not
-#       be counted, or a dead row could hide behind it). `healthy` alone is NOT
-#       enough: a just-registered replacement is `pending` until its first load
-#       report, so a dead `healthy` row would hide behind it. `draining` is never
-#       selectable (a removed MH reports it on SIGTERM); a row past B counts
-#       `unhealthy`.
-#   (b) positive control: the gauge was RECOMPUTED after the removal. The pod's
-#       gc_db_queries_total{operation="count_available_mh",status="success"} must
-#       be >= its value at the wait's first read + MH_SETTLE_RECOMPUTES (the counter is recorded
-#       before the gauge is set, and one recompute may be in flight at that read,
-#       so +2 guarantees a whole recompute that started after it). Absent or 0 is
-#       a pod that never recomputed: its zero-initialised gauge proves nothing. A
-#       counter that drops below its baseline is a restarted GC container: it is
-#       re-baselined at 0, so the new process must recompute twice itself.
-# Read straight from each pod's /metrics through the apiserver proxy: no
-# Prometheus, no port-forward, and mh.sh never reads GC (its contract).
-# Residual: an unhealthy live MH could hide the removed row; env-test 03's
-# healthy >= live check covers that state.
+# ACCESS. The endpoint needs a service token with scope `service.write.gc`, and
+# the apiserver proxy cannot carry one (it strips Authorization), so deploy
+# talks to AC and GC where every client does: the host port the kind config
+# publishes each NodePort Service on (service_host_url — derived from the render
+# and the kind config the cluster was built from, nothing retyped). Both are
+# rolled out by now: converge_mh_pool runs after wait_for_env_root. The token is
+# for a client deploy creates for this one wait (lib/ac-clients.sh): the
+# bootstrap admin credential is read from the cluster's Secret, an EPHEMERAL
+# `media-handler` client is created and narrowed to exactly that scope, and it
+# is REVOKED when the wait ends — on success, on failure, and from main's EXIT
+# trap if the script dies in between (mh_settle_close). Ephemeral is AC's marker
+# for a client made for a bounded job: should even that revocation not happen
+# (a SIGKILL), the next Layer 7 run's sweep of ephemeral clients revokes it. No
+# secret or token is printed, stored, or passed in an argv.
 #
-# The ceiling is FAILURE-ONLY: B = the largest gc_mh_staleness_threshold_seconds
-# the RUNNING GC pods publish (the process truth, which env-test 03 pins equal to
-# the live ConfigMap's k x I), plus MH_SETTLE_MARGIN_SECONDS (default: two GC
-# health-checker ticks, read from the source constant the GC image is built
-# from).
+# The ceiling is FAILURE-ONLY: B = GC_MH_STALENESS_MULTIPLIER x
+# GC_MH_LOAD_REPORT_INTERVAL_MS, as the gc-service Deployment just rolled out
+# resolves them (gc_mh_staleness_bound_seconds). No margin: the list is computed
+# per request, so a row past B is gone at the first read after B, and the loop
+# always reads once at or after the deadline.
+
 # Poll interval for the wait (a knob so the self-test runs instantly).
 MH_SETTLE_POLL_SECONDS="${DT_MH_SETTLE_POLL_SECONDS:-2}"
-# The gc_mh_available states that are or can become selectable (predicate (a)).
-readonly MH_SETTLE_STATES='pending|healthy|degraded'
-# Whole count_available_mh recomputes required since the first read (predicate
-# (b)); +2 because one recompute may be in flight at the baseline read.
-readonly MH_SETTLE_RECOMPUTES=2
 # The `mh.sh list` slot state that counts as a registered live MH.
 readonly MH_SETTLE_LIVE_STATE="serving"
-# The GC health-checker tick's ONE home (the GC image is built from this tree).
-GC_HEALTH_TICK_SRC="${PROJECT_ROOT}/crates/gc-service/src/tasks/generic_health_checker.rs"
+# The temporary (ephemeral) client: the service type whose default scopes
+# include GC's fleet-read scope, and the one scope it is narrowed to.
+readonly MH_SETTLE_SERVICE_TYPE="media-handler"
+readonly MH_SETTLE_SCOPES='["service.write.gc"]'
+readonly GC_SELECTABLE_PATH="/api/v1/media-handlers/selectable"
+# GC-1's registry keys: B = multiplier x interval (crates/gc-service/src/config.rs).
+readonly GC_MH_INTERVAL_KEY="GC_MH_LOAD_REPORT_INTERVAL_MS"
+readonly GC_MH_MULTIPLIER_KEY="GC_MH_STALENESS_MULTIPLIER"
+# The open wait's state (mh_settle_open sets it, mh_settle_close clears it).
+MH_SETTLE_AC_URL=""
+MH_SETTLE_ADMIN_TOKEN=""
+MH_SETTLE_GC_TOKEN=""
+MH_SETTLE_CLIENT_UUID=""
+# What the last reads returned (mh_settle_serving, gc_selectable_strays).
+MH_SETTLE_SERVING=""
+MH_SETTLE_STRAY=""
+MH_SETTLE_FAULT=""
 
-# The GC health-checker tick in seconds, read from its source constant. Fails
-# loudly when the declaration is absent or malformed.
-gc_health_tick_seconds() {
-    local v
-    v="$(sed -nE 's/^pub const DEFAULT_CHECK_INTERVAL_SECONDS: u64 = ([1-9][0-9]*);$/\1/p' "${GC_HEALTH_TICK_SRC}" 2>/dev/null)"
-    if [[ ! "${v}" =~ ^[1-9][0-9]*$ ]]; then
-        log_error "gc_health_tick_seconds: no 'pub const DEFAULT_CHECK_INTERVAL_SECONDS: u64 = <n>;' in ${GC_HEALTH_TICK_SRC#"${PROJECT_ROOT}"/}"
+# The host-reachable base URL of the NodePort Service in front of the workload
+# running <repo>'s image: http://<listenAddress>:<hostPort>. DERIVED — the
+# Service and its `http` nodePort from the root render, the host mapping of that
+# node port from the kind config the cluster was built from (KIND_CONFIG_FILE;
+# the same file mh_slot_table reads). Fails loudly, naming the fault.
+# Usage: service_host_url <repo, e.g. localhost/ac-service>
+service_host_url() {
+    local repo="$1" cfg="${KIND_CONFIG_FILE}" np row hp la proto
+    np="$(cached_render root | yaml_docs_to_json | jq -rs --arg img "${repo}:" '
+        [.[] | select(.kind == "Deployment" or .kind == "StatefulSet")
+             | select(any(.spec.template.spec.containers[]; .image | startswith($img)))
+             | {ns: .metadata.namespace, labels: (.spec.template.metadata.labels // {})}] as $w
+        | [.[] | select(.kind == "Service" and .spec.type == "NodePort") as $s
+               | select(any($w[]; . as $x | $x.ns == $s.metadata.namespace
+                        and (($s.spec.selector // {}) | length) > 0
+                        and all($s.spec.selector | to_entries[]; $x.labels[.key] == .value)))
+               | .spec.ports[] | select(.name == "http") | .nodePort]
+        | unique | map(tostring) | join(" ")')" || return 1
+    if [[ ! "${np}" =~ ^[1-9][0-9]{0,4}$ ]]; then
+        log_error "service_host_url: expected exactly one NodePort Service with an 'http' port selecting the ${repo} workload in the root render, got nodePort(s): '${np}'"
         return 1
     fi
-    printf '%s\n' "${v}"
+    if [[ ! -f "${cfg}" ]] || kind_config_unrendered_line "${cfg}" >/dev/null; then
+        log_error "service_host_url: kind config ${cfg} is missing or has an unsubstituted \${...} placeholder"
+        return 1
+    fi
+    row="$(awk -v np="${np}" '
+        function flush() { if (hit) { print (hp == "" ? "-" : hp), (la == "" ? "-" : la), (pr == "" ? "TCP" : pr); n++ } hit = 0; hp = ""; la = ""; pr = "" }
+        { line = $0; sub(/^[[:space:]]+/, "", line) }
+        line ~ /^- containerPort:/ { flush(); cp = line; sub(/^- containerPort:[[:space:]]*/, "", cp); hit = (cp == np); next }
+        hit && line ~ /^hostPort:/ { hp = line; sub(/^hostPort:[[:space:]]*/, "", hp) }
+        hit && line ~ /^listenAddress:/ { la = line; sub(/^listenAddress:[[:space:]]*/, "", la); gsub(/"/, "", la) }
+        hit && line ~ /^protocol:/ { pr = line; sub(/^protocol:[[:space:]]*/, "", pr) }
+        hit && line !~ /^(hostPort|listenAddress|protocol):/ && line !~ /^#/ && line != "" { flush() }
+        END { flush() }' "${cfg}")"
+    read -r hp la proto <<< "${row}"
+    if [[ "$(grep -c . <<< "${row}")" -ne 1 || ! "${hp}" =~ ^[1-9][0-9]{0,4}$ || "${proto}" != "TCP" \
+        || ! "${la}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ || "${la}" == "0.0.0.0" ]]; then
+        log_error "service_host_url: ${cfg} does not publish node port ${np} (${repo}) on exactly one TCP hostPort with a bound IPv4 listenAddress (got: '${row//$'\n'/; }'). Recreate the cluster ($(remedy "'dev-cluster recreate'" "'./infra/kind/scripts/setup.sh'"))."
+        return 1
+    fi
+    printf 'http://%s:%s\n' "${la}" "${hp}"
 }
 
-# The live (not terminating, Ready) GC pods as `<ns> <name> <http-port>` lines.
-# The Deployment AND its namespace are DERIVED from the render (the workload
-# running the gc-service image); its selector and each pod's `http` port are read
-# from the cluster.
-live_gc_pods() {
-    local workloads ns res sel
+# GC's MH staleness bound B in whole seconds (rounded up): multiplier x
+# interval, each as the gc-service Deployment's pod template resolves it — a
+# literal `value`, or the key of the ConfigMap generation it references (read
+# from the cluster). The Deployment AND its namespace are derived from the
+# render. Fails loudly when either key is unset or not a positive integer:
+# GC would then run a compiled default this script cannot see.
+gc_mh_staleness_bound_seconds() {
+    local workloads ns res dep key ref kind a b v
+    local -A val=()
     workloads="$(env_root_workloads localhost/gc-service | awk '$2 ~ /^deployment\//')" || return 1
     if [[ "$(grep -c . <<< "${workloads}")" -ne 1 ]]; then
-        log_error "live_gc_pods: expected exactly one gc-service Deployment in the root render, got: ${workloads//$'\n'/; }"
+        log_error "gc_mh_staleness_bound_seconds: expected exactly one gc-service Deployment in the root render, got: ${workloads//$'\n'/; }"
         return 1
     fi
     read -r ns res <<< "${workloads}"
-    sel="$(${KUBECTL} get "${res}" -n "${ns}" \
-        -o go-template='{{range $k, $v := .spec.selector.matchLabels}}{{$k}}={{$v}},{{end}}')" || return 1
-    [[ -n "${sel%,}" ]] || { log_error "live_gc_pods: ${ns}/${res} has no selector"; return 1; }
-    ${KUBECTL} get pods -n "${ns}" -l "${sel%,}" -o json | jq -r --arg ns "${ns}" '
-        .items[]
-        | select(.metadata.deletionTimestamp == null)
-        | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))
-        | "\($ns) \(.metadata.name) \([.spec.containers[].ports[]? | select(.name == "http") | .containerPort][0] // "-")"'
-}
-
-# One GC pod's /metrics through the apiserver proxy. Args: <ns> <pod> <port>.
-gc_pod_metrics() {
-    ${KUBECTL} get --raw "/api/v1/namespaces/$1/pods/$2:$3/proxy/metrics"
-}
-
-# PURE: from one /metrics body on stdin, print `<selectable> <success> <error>`:
-# the sum of gc_mh_available over MH_SETTLE_STATES (ABSENT when no such series),
-# and gc_db_queries_total{operation="count_available_mh"} for status success /
-# error (ABSENT when missing). Label order is not assumed.
-gc_settle_reading() {
-    awk -v states="${MH_SETTLE_STATES}" '
-        /^gc_mh_available\{/ {
-            if (match($0, /state="[a-z]+"/)) {
-                st = substr($0, RSTART + 7, RLENGTH - 8)
-                if (st ~ ("^(" states ")$")) { sel += $NF; nsel++ }
-            }
-        }
-        /^gc_db_queries_total\{/ && /operation="count_available_mh"/ {
-            if (/status="success"/) { ok = $NF; nok = 1 }
-            if (/status="error"/) { err = $NF; nerr = 1 }
-        }
-        END {
-            printf "%s %s %s\n", (nsel ? sprintf("%d", sel) : "ABSENT"), (nok ? sprintf("%d", ok) : "ABSENT"), (nerr ? sprintf("%d", err) : "ABSENT")
-        }'
+    if ! dep="$(${KUBECTL} get "${res}" -n "${ns}" -o json)"; then
+        log_error "gc_mh_staleness_bound_seconds: could not read ${ns}/${res}."
+        return 1
+    fi
+    for key in "${GC_MH_INTERVAL_KEY}" "${GC_MH_MULTIPLIER_KEY}"; do
+        ref="$(jq -r --arg k "${key}" '[.spec.template.spec.containers[].env[]? | select(.name == $k)][0]
+            | if . == null then "absent"
+              elif (.value | type) == "string" then "value \(.value)"
+              elif .valueFrom.configMapKeyRef then "configmap \(.valueFrom.configMapKeyRef.name) \(.valueFrom.configMapKeyRef.key)"
+              else "unsupported" end' <<< "${dep}")" || ref="unreadable"
+        read -r kind a b <<< "${ref}"
+        case "${kind}" in
+            value) v="${a}" ;;
+            configmap)
+                if ! v="$(${KUBECTL} get configmap "${a}" -n "${ns}" -o json | jq -r --arg k "${b}" '.data[$k] // ""')"; then
+                    log_error "gc_mh_staleness_bound_seconds: could not read ConfigMap ${ns}/${a} (${key} of ${res})."
+                    return 1
+                fi ;;
+            *)
+                log_error "gc_mh_staleness_bound_seconds: ${ns}/${res} does not set ${key} from a value or a ConfigMap key (${ref})."
+                return 1 ;;
+        esac
+        if [[ ! "${v}" =~ ^[1-9][0-9]{0,8}$ ]]; then
+            log_error "gc_mh_staleness_bound_seconds: ${key} of ${ns}/${res} is '${v}', not a positive integer."
+            return 1
+        fi
+        val["${key}"]="${v}"
+    done
+    printf '%s\n' "$(( (val[${GC_MH_INTERVAL_KEY}] * val[${GC_MH_MULTIPLIER_KEY}] + 999) / 1000 ))"
 }
 
 # The ONE failure emitter of the settle wait: the ENVIRONMENT is classified first
@@ -1515,72 +1553,178 @@ mh_settle_failed() {
     deploy_failed "${reason:-mh-removed-still-selectable}" "deployment/gc-service" "MH_TOKEN=- SLOT=-"
 }
 
-# Wait until, on every live GC pod, a post-removal recompute shows no more
-# selectable rows than registered live MHs. Args: <removed count> <live count>.
-#   DEPLOY_FAILED REASON=mh-removed-still-selectable MH_TOKEN=- SLOT=- WORKLOADS=deployment/gc-service
-# (or an environment reason, via mh_settle_failed). It fails AT ONCE, before any
-# wait, when there is no Ready GC pod, no `http` port, /metrics is unreadable or
-# the staleness gauge is absent; the log_error line above names which.
-wait_removed_mh_unselectable() {
-    local removed="$1" live="$2" pods ns name port m b bound=0 tick margin deadline over last="" sel ok err
-    local -A base=()
-    tick="$(gc_health_tick_seconds)" || return 1
-    margin="${DT_MH_SETTLE_MARGIN_SECONDS:-$((2 * tick))}"
-    # A failed cluster read is left to main's EXIT trap (environment probe first).
-    pods="$(live_gc_pods)" || return 1
-    if [[ -z "${pods}" ]]; then
-        log_error "No live, Ready GC pod to read; cannot prove the removed MH is unselectable."
+# Open the wait: the bootstrap admin credential from the cluster, an admin
+# token, the temporary client, and its token (MH_SETTLE_* above). On failure it
+# logs the specific cause and returns 1; MH_SETTLE_CLIENT_UUID is then set iff a
+# client exists that mh_settle_close must still revoke.
+# Usage: mh_settle_open <AC base url>
+mh_settle_open() {
+    local ac_url="$1" err rc=0 detail
+    local secret_ref="${AC_BOOTSTRAP_ADMIN_NAMESPACE}/${AC_BOOTSTRAP_ADMIN_SECRET}"
+    err="$(mktemp "${TMPDIR:-/tmp}/dt-ac-admin.XXXXXX")" || return 1
+    # shellcheck disable=SC2086  # KUBECTL is `kubectl --context <ctx>` (lib/common.sh)
+    ac_bootstrap_admin_read "${err}" ${KUBECTL} || rc=$?
+    detail="$(tail -n 3 "${err}" | tr '\n' ' ')"
+    rm -f "${err}"
+    if (( rc != 0 )); then
+        if (( rc == 2 )); then detail="it does not hold exactly one single-line value under each key"; fi
+        log_error "Could not read AC's bootstrap admin credential from Secret ${secret_ref} (keys ${AC_BOOTSTRAP_ADMIN_ID_KEY}, ${AC_BOOTSTRAP_ADMIN_SECRET_KEY}): ${detail:-absent, unreadable, or a key is missing}. Without it deploy cannot ask GC which MHs are selectable. The Secret is created at provision (provision.sh:create_ac_bootstrap_admin_secret), only if absent: re-provision the cluster ($(remedy "'dev-cluster provision'" "'./infra/kind/scripts/setup.sh'")); do NOT hand-create it beside an existing database."
+        return 1
+    fi
+    if ! ac_issue_token "${ac_url}" "${AC_ADMIN_CLIENT_ID}" "${AC_ADMIN_CLIENT_SECRET}"; then
+        AC_ADMIN_CLIENT_SECRET=""
+        log_error "Could not get an admin token from AC with the bootstrap admin credential of Secret ${secret_ref}: ${AC_FAULT}. No HTTP response = AC is not reachable at ${ac_url} (kubectl -n ${AC_BOOTSTRAP_ADMIN_NAMESPACE} get pods -l app=ac-service); 401 = the Secret is not the credential AC stored."
+        return 1
+    fi
+    AC_ADMIN_CLIENT_SECRET=""
+    MH_SETTLE_AC_URL="${ac_url}"
+    MH_SETTLE_ADMIN_TOKEN="${AC_ACCESS_TOKEN}"
+    if ! ac_create_ephemeral_client "${ac_url}" "${MH_SETTLE_ADMIN_TOKEN}" "${MH_SETTLE_SERVICE_TYPE}" "${MH_SETTLE_SCOPES}"; then
+        MH_SETTLE_CLIENT_UUID="${AC_CLIENT_UUID}"
+        log_error "Could not create the temporary ephemeral ${MH_SETTLE_SERVICE_TYPE} client (scopes ${MH_SETTLE_SCOPES}) the selectable-list read needs: ${AC_FAULT}."
+        return 1
+    fi
+    MH_SETTLE_CLIENT_UUID="${AC_CLIENT_UUID}"
+    if ! ac_issue_token "${ac_url}" "${AC_CLIENT_ID}" "${AC_CLIENT_SECRET}"; then
+        AC_CLIENT_SECRET=""
+        log_error "Could not get a token for the temporary client ${MH_SETTLE_CLIENT_UUID}: ${AC_FAULT}."
+        return 1
+    fi
+    AC_CLIENT_SECRET=""
+    MH_SETTLE_GC_TOKEN="${AC_ACCESS_TOKEN}"
+    AC_ACCESS_TOKEN=""
+}
+
+# Close the wait: revoke the temporary client, if one exists. Idempotent (also
+# called from main's EXIT trap). A failed revocation is logged, never retried.
+mh_settle_close() {
+    local uuid="${MH_SETTLE_CLIENT_UUID}" rc=0
+    [[ -n "${uuid}" ]] || return 0
+    MH_SETTLE_CLIENT_UUID=""
+    ac_revoke_client "${MH_SETTLE_AC_URL}" "${MH_SETTLE_ADMIN_TOKEN}" "${uuid}" || rc=1
+    MH_SETTLE_ADMIN_TOKEN="" MH_SETTLE_GC_TOKEN=""
+    if (( rc != 0 )); then
+        log_error "Could not revoke the temporary AC client ${uuid} created for the removed-MH wait: ${AC_FAULT}. It stays ACTIVE with scopes ${MH_SETTLE_SCOPES} (its secret was never stored and is gone with this process). Revoke it: DELETE /api/v1/admin/clients/${uuid} with a bootstrap admin token (docs/runbooks/ac-service-deployment.md, Bootstrap admin client), or revoke every ephemeral client: POST /api/v1/admin/clients/revoke-ephemeral — which the next Layer 7 run does before its suites."
+        return 1
+    fi
+    log_info "Revoked the temporary AC client ${uuid}."
+}
+
+# One read of GC's selectable list. Sets MH_SETTLE_STRAY to the listed
+# webtransportEndpoints that are NOT in <serving> (space-separated, sorted; empty
+# = none). Returns 1 with MH_SETTLE_FAULT set when GC cannot be read or answers
+# anything but `{"handlers": [{"webtransportEndpoint": <string>}...]}` — a
+# malformed answer never reads as "nothing listed".
+# Usage: gc_selectable_strays <GC base url> <serving addresses, JSON array>
+gc_selectable_strays() {
+    MH_SETTLE_STRAY="" MH_SETTLE_FAULT=""
+    if ! ac_call 200 GET "$1" "${GC_SELECTABLE_PATH}" "${MH_SETTLE_GC_TOKEN}"; then
+        MH_SETTLE_FAULT="${AC_FAULT}"
+        return 1
+    fi
+    if ! MH_SETTLE_STRAY="$(printf '%s' "${AC_HTTP_BODY}" | jq -r --argjson serving "$2" '
+        if (.handlers | type) == "array" and all(.handlers[]; (.webtransportEndpoint | type) == "string")
+        then [.handlers[].webtransportEndpoint | select(. as $a | $serving | index($a) | not)] | unique | join(" ")
+        else error("shape") end' 2>/dev/null)"; then
+        MH_SETTLE_STRAY=""
+        MH_SETTLE_FAULT="GET ${GC_SELECTABLE_PATH}: HTTP 200 from $1, but the body is not {\"handlers\": [{\"webtransportEndpoint\": ...}]}"
+        return 1
+    fi
+}
+
+# The addresses of the MHs serving NOW, from a fresh `mh.sh list`, into
+# MH_SETTLE_SERVING (a JSON array of strings). Returns 1 with MH_SETTLE_FAULT
+# set when the list cannot be read or a serving slot has no address. Calls
+# mh.sh directly, not through mh_run: a failed read inside the wait is the
+# wait's to judge (retried, or named at the ceiling), not a DEPLOY_FAILED line
+# of its own.
+mh_settle_serving() {
+    local out rc=0
+    MH_SETTLE_SERVING="" MH_SETTLE_FAULT=""
+    out="$("${MH_SH}" list --json)" || rc=$?
+    if (( rc != 0 )) || ! jq -e '.ok == true' >/dev/null 2>&1 <<< "${out}"; then
+        MH_SETTLE_FAULT="mh.sh list failed (exit ${rc}, reason '$(jq -r '.reason // "-"' 2>/dev/null <<< "${out}" || true)')"
+        return 1
+    fi
+    if ! MH_SETTLE_SERVING="$(jq -ce --arg st "${MH_SETTLE_LIVE_STATE}" '[.slots[] | select(.state == $st) | .address]
+        | if all(.[]; type == "string" and length > 0) then . else error("address") end' 2>/dev/null <<< "${out}")"; then
+        MH_SETTLE_SERVING=""
+        MH_SETTLE_FAULT="mh.sh list returned a ${MH_SETTLE_LIVE_STATE} slot without an address"
+        return 1
+    fi
+}
+
+# Poll until GC's selectable list holds no address outside the serving set, for
+# at most <bound> seconds. BOTH sides are read fresh on every poll: the pool is
+# not frozen for the wait (an MH that was `starting` at the converge's last
+# list, or one brought up since, registers and is rightly listed), so judging
+# GC's current list against an earlier snapshot would call a live MH a removed
+# one. The FIRST reads must succeed (a pool or a GC that cannot be asked fails at
+# once); a later failed read of either proves nothing yet and is retried until
+# the ceiling, where the last cause is named.
+# Usage: mh_settle_poll <GC base url> <removed count> <bound s>
+mh_settle_poll() {
+    local gc_url="$1" removed="$2" bound="$3" deadline last="" first=true serving
+    if ! mh_settle_serving; then
+        log_error "${MH_SETTLE_FAULT}; cannot tell a serving MH from a removed one."
         mh_settle_failed
         return 1
     fi
-    # First read: the bound, and each pod's recompute baseline (control (b)).
-    while read -r ns name port; do
-        if [[ ! "${port}" =~ ^[0-9]+$ ]]; then
-            log_error "GC pod ${ns}/${name} has no container port named 'http' to read /metrics from."
-            mh_settle_failed
-            return 1
-        fi
-        m="$(gc_pod_metrics "${ns}" "${name}" "${port}")" || { log_error "Could not read /metrics of GC pod ${ns}/${name}."; mh_settle_failed; return 1; }
-        b="$(awk '$1 == "gc_mh_staleness_threshold_seconds" { print $2; exit }' <<< "${m}")"
-        if [[ ! "${b}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
-            log_error "GC pod ${ns}/${name} publishes no gc_mh_staleness_threshold_seconds (got '${b}')."
-            mh_settle_failed
-            return 1
-        fi
-        b="${b%%.*}"; (( b + 1 > bound )) && bound=$((b + 1))
-        read -r _ ok _ <<< "$(gc_settle_reading <<< "${m}")"
-        base["${name}"]="${ok}"
-    done <<< "${pods}"
-    log_step "Waiting for GC to stop selecting the ${removed} removed MH(s) (registered live MHs: ${live}; at most ${bound}s + ${margin}s)..."
-    deadline=$(( $(date +%s) + bound + margin ))
+    serving="${MH_SETTLE_SERVING}"
+    log_step "Waiting for GC to stop listing the ${removed} removed MH(s) as selectable (serving MH addresses: $(jq -r 'join(" ")' <<< "${serving}"); at most ${bound}s)..."
+    deadline=$(( $(date +%s) + bound ))
     while :; do
-        over=""
-        while read -r ns name port; do
-            m="$(gc_pod_metrics "${ns}" "${name}" "${port}")" || m=""
-            read -r sel ok err <<< "$(gc_settle_reading <<< "${m}")"
-            # A counter BELOW its baseline is a restarted GC container (the counter
-            # is per process): re-baseline at 0, so the new process must itself
-            # recompute twice — never a false red until the deadline.
-            if [[ "${ok}" =~ ^[0-9]+$ && "${base[${name}]}" =~ ^[0-9]+$ ]] && (( ok < base[${name}] )); then
-                base["${name}"]=0
+        if [[ "${first}" != "true" ]] && ! mh_settle_serving; then
+            last="the pool could not be re-read (${MH_SETTLE_FAULT})"
+        else
+            serving="${MH_SETTLE_SERVING}"
+            if gc_selectable_strays "${gc_url}" "${serving}"; then
+                if [[ -z "${MH_SETTLE_STRAY}" ]]; then
+                    log_info "GC lists no removed MH as selectable."
+                    return 0
+                fi
+                last="it still lists ${MH_SETTLE_STRAY}, which no serving MH holds"
+            elif [[ "${first}" == "true" ]]; then
+                log_error "Could not read GC's selectable MH list; cannot prove the removed MH is unselectable: ${MH_SETTLE_FAULT}. No HTTP response = GC is not reachable at ${gc_url} (kubectl get pods -A -l app=gc-service); 401/403 = GC refused the temporary client's token."
+                mh_settle_failed
+                return 1
+            else
+                last="the last read failed (${MH_SETTLE_FAULT})"
             fi
-            # Control (b): a pod whose recompute never succeeded, or has not run
-            # twice since the baseline, has proven nothing yet.
-            if [[ "${ok}" == "ABSENT" || "${ok}" == "0" || "${base[${name}]}" == "ABSENT" ]] \
-                || (( ok < base[${name}] + MH_SETTLE_RECOMPUTES )); then
-                over+="${name}=unrecomputed(success=${ok},baseline=${base[${name}]},error=${err}) "
-            elif [[ "${sel}" == "ABSENT" ]] || (( sel > live )); then
-                over+="${name}=${sel}(error=${err}) "
-            fi
-        done <<< "${pods}"
-        last="${over}"
-        [[ -n "${over}" ]] || { log_info "GC no longer selects the removed MH(s)."; return 0; }
+        fi
+        first=false
         (( $(date +%s) < deadline )) || break
         sleep "${MH_SETTLE_POLL_SECONDS}"
     done
-    log_error "After B (${bound}s, rounded up) + ${margin}s, GC pod(s) still count more fresh ${MH_SETTLE_STATES} MH rows than the ${live} registered live one(s), or have not recomputed the count since the removal: ${last% }. Either a removed MH is still selectable (its DRAINING report never reached GC), so the next meeting may be placed on a dead handler, or the count is FROZEN: check gc_db_queries_total{operation=\"count_available_mh\",status=\"error\"} (the error= figure above) and the GC health-checker's 'MH registry tick step failed' lines (kubectl logs -n ${ns} deploy/gc-service); ./infra/kind/scripts/mh.sh list."
+    log_error "After B (${bound}s = ${GC_MH_MULTIPLIER_KEY} x ${GC_MH_INTERVAL_KEY}, rounded up) GC's selectable MH list (GET ${GC_SELECTABLE_PATH}) is not clear of the ${removed} removed MH(s): ${last}. Serving MH addresses (mh.sh list, last read): $(jq -r 'join(" ")' <<< "${serving}"). A listed address no serving MH holds is a removed MH GC would still place a meeting on: its DRAINING report never reached GC AND its row was not aged out at B (GC-side fault: kubectl logs deploy/gc-service; compare ./infra/kind/scripts/mh.sh list with GC's registry)."
     mh_settle_failed
     return 1
+}
+
+# Wait until GC's selectable list holds only serving MHs' addresses, then revoke
+# the temporary client — whatever the wait's outcome.
+# Args: <removed count>.
+#   DEPLOY_FAILED REASON=mh-removed-still-selectable MH_TOKEN=- SLOT=- WORKLOADS=deployment/gc-service
+# (or an environment reason, via mh_settle_failed) for every way the wait cannot
+# be PROVEN — still listed at B, or the pool, the Secret, AC, GC or the bound
+# unreadable; the log_error line above it names which. A wait that passed but
+# could not revoke its client fails the step without that token (main's EXIT
+# trap prints `step-failed`): the pool is fine, the leftover credential is not.
+wait_removed_mh_unselectable() {
+    local removed="$1" ac_url gc_url bound rc=0
+    if ! ac_url="$(service_host_url localhost/ac-service)" || ! gc_url="$(service_host_url localhost/gc-service)" \
+        || ! bound="$(gc_mh_staleness_bound_seconds)"; then
+        mh_settle_failed
+        return 1
+    fi
+    if mh_settle_open "${ac_url}"; then
+        mh_settle_poll "${gc_url}" "${removed}" "${bound}" || rc=1
+    else
+        mh_settle_failed
+        rc=1
+    fi
+    mh_settle_close || rc=1
+    return "${rc}"
 }
 
 # --- Migrations as an in-cluster Job (ADR-0038 §2 step 3) -----------------
@@ -2040,6 +2184,9 @@ DEPLOY_STEP=start
 # lane) — the relayed output above carries the detail.
 __deploy_exit_trap() {
     local rc=$?
+    # A removed-MH wait the script died inside: its temporary AC client must not
+    # outlive the run (a no-op when none is open; it logs its own failure).
+    mh_settle_close || rc=1
     if (( rc != 0 )) && [[ "${DEPLOY_FAILED_EMITTED}" != "true" ]]; then
         local env_reason
         env_reason="$(classify_env_failure apiserver)"
@@ -2054,6 +2201,13 @@ deploy_check_prerequisites() {
     if ! missing="$(missing_prerequisite)"; then
         deploy_failed prerequisite-missing -
         log_error "${missing} is not installed on this host."
+        exit 1
+    fi
+    # Deploy-only (lib/common.sh's list is the provision blueprint's): the
+    # removed-MH wait asks AC and GC over HTTP (lib/ac-clients.sh).
+    if ! command -v curl >/dev/null 2>&1; then
+        deploy_failed prerequisite-missing -
+        log_error "curl is not installed on this host."
         exit 1
     fi
     check_prerequisites

@@ -10,8 +10,10 @@
 // The same three AC requests as the Rust helper, in the same order:
 //   1. a token for AC's bootstrap admin credential
 //      (`POST /api/v1/auth/service/token`, client_credentials, no scope);
-//   2. the create (`POST /api/v1/admin/clients {service_type}`): AC creates the
-//      client with its type's DEFAULT scopes and shows the secret once;
+//   2. the create (`POST /api/v1/admin/clients {service_type, ephemeral: true}`):
+//      AC creates the client with its type's DEFAULT scopes and shows the secret
+//      once. ALWAYS ephemeral — AC's marker for a client made for a bounded job —
+//      and AC must answer that it stored the flag;
 //   3. the narrowing PUT (`PUT /api/v1/admin/clients/{id} {scopes}`), ALWAYS
 //      sent, so the registered scopes are read back from AC rather than assumed.
 //
@@ -19,6 +21,11 @@
 // type, the scopes, the HTTP status and AC's error body (which carries no
 // credential — a secret exists only in a SUCCESS body), and every body is
 // passed through `withoutSecrets` first all the same.
+//
+// A client is never revoked by its creator: the next Layer 7 run starts by asking
+// AC to revoke every ephemeral client (`POST
+// /api/v1/admin/clients/revoke-ephemeral`, `scripts/layer7.sh`), which can never
+// reach a deployed service's credential.
 //
 // No `./env`, no Playwright: the AC address, the admin credential and `fetch`
 // are handed in, so the node tier (`tests/ownedClient.test.ts`) drives the whole
@@ -128,7 +135,8 @@ async function clientCredentialsToken(
  *
  * Throws a PRECONDITION when AC refuses the admin credential (a provisioning
  * fault, not the caller's); otherwise when AC refuses the create or the
- * narrowing, or registers different scopes than asked.
+ * narrowing, does not mark the client ephemeral, or registers different scopes
+ * than asked.
  */
 export async function createOwnedClient(
   deps: AcAdminDeps,
@@ -167,7 +175,7 @@ export async function createOwnedClient(
     deps,
     'POST',
     '/api/v1/admin/clients',
-    { service_type: serviceType },
+    { service_type: serviceType, ephemeral: true },
     adminToken.token,
   );
   if (!createdResponse.ok) {
@@ -186,11 +194,19 @@ export async function createOwnedClient(
   const clientSecret = stringField(created, 'client_secret', what);
   const createdType = stringField(created, 'service_type', what);
 
-  // Until the narrowing is CONFIRMED the client holds its type's full default
-  // scopes, so a failure here revokes it before failing (twin of the Rust
-  // helper): a half-made client is never left active with more than asked.
+  // Until the client is CONFIRMED ephemeral and narrowed it would outlive the
+  // run's sweep, or holds its type's full default scopes, so a failure here
+  // revokes it before failing (twin of the Rust helper): a half-made client is
+  // never left active.
   let registered: string[];
   try {
+    if ((created as { ephemeral?: unknown }).ephemeral !== true) {
+      throw new Error(
+        `AC should mark the ${serviceType} client ephemeral (the create asked for ` +
+          `"ephemeral": true), but its answer does not say so: the next run's sweep would ` +
+          `never revoke it`,
+      );
+    }
     const narrowedResponse = await postJson(
       deps,
       'PUT',
@@ -239,7 +255,7 @@ export async function createOwnedClient(
     } catch (revokeErr) {
       revoked = `NOT revoked (${(revokeErr as Error).message}): revoke it by hand`;
     }
-    throw new Error(`${(err as Error).message}. The un-narrowed client ${id} was ${revoked}`, {
+    throw new Error(`${(err as Error).message}. The half-made client ${id} was ${revoked}`, {
       cause: err,
     });
   }

@@ -17,8 +17,8 @@ export const OWNED_MH_NOT_PLACED = 'owned-mh-not-placed';
 /** `owned_placement.rs` PLACEMENT_MISS_CEILING: a flake budget, not a timing value. */
 export const PLACEMENT_MISS_CEILING = 1e-6;
 /**
- * The Prometheus scrape job the legs read `up` and MC's config gauge from —
- * SSoT the `job_name:` key in `infra/kubernetes/observability/prometheus.yml`
+ * The Prometheus scrape job the legs read MC's config gauge from — SSoT the
+ * `job_name:` key in `infra/kubernetes/observability/prometheus.yml`
  * (drift-tested by `tests/scrapeJobNames.test.ts`: a rename would otherwise
  * empty every read keyed on the job).
  */

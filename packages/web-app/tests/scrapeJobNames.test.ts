@@ -1,6 +1,6 @@
 // Node-tier drift pin for the Prometheus scrape job name the browser suite
-// keys its reads on (`e2e/mhLegRules.ts`: `up{job=...}` and MC's config gauge
-// for the MH-replacement legs). Its SSoT is the `job_name:` key of the
+// keys its reads on (`e2e/mhLegRules.ts`: MC's config gauge for the
+// MH-replacement legs). Its SSoT is the `job_name:` key of the
 // deployed config; a rename there would otherwise empty every such read.
 //
 // This is what remains of `tests/s1Diagnostic.test.ts`: the S1 missing-sender

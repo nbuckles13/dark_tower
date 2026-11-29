@@ -178,7 +178,7 @@ sum by(failure_reason) (rate(mh_jwt_validations_total{result="failure"}[5m]))
 ```
 
 ### `mh_media_dial_clock_skew_seconds`
-- **Type**: Gauge (config reflection, set once at startup)
+- **Type**: Gauge (config; set once at startup)
 - **Description**: `MH_MEDIA_DIAL_CLOCK_SKEW_SECONDS` — the skew MH allows on a `media_dial` token's `exp`/`iat` (ADR-0039 §5; bounds 0..=60).
 - **Labels**: `key_custody`: `operator` (single value) — an `mh_media_*` series, so it carries the media-path `key_custody=operator` label like every sibling (`docs/observability/label-taxonomy.md` §R4), e.g. `mh_media_stream_mid_frame_stall_seconds`
 - **Cardinality**: 1
@@ -275,7 +275,7 @@ MH sends one `MeetingHeartbeat` per held meeting per MC-declared interval (`Regi
 - **Dashboard**: MH Media - Handler Releases by Trigger and Clients
 
 ### `mh_media_meeting_owner_silence_timeout_seconds`
-- **Type**: Gauge (config reflection, set once at startup)
+- **Type**: Gauge (config; set once at startup)
 - **Description**: `MH_MEETING_OWNER_SILENCE_TIMEOUT_SECONDS` (ADR-0039 §6; bounds 300..=3600, default 900) — read from the same `Config` field the session actor's owner-silence timer reads.
 - **Labels**: `key_custody`: `operator`
 - **Cardinality**: 1
@@ -284,7 +284,7 @@ MH sends one `MeetingHeartbeat` per held meeting per MC-declared interval (`Regi
 - **Dashboard**: MH Media - Owner-Silence Timeout
 
 ### `mh_media_transport_idle_timeout_seconds`
-- **Type**: Gauge (config reflection, set once at startup)
+- **Type**: Gauge (config; set once at startup)
 - **Description**: MH's QUIC `max_idle_timeout`, `MH_MAX_IDLE_TIMEOUT_MS` / 1000 (ADR-0039 §7; bounds 1..=30 s) — read from the same field `build_transport_config` gives quinn. How long a client takes to notice a silently dead MH.
 - **Labels**: `key_custody`: `operator`
 - **Cardinality**: 1
@@ -313,7 +313,7 @@ is the shed-on-rollout alert source), and MH's final log line (target `mh.drain`
 media-path series: no labels, no `key_custody`.
 
 ### `mh_drain_window_seconds`
-- **Type**: Gauge (config echo, set once at boot)
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The configured planned-drain window: `MH_TERMINATION_GRACE_SECONDS − 5 s` (`SHUTDOWN_MARGIN_SECONDS`), published from the SAME `Config::drain_window` that `drain::run` waits on (derived once by `config::drain_window_for`, never recomputed). The drain deadline is SIGTERM + this; MC cuts a planned transfer over at that deadline − `MC_PLANNED_TRANSFER_MARGIN_MS` (story 4 MC-F). Unlike the other `mh_drain_*` series it is NOT best-effort: it is set at boot and present for the pod's whole life, drained or not.
 - **Labels**: none
 - **Cardinality**: 1
@@ -527,7 +527,7 @@ Defined values: **no decisions in the window publishes 0.0** (never NaN, never 1
 MH also logs a WARN on `mh.session.policy` when the windowed ratio crosses above the threshold (only with at least 10 decisions in the window, re-arming at half the threshold). That line is a **debugging breadcrumb**; the Prometheus alert, with its own `for:` and denominator guard, is authoritative for paging, and the two may disagree at the edges.
 
 ### `mh_media_stream_admission_rejection_ratio_threshold`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: `MH_EGRESS_REJECTION_RATIO_THRESHOLD`, published from the SAME configuration field the session actor's threshold log reads.
 - **Labels**: `key_custody`: `operator`
 - **Cardinality**: 1
@@ -535,7 +535,7 @@ MH also logs a WARN on `mh.session.policy` when the windowed ratio crosses above
 - **`_threshold` is correct here** because something reads it as one: the session actor's threshold WARN and the exhaustion alert. Contrast `mh_media_egress_stream_ceiling_recommended_min` (`docs/observability/label-taxonomy.md` §R4 suffix rule).
 
 ### `mh_media_egress_budget_bytes_per_second`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The configured egress budget in **bytes** per second (`MH_EGRESS_BUDGET_BPS / 8`, floored — converted once at load).
 - **Labels**: `basis`: `unmeasured` (single value today); `key_custody`: `operator`
 - **Cardinality**: 1
@@ -546,14 +546,14 @@ MH also logs a WARN on `mh.session.policy` when the windowed ratio crosses above
 `basis="unmeasured"` records ADR-0036's open item that the budget has no measurement behind it; the value changes when that item closes. **No panel or alert may select on `basis`** — reference the gauge bare. A `{basis="unmeasured"}` selector goes silently empty on exactly the day the measurement lands.
 
 ### `mh_media_egress_stream_ceiling`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The derived egress **stream** ceiling: `budget_bytes / max(cost_audio_bytes, cost_video_bytes)`, both costs DERIVED from the shared `media-codec-profile` (story 3 R-24; see `mh_media_stream_cost_*` below). The worst-case cost keeps MH type-blind (ADR-0036 §7).
 - **Labels**: `key_custody`: `operator`
 - **Cardinality**: 1
 - **Usage**: The same field enforced at admission and advertised to GC as `max_streams`, so it explains a GC placement decision directly. MH refuses to start when it is below `MIN_EGRESS_STREAM_CEILING` (`crates/mh-service/src/config.rs`; two participants hearing each other) or above `MH_MAX_TOTAL_EGRESS_EDGES`. `crates/env-tests/tests/01_mh_deployment_config.rs` asserts that each live pod publishes the value the deployed ConfigMaps derive (`test_running_mh_publishes_the_deployed_stream_ceiling`), and, on Kind, that the published value lies inside the two-sided sizing window (`test_kind_egress_stream_ceiling_meets_demo_requirement`; window constants in `crates/env-tests/src/fixtures/egress_admission.rs`). The Kind value depends on the Kind test codec profile, which `test_kind_media_codec_profile_is_the_committed_test_profile` pins to its patch. Every one of these reads is pinned to the LIVE pod: after a roll, the terminated predecessor's series still carries the old value for its staleness window.
 
 ### `mh_media_egress_stream_ceiling_recommended_min`
-- **Type**: Gauge
+- **Type**: Gauge (config; a compiled-in constant, set once at startup)
 - **Description**: The ADVISORY recommended minimum for the ceiling: one full see-and-hear meeting at the story-3 demo size, `P x (N + M)` — `EGRESS_STREAM_CEILING_RECOMMENDED_MIN` = `demo_streams(DEMO_PARTICIPANTS, DEMO_AUDIO_SLOTS, DEMO_VIDEO_SLOTS)` in `crates/mh-service/src/config.rs` (the value is published here; this entry does not restate it).
 - **Labels**: `key_custody`: `operator`
 - **Cardinality**: 1
@@ -572,7 +572,7 @@ MH also logs a WARN on `mh.session.policy` when the windowed ratio crosses above
 - **Dashboard**: MH Media - Installed Egress Streams vs Stream Ceiling (the alert's comparison); Egress Edges vs Edge-Limit Backstop
 
 ### `mh_media_egress_edges_limit`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The configured `MH_MAX_TOTAL_EGRESS_EDGES` — the aggregate egress-edge resource guard, read from the same `PolicyLimits` field the session actor enforces (never a second literal).
 - **Labels**: `key_custody`: `operator`
 - **Cardinality**: 1
@@ -591,7 +591,7 @@ MH also logs a WARN on `mh.session.policy` when the windowed ratio crosses above
 - **Dashboard**: MH Media - Registered Meetings vs Registration Cap
 
 ### `mh_media_registered_meetings_limit`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The configured `MH_MAX_REGISTERED_MEETINGS` — the registration cap, read from the same `PolicyLimits` field the session actor's cap check reads.
 - **Labels**: `key_custody`: `operator`
 - **Cardinality**: 1
@@ -603,42 +603,42 @@ MH also logs a WARN on `mh.session.policy` when the windowed ratio crosses above
 The gauges below publish the remaining ADR-0036 §8 policy bounds and the enforced per-stream costs, each `.set()` once at startup from the ONE `PolicyLimits` / `EgressAdmission` field enforcement reads (never a second literal, never a re-conversion). They exist so the value the RUNNING process loaded is observable without its startup log line, which log rotation loses on a long-lived pod: `crates/env-tests/tests/01_mh_deployment_config.rs` compares every one against the deployed ConfigMap (the two costs against an independent derivation from the live `media-codec-profile`). **Config reflections, not signals — no alert selects on them.** Static; published once at startup; `key_custody`: `operator`; cardinality 1 each. The three `_limit`s are PRE-ALLOCATION bounds on one registration (a registration exceeding one is refused whole as `rejected_invalid`). The two costs are the divisors of `mh_media_egress_stream_ceiling`; the heavier one binds. **Why the costs are two names, not one gauge with a `media_kind` label:** MH is type-blind (ADR-0036 §7) and NO `mh_*` series may carry `media_kind` (`docs/observability/label-taxonomy.md`, the `media_kind` row; enforced on the stored series by `crates/env-tests/src/fixtures/metric_hygiene.rs` `Rule::KindLabelOnMh`). These are two config echoes, each named by the cost it bounds; folding them into one kind-labelled gauge is ruled out, not merely deferred.
 
 ### `mh_media_egress_streams_per_meeting_limit`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The configured `MH_MAX_EGRESS_STREAMS_PER_MEETING`, read from `PolicyLimits::max_egress_streams_per_meeting`. Unit: Streams, identity.
 - **Labels**: `key_custody`: `operator`
 - **Cardinality**: 1
 - **Usage**: Configuration reflection (see above). Static; published once at startup.
 
 ### `mh_media_candidate_sources_per_egress_limit`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The configured `MH_MAX_CANDIDATE_SOURCES_PER_EGRESS`, read from `PolicyLimits::max_candidate_sources_per_egress`. Unit: Sources, identity.
 - **Labels**: `key_custody`: `operator`
 - **Cardinality**: 1
 - **Usage**: Configuration reflection (see above). Static; published once at startup.
 
 ### `mh_media_source_streams_per_meeting_limit`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The configured `MH_MAX_SOURCE_STREAMS_PER_MEETING`, read from `PolicyLimits::max_source_streams_per_meeting` — the pre-allocation bound on `RegisterMeetingRequest.source_streams` (story 3). Replaces `mh_media_muted_sources_per_meeting_limit`, whose key is no longer read. Unit: Streams, identity.
 - **Labels**: `key_custody`: `operator`
 - **Cardinality**: 1
 - **Usage**: Configuration reflection (see above). Static; published once at startup.
 
 ### `mh_media_policy_apply_timeout_seconds`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The configured `MH_POLICY_APPLY_TIMEOUT_MS`, read from `PolicyLimits::policy_apply_timeout_ms`. Unit: SECONDS (`ms / 1000`), per ADR-0011 base units.
 - **Labels**: `key_custody`: `operator`
 - **Cardinality**: 1
 - **Usage**: Configuration reflection (see above). Static; published once at startup.
 
 ### `mh_media_stream_cost_audio_bytes_per_second`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The ENFORCED audio stream cost, read from `EgressAdmission::stream_cost_audio_bytes_per_second`. DERIVED at load (story 3 R-24): `MEDIA_AUDIO_MAX_BITRATE_BPS` + per-frame overhead (`AUDIO_FRAME_OVERHEAD_BYTES`, from `media-protocol` sizes, wrapped key included) x 8 x `MEDIA_AUDIO_FRAME_RATE_HZ`; the retired `MH_STREAM_COST_AUDIO_BPS` is no longer read. Unit: BYTES per second: derived in bits, converted once at load with `div_ceil(8)`.
 - **Labels**: `key_custody`: `operator`
 - **Cardinality**: 1
 - **Usage**: Configuration reflection (see above). Static; published once at startup.
 
 ### `mh_media_stream_cost_video_bytes_per_second`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The ENFORCED video stream cost, read from `EgressAdmission::stream_cost_video_bytes_per_second`. DERIVED at load (story 3 R-24): `MEDIA_VIDEO_MAX_BITRATE_BPS` + per-frame overhead (`VIDEO_FRAME_OVERHEAD_BYTES`; the wrapped key amortises to zero) x 8 x `MEDIA_VIDEO_FRAME_RATE_HZ`; the retired `MH_STREAM_COST_VIDEO_BPS` is no longer read. Interim model: ADR-0036 addendum, "Adaptive capacity". Unit: BYTES per second, `div_ceil(8)` once at load.
 - **Labels**: `key_custody`: `operator`
 - **Cardinality**: 1
@@ -1399,13 +1399,13 @@ group start. Accounting rules a responder needs before reading any panel:
 - **Usage**: Live ingress group load. Its per-connection limit is `mh_media_uni_streams_per_connection_limit` — **per connection**, so it is NOT the limit of this process-wide gauge.
 
 ### `mh_media_uni_streams_per_connection_limit`
-- **Type**: Gauge (published once at setup)
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The declared QUIC `max_concurrent_uni_streams` (`MH_MAX_CONCURRENT_UNI_STREAMS`), the same field handed to quinn — PER CONNECTION. quinn enforces it; MH has no event to count.
 - **Labels**: `key_custody`
 - **Cardinality**: 1
 
 ### `mh_media_egress_stream_backlog_limit_bytes`
-- **Type**: Gauge (published once at setup)
+- **Type**: Gauge (config; set once at startup)
 - **Description**: `MH_EGRESS_STREAM_BACKLOG_BYTES`, the per-DESTINATION backlog cap the downlinks enforce (shared by an edge's at most two live downlinks). A backlogged chunk is COPIED before it is retained, so the cap measures real memory.
 - **Labels**: `key_custody`
 - **Cardinality**: 1
@@ -1421,7 +1421,7 @@ group start. Accounting rules a responder needs before reading any panel:
 - **Dashboard**: MH Media - Stream-Path Backlog In Use vs Charge Bound
 
 ### `mh_media_stream_mid_frame_stall_seconds`
-- **Type**: Gauge (published once at setup)
+- **Type**: Gauge (config; set once at startup)
 - **Description**: `MH_STREAM_MID_FRAME_STALL_MS`, in seconds — the inactivity bound past which a publisher stalled mid-frame is reset downstream.
 - **Labels**: `key_custody`
 - **Cardinality**: 1
@@ -1592,7 +1592,7 @@ quantile read at a non-edge value is interpolated and an off-edge objective
 would silently become an estimate of an estimate.
 
 ### `mh_media_latency_sample_ratio`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The fraction of forwarded frames whose latency is observed.
 - **Labels**: `key_custody`: `operator`
 - **Cardinality**: 1

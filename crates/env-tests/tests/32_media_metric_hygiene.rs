@@ -76,12 +76,16 @@
 
 use env_tests::cluster::ClusterConnection;
 use env_tests::eventual::{assert_eventually, ConsistencyCategory};
+use env_tests::fixtures::client_probe::{
+    marker_series, probe_point, probe_request, CLIENT_PROBE_METRIC, MARKER_KEY, PROTOBUF_CT,
+};
+use env_tests::fixtures::gc_client::GcClient;
 use env_tests::fixtures::metric_hygiene::{
     self, check_series, scrape_reachable_client_series, service_jobs_with_metric_relabeling,
     Series, CONTENT_KIND_KEY, CONTENT_KIND_MAIN, CONTENT_KIND_VALUES, MEDIA_KIND_KEY,
     MEDIA_KIND_VALUES, STORY_3_EAGER_MC_SERIES, STORY_3_EAGER_MH_SERIES,
 };
-use env_tests::fixtures::PrometheusClient;
+use env_tests::fixtures::{AuthClient, PrometheusClient};
 
 /// Rust service jobs. Deliberately ALL four, not just the media pair: R1 is
 /// "no meeting identifier on any metric anywhere in this design", and narrowing
@@ -118,22 +122,6 @@ const MC_KIND_SPLIT_SERIES: &[&str] =
 /// MH is not up, not scraped, or its registration path broke.
 const MH_ANCHOR_METRIC: &str = "mh_media_frames_forwarded_total";
 
-/// The collector-leg positive control.
-///
-/// `up` for a scrape target is synthesised by Prometheus itself on every scrape,
-/// so it is present the moment the job exists and the target is reachable —
-/// INCLUDING on a completely idle cluster where no browser has ever emitted.
-/// That is precisely what makes it usable here: it proves this suite reached a
-/// verdict over a real scrape of the collector, rather than reading empty
-/// because the selector was wrong, the job was missing, or the query path was
-/// broken.
-///
-/// A client-series presence anchor would NOT do this job. Client series only
-/// exist while a browser has emitted within `metric_expiration`, so gating on
-/// one would red on every idle run — the identical trap this file already
-/// reasons about for MC's lazily-created metrics, and how a control dies.
-const COLLECTOR_UP_QUERY: &str = r#"up{job="otel-collector"}"#;
-
 /// Distinct triage strings. **Keyed by the runbook §8 rows** — if either side is
 /// reworded the row silently stops matching, which is the extraction-vacuity
 /// failure with a human as the extractor. The constants are named here and the
@@ -142,6 +130,11 @@ const COLLECTOR_UP_QUERY: &str = r#"up{job="otel-collector"}"#;
 const TRIAGE_SCRAPE: &str = "Triage MH scrape/metric-registration";
 const TRIAGE_VIOLATION: &str = "Triage metric-label policy violation";
 const TRIAGE_RELABEL: &str = "Triage Prometheus relabel configuration";
+/// The client leg's own marked probe series never came back from Prometheus:
+/// the GC -> collector -> scrape path did not deliver a client series this
+/// run, so the leg has nothing to inspect. An environment/pipeline fault, not
+/// a label-policy violation. Keyed by its own runbook §8 row.
+const TRIAGE_CLIENT_PROBE: &str = "Triage client-series pipeline (own probe not stored)";
 /// A series of [`MC_KIND_SPLIT_SERIES`] without a kind key, or with a value
 /// outside the closed sets.
 const TRIAGE_KIND_DOMAIN: &str = "mc-media-kind-label-domain";
@@ -373,44 +366,63 @@ async fn media_metric_labels_carry_no_meeting_identifier_and_no_overclaim() {
 /// real carve-out — which is an independent reason the name list is curated the
 /// way it is.
 ///
-/// # Vacuity, stated rather than hidden
+/// # Not vacuous: the test brings its own client series
 ///
 /// On an idle cluster no browser has emitted within the collector's
-/// `metric_expiration`, so there are no client series and the R1 leg over them
-/// is ACKNOWLEDGED-VACUOUS: it passes having examined nothing. The positive
-/// control below keeps that honest by proving the scrape path itself is live, so
-/// a vacuous pass is distinguishable from a broken query. The NON-vacuous proof
-/// that `keep_keys` actually drops `meeting_id_hash` lives in the client-owned
-/// browser read-back, which asserts presence AND absence in the same fetch, in a
-/// run where a browser is guaranteed to have emitted. Do not read this leg as
-/// that proof.
+/// `metric_expiration`, so there may be no browser series at all. This leg
+/// does not depend on one, and it reads no scrape-health series (`up` is a
+/// state value; the metric-value rule in `crates/env-tests/README.md`). It
+/// POSTS one point of the exported probe gauge through GC's telemetry proxy
+/// as a user of its own, under a per-run marker
+/// (`env_tests::fixtures::client_probe`, the mechanism
+/// `31_gc_telemetry.rs` proves round-trips), and waits for THAT marked series
+/// to come back from Prometheus. Its arrival is the positive control: the
+/// whole GC -> collector -> scrape path delivered a client series this run.
+/// A probe that never arrives fails with its own triage string
+/// (`TRIAGE_CLIENT_PROBE`), distinct from a policy violation.
+///
+/// The rules then run over every client series in ONE fetch, and that fetch
+/// must contain the test's own marked series, so the predicate demonstrably
+/// had client input. Whatever a browser emitted recently is inspected too.
+///
+/// The proof that `keep_keys` actually DROPS `meeting_id_hash` from a series
+/// that carried it is not this leg (the probe never carries one): it is the
+/// client-owned browser read-back, which asserts presence AND absence in the
+/// same fetch.
 #[tokio::test]
-async fn client_series_carry_no_meeting_identifier_when_present() {
+async fn client_series_carry_no_meeting_identifier() {
     let cluster = cluster().await;
     let client = PrometheusClient::new(&cluster.prometheus_base_url);
 
-    // POSITIVE CONTROL FIRST. Without it, every assertion below is satisfiable
-    // by a wholesale-empty result.
-    let up = client
-        .query(env_tests::fixtures::metrics::QueryRequest::instant(
-            COLLECTOR_UP_QUERY,
-        ))
-        .await
-        .unwrap_or_else(|e| panic!("{TRIAGE_SCRAPE}: querying {COLLECTOR_UP_QUERY} failed: {e}"));
-    assert!(
-        up.data.result.iter().any(|s| s
-            .value
-            .as_ref()
-            .and_then(|(_, v)| v.parse::<f64>().ok())
-            .is_some_and(|v| v >= 1.0)),
-        "{TRIAGE_SCRAPE}: `{COLLECTOR_UP_QUERY}` is not 1.\n\n\
-         The otel-collector scrape target is not up, so this suite cannot see \
-         client series AT ALL and every absence assertion below would pass \
-         vacuously. Check the `otel-collector` job in \
-         `infra/kubernetes/observability/prometheus.yml`, the :8889 container \
-         port, and the Prometheus ingress rule in the collector NetworkPolicy. \
-         This is an environment failure, not a policy violation."
+    // POSITIVE CONTROL FIRST: this test's own client series, posted as its own
+    // user and selected by a marker nothing else can write.
+    let marker = format!(
+        "et32-hygiene-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
     );
+    let token = AuthClient::new(&cluster.ac_base_url)
+        .register_owned_user("Metric Hygiene Probe")
+        .await
+        .token;
+    let posted = GcClient::new(&cluster.gc_base_url)
+        .raw_ingest_telemetry(
+            "metrics",
+            Some(&token),
+            Some(PROTOBUF_CT),
+            probe_request(None, vec![probe_point(&marker, vec![])]),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{TRIAGE_CLIENT_PROBE}: the telemetry POST to GC failed: {e}"));
+    assert_eq!(
+        posted.status().as_u16(),
+        202,
+        "{TRIAGE_CLIENT_PROBE}: GC answered the probe POST with {} instead of 202. A 202 is \
+         returned only after GC forwarded the bytes and the collector accepted them, so a 502 \
+         is the GC -> collector forward (collector down or unreachable). This is an \
+         environment failure, not a policy violation.",
+        posted.status()
+    );
+    marker_series(&cluster, std::slice::from_ref(&marker), TRIAGE_CLIENT_PROBE).await;
 
     let series = fetch_all_series(&client).await;
     // One home for "what counts as a client series" — the same predicate the
@@ -422,15 +434,19 @@ async fn client_series_carry_no_meeting_identifier_when_present() {
         .cloned()
         .collect();
 
-    // Not an anchor: see the vacuity paragraph above. Reported so a reader of a
-    // green run knows which case they got.
-    if owned.is_empty() {
-        eprintln!(
-            "NOTE: no `dt_client_*` series present — no browser has emitted within \
-             the collector's metric_expiration. The R1 leg over client series is \
-             vacuous for this run; the non-vacuous proof is the browser read-back."
-        );
-    }
+    // One fetch, both assertions: the set the rules run over must hold this
+    // test's own marked series, or the rules ran over a different (possibly
+    // empty) set than the one the control proved.
+    assert!(
+        owned
+            .iter()
+            .any(|s| s.name == CLIENT_PROBE_METRIC && s.labels.get(MARKER_KEY) == Some(&marker)),
+        "{TRIAGE_CLIENT_PROBE}: this test's own `{CLIENT_PROBE_METRIC}{{{MARKER_KEY}=\"{marker}\"}}` \
+         was returned by its own selector but is not in the fetch for jobs `{JOBS}` ({} client \
+         series fetched). The job selector no longer covers the job client series arrive \
+         under, so the hygiene rules would inspect nothing.",
+        owned.len()
+    );
 
     let violations = check_series(&owned);
     assert!(

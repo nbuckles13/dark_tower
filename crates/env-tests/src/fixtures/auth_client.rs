@@ -510,7 +510,11 @@ impl AuthClient {
 /// uniquely identify"): a test never borrows another test's client. A shared client couples
 /// tests through AC's per-credential failed-attempt lockout — one test's deliberate wrong
 /// secrets lock every other test out — which is why this type has no process-wide cache.
-/// Clients are not cleaned up: AC only soft-deletes, and the secret dies with the process.
+/// Every client is created EPHEMERAL (`"ephemeral": true`), AC's marker for a client made
+/// for a bounded job. A test does not revoke its own client: the next Layer 7 run starts by
+/// asking AC to revoke every ephemeral client
+/// (`POST /api/v1/admin/clients/revoke-ephemeral`, `scripts/layer7.sh`), which can never
+/// reach a deployed service's credential.
 pub struct OwnedClient {
     /// AC's credential id (the admin API's `{id}`).
     pub id: Uuid,
@@ -558,6 +562,10 @@ struct CreatedClient {
     client_id: String,
     client_secret: String,
     service_type: String,
+    /// Absent (an AC that does not know the flag) reads as `false`, which the fixture
+    /// refuses: the client would never be swept.
+    #[serde(default)]
+    ephemeral: bool,
 }
 
 /// AC's `PUT /api/v1/admin/clients/{id}` response (the fields this fixture reads).
@@ -578,14 +586,16 @@ impl AuthClient {
     /// needs only "a valid service token".
     ///
     /// Three AC requests: a token for the bootstrap admin credential
-    /// ([`ADMIN_CLIENT_ID_VAR`] / [`ADMIN_CLIENT_SECRET_VAR`]), the create, and the narrowing
-    /// PUT (always sent, so the registered scopes are read back from AC rather than assumed).
+    /// ([`ADMIN_CLIENT_ID_VAR`] / [`ADMIN_CLIENT_SECRET_VAR`]), the create (always
+    /// `"ephemeral": true`, and AC must answer that it stored it), and the narrowing PUT
+    /// (always sent, so the registered scopes are read back from AC rather than assumed).
     ///
     /// # Panics
     ///
     /// PRECONDITION when the admin variables are unset or AC refuses the admin credential
     /// (a provisioning fault, not the test's); otherwise when AC refuses the create or the
-    /// narrowing, or registers different scopes than asked. Messages name the service type,
+    /// narrowing, does not mark the client ephemeral, or registers different scopes than
+    /// asked. Messages name the service type,
     /// the scopes and AC's answer, never a credential.
     pub async fn create_owned_client(&self, service_type: &str, scopes: &[&str]) -> OwnedClient {
         let admin = bootstrap_admin();
@@ -621,7 +631,7 @@ impl AuthClient {
             .http_client
             .post(format!("{}/api/v1/admin/clients", self.base_url))
             .bearer_auth(&admin_token)
-            .json(&serde_json::json!({ "service_type": service_type }))
+            .json(&serde_json::json!({ "service_type": service_type, "ephemeral": true }))
             .send()
             .await
             .unwrap_or_else(|e| panic!("AC create-client request for {service_type}: {e}"));
@@ -635,13 +645,20 @@ impl AuthClient {
             panic!("AC create-client response for {service_type} should parse: {e}")
         });
 
-        // Until the narrowing is CONFIRMED the client holds its type's full default
-        // scopes, so a failure here revokes it before failing: a half-made client is
-        // never left active with more than the test asked for.
-        let detail = match self
-            .narrow_client(&admin_token, &created.id, service_type, scopes)
-            .await
-        {
+        // Until the client is CONFIRMED ephemeral and narrowed it would outlive the run's
+        // sweep, or holds its type's full default scopes, so a failure here revokes it
+        // before failing: a half-made client is never left active.
+        let made = if created.ephemeral {
+            self.narrow_client(&admin_token, &created.id, service_type, scopes)
+                .await
+        } else {
+            Err(format!(
+                "AC should mark the {service_type} client ephemeral (the create asked for \
+                 `\"ephemeral\": true`), but its answer does not say so: the next run's sweep \
+                 would never revoke it"
+            ))
+        };
+        let detail = match made {
             Ok(detail) => detail,
             Err(why) => {
                 self.calls.fetch_add(1, Ordering::Relaxed);
@@ -662,7 +679,7 @@ impl AuthClient {
                     ),
                     Err(e) => format!("NOT revoked ({e}): revoke it by hand"),
                 };
-                panic!("{why}. The un-narrowed client {} was {revoked}", created.id);
+                panic!("{why}. The half-made client {} was {revoked}", created.id);
             }
         };
 

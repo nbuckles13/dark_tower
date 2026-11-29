@@ -66,6 +66,7 @@ crates/env-tests/
 │   ├── eventual.rs         # Retry helpers for eventual consistency
 │   ├── fixtures/
 │   │   ├── auth_client.rs  # Token issuance, JWKS operations
+│   │   ├── client_probe.rs # A marked client gauge point posted through GC's telemetry proxy and read back by its marker (tests 31, 32)
 │   │   ├── gc_fleet.rs     # live GC replica set, GC config-key mirrors (drift-tested)
 │   │   ├── mh_pool.rs      # THE MH pool fixture (T-1): MhPool/MhSlot/FreezeGuard over `mh.sh` (up, drain, signal KILL/STOP/CONT, baseline, owner teardown)
 │   │   ├── mh_address.rs   # R-28 address invariant: pure structural verdict + `assert_addresses_unique()` live gather + THE dial proof (`assert_each_address_reaches_its_own_handler`, shared with R-27 and every pool leg)
@@ -113,8 +114,9 @@ which `up`s an MH) carries a bare `#[serial]`; `resilience_hygiene` checks this
 at Layer 4, deriving the pool-mutating API from mh_pool.rs.
 Concurrent runs on one cluster fail with `foreign-mh-activity`. A leaked run's
 MHs are reclaimed with `DT_CLUSTER_NAME=<c> $DT_MH_SH drain --all --owner <run>`.
-No leg waits on or asserts on a Prometheus counter (pinned to a pod or not);
-see the evidence rule and the meeting-end rule below.
+No leg waits on or asserts on the value of a Prometheus counter or state gauge
+(pinned to a pod or not); see the evidence rule, the metric-value rule and the
+meeting-end rule below.
 
 **"Has GC's view of the MH fleet settled" is asked of GC, about the caller's
 own MHs only.** `GET /api/v1/media-handlers/selectable` (service token with
@@ -150,14 +152,18 @@ silently.
 Neither asks anything about the rest of the list (no "as many selectable as
 serving slots", no "every listed address is a serving slot"): other tests add
 and remove their own MHs. No test reads `gc_mh_available` or a recompute
-counter to answer this.
+counter to answer this. `03_gc_deployment_config.rs` asks the same API whether
+every serving MH slot's address is selectable (the baseline is everyone's, and
+the suites do not run concurrently), with the same wait and the same bound.
 
 ## Service Credentials
 
 No service client is seeded for tests. A test that needs a service token creates its own
 client with `AuthClient::create_owned_client(service_type, scopes)`
 (`src/fixtures/auth_client.rs`), which calls AC's admin API (`POST` then `PUT`
-`/api/v1/admin/clients`) with a token for AC's **bootstrap admin** credential:
+`/api/v1/admin/clients`) with a token for AC's **bootstrap admin** credential. The client
+is always created `"ephemeral": true` and is revoked by the sweep that starts the next
+Layer 7 run (see the ownership rule below), not by the test:
 
 | Variable | Meaning | Unset |
 |----------|---------|-------|
@@ -226,8 +232,14 @@ Everything else is owned:
   test stands in for and holding exactly the scopes it needs (`&[]` when any
   valid service token will do). No client is seeded and none is shared: AC
   locks a credential after repeated failed attempts, so a shared one lets one
-  test's deliberate wrong secrets lock out the rest. Clients are not cleaned
-  up (AC only soft-deletes). The ONE cached client is the fixture's own
+  test's deliberate wrong secrets lock out the rest. Every client is created
+  **ephemeral** (`"ephemeral": true`, AC's marker for a client made for a
+  bounded job) and a test does not revoke its own: the NEXT Layer 7 run starts
+  by asking AC to revoke every ephemeral client
+  (`POST /api/v1/admin/clients/revoke-ephemeral`, `scripts/layer7.sh`), so a
+  run's clients stay active — with the secret gone with the process — until
+  then, and at most one run's worth accumulates. The sweep cannot reach a
+  deployed service's credential or the bootstrap admin. The ONE cached client is the fixture's own
   fleet reader (`gc_fleet.rs` `FLEET_READER`, a `media-handler` client holding
   only `service.write.gc`, one per test process): it reads GC's selectable
   list for the pool waits, is never handed to a test and is never used with a
@@ -239,24 +251,28 @@ Suites run in parallel against shared pods, so:
 
 - **Drive the public APIs** (GC/MC signalling, WebTransport clients, the browser). Call an internal API directly only to *observe* an effect the public surface cannot show, or to reach a case no public path can (for example an `EndMeeting` from the wrong owner).
 - **Assert per-entity evidence** a concurrent suite cannot disturb: an RPC reply about your own meeting, a close code or frames on your own connection, the handler sets and stream assignments your own participant received, and a generation or registration read on your own meeting id (`mh_grpc::holding`).
-- **Never wait on or assert on a Prometheus counter.** A counter is process-wide: it rises for any suite's traffic, so it is not evidence about your meeting or your handler. Pinning it to one pod does not change that, not even a run-owned MH pod (GC may place another meeting on it). The same goes for the value of a shared pod-level gauge (`mh_media_egress_edges`, `mh_media_registered_meetings`, ...). What a metric read may be: a config-published gauge (a limit, ceiling, deadline or threshold) and a presence or label-shape check. That an event is COUNTED, under which labels, belongs in the owning service's in-process tests, where nothing else runs; cite that test where an env-test stops short of the claim. An env-test whose behaviour an in-process test already proves, and which could only add a counter read, is deleted rather than converted (2026-11-28: 36, 37, 39, three fns of 26, 31's span test and 30's collector span-counter test; each file's header, or the suite that absorbed it, names the covering test). Enforced by a guard: see the counter rule below.
+- **Never wait on or assert on the value of a Prometheus counter or state gauge.** A counter is process-wide: it rises for any suite's traffic, so it is not evidence about your meeting or your handler. Pinning it to one pod does not change that, not even a run-owned MH pod (GC may place another meeting on it). A state gauge is the same issue: the value of a shared gauge (`mh_media_egress_edges`, `mh_media_registered_meetings`, `gc_mh_available`, `mc_meetings_active`, Prometheus's own `up`, ...) is moved by every other test's meetings, handlers and faults. What a metric read may be: the value of a config-published gauge (a limit, ceiling, deadline or threshold the process set once from its own configuration) and a presence or label-shape check of any series. That an event is COUNTED, under which labels, belongs in the owning service's in-process tests, where nothing else runs; cite that test where an env-test stops short of the claim. An env-test whose behaviour an in-process test already proves, and which could only add a counter read, is deleted rather than converted (2026-11-28: 36, 37, 39, three fns of 26, 31's span test and 30's collector span-counter test; each file's header, or the suite that absorbed it, names the covering test). Enforced by a guard: see the metric-value rule below.
 - **Never use a log line as evidence.** An env-test asserts only what its OWN clients and probes observe: wire replies, close codes, frames, the handler sets and stream assignments a participant received, API probes. A service's reasons, triggers, outcomes and "exactly once / never" counts are not observable there (a log read is only as good as its ingestion bound, and nothing a client sees bounds it): narrow the env-test's claim to what the client observes and cite the service-level test that asserts the rest; where nothing client-observable is left and a service-level test covers it, delete the env-test (2026-11-28: 26's MH-disconnect notification test; the log halves of 40's legs, 44 and 47 — each file's header names the covering tests and what is uncovered). The ONE Loki reader is `30_observability.rs::test_all_services_have_logs_in_loki`, whose subject is the log pipeline itself.
 - **Do not depend on shared capacity you do not need**: register a zero-edge policy when edges are irrelevant to what the test proves.
 
 `tests/29_mh_meeting_teardown.rs` is the worked example.
 
-### Counter rule: no counter value in a Layer-7 test
+### Metric-value rule: no shared metric value in a Layer-7 test
 
-A test in this crate or in `packages/web-app/e2e/` must not **wait on** or **assert the value of** a Prometheus counter (`*_total`, or a histogram's `_bucket` / `_sum` / `_count`). Counters are global and shared by every concurrently running test, so such a test passes or fails on another test's traffic. Assert what your own clients and probes observe (the evidence rule above); that an event is counted belongs in the owning service's in-process tests.
+A test in this crate or in `packages/web-app/e2e/` must not **wait on** or **assert the value of** a shared Prometheus series:
 
-What a counter series may still be used for:
+- a **counter** (`*_total`, or a histogram's `_bucket` / `_sum` / `_count`), or
+- a **state gauge**: any gauge whose value follows what the cluster is doing (occupancy, registered meetings, active meetings or connections, healthy handlers, a computed ratio, `up`).
 
-- **Presence**: a zero-initialised series exists, with its labels (`tests/29_mh_meeting_teardown.rs`, the anchors in 30 and 32).
-- **Catalog**: metric names and label shapes — metric hygiene, alert-rule selectors resolving, the names of series a test posts itself (`fixtures/metric_hygiene.rs`, `fixtures/alert_rules_loaded.rs`).
+Both are global and moved by every concurrently running test, so such a test passes or fails on another test's traffic. Querying a state gauge is the same issue as querying a counter. Assert what your own clients and probes observe (the evidence rule above): GC's selectable-handlers API for "can placement select this MH", MH's `GetMeetingRegistration` (`mh_grpc::holding`) for "is my meeting held", your own connections for everything they can see. That an event is counted, or that a gauge tracks a state, belongs in the owning service's in-process tests.
 
-Config gauges and other gauges are outside this rule (the evidence rule above covers shared occupancy gauges).
+What a series may still be used for:
 
-The `env-test-counter-reads` guard (`scripts/guards/simple/env-test-counter-reads.sh`, logic in `crates/dt-guard/src/env_test_counter_reads.rs`) enforces it in Layer 3. It flags every string literal that starts with a counter name or applies a PromQL aggregation to one, and every `rate(` / `irate(` / `increase(` / `delta(` / `resets(` / `changes(` in a literal. A counter named mid-sentence in a failure message is an operator hint and is not flagged. Each flagged literal must have an entry in `scripts/guards/simple/env-test-counter-reads.yaml` (`file`, `series`, `kind: presence | catalog`, and a `reason`); an entry that no longer covers anything fails the guard. If the guard flags your test and the use is not presence or catalog, change the test rather than the list.
+- **A config gauge, read as a VALUE.** A config gauge is a process publishing its own deployed setting, set once at startup and constant for the process lifetime (`gc_mh_staleness_threshold_seconds`, `mc_media_handler_heartbeat_deadline_seconds`, every `*_limit`). No traffic moves it, so it is compared with the deployed ConfigMap (tests 01–03) or used as the bound of a wait. **The metric catalog is the single source of truth for which gauges these are**: a series whose `- **Type**:` line in `docs/observability/metrics/*.md` starts with `Gauge (config` (written `Gauge (config; set once at startup)`). The guard derives the set from the catalog, so a config gauge needs no allow-list entry and may be read in any test. To read a new one, type it that way in the catalog — after checking in the service source that it is set from configuration at startup only, never from traffic or a tick.
+- **`presence`** (allow-list kind): the series exists, with its labels. Its value is never compared or waited on (`tests/29_mh_meeting_teardown.rs`, the anchors in 30 and 32). The live pod set a presence check runs over comes from the API server (`kube::settled_serving_pods`, `kube::live_mh_pods`), not from `up`.
+- **`catalog`** (allow-list kind): a whole file of metric names and label shapes that never queries — metric hygiene, alert-rule selectors resolving, the names of series a test posts itself (`fixtures/metric_hygiene.rs`, `fixtures/alert_rules_loaded.rs`).
+
+The `env-test-metric-reads` guard (`scripts/guards/simple/env-test-metric-reads.sh`, logic in `crates/dt-guard/src/env_test_metric_reads.rs`) enforces it in Layer 3. It flags every string literal that queries a series: one that starts with a series name, is a catalogued metric name on its own, or applies a PromQL aggregation or function to a series, and every `rate(` / `irate(` / `increase(` / `delta(` / `resets(` / `changes(` in a literal. A series is a counter by its shape, or any name under the project prefixes (`ac_`, `gc_`, `mc_`, `mh_`, `dt_client_`), or `up`. A series named mid-sentence in a failure message is an operator hint and is not flagged, and neither is an ordinary identifier that shares a prefix (`mc_id`). A flagged series the catalog types as a config gauge is allowed as it stands. Every other one must have an entry in `scripts/guards/simple/env-test-metric-reads.yaml` (`file`, `series`, `kind: presence | catalog`, and a `reason`); an entry that no longer covers anything fails the guard, and there is no kind for a value read (`kind: config` is refused, pointing at the catalog). If the guard flags your test and the use is neither presence nor catalog, and the series is not a config gauge, change the test rather than the list.
 
 ### Meeting-end rule: prove your own meeting ended
 

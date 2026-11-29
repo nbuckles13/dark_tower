@@ -39,7 +39,7 @@ All MC service metrics follow ADR-0011 naming conventions with the `mc_` prefix.
 - **Dashboard**: MC Overview - Meetings Ended by Cause
 
 ### `mc_meeting_join_window_seconds`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: CONFIG ECHO of `MC_MEETING_JOIN_WINDOW_SECONDS` as the meeting actors enforce it, set once at boot from the same `MeetingTimers` every meeting actor receives (`Config::meeting_timers`), so published and enforced cannot drift
 - **Labels**: None (cardinality 1)
 - **Semantics**: a meeting no participant is admitted to within this long of its creation (GC's assignment) ends through the same path as an emptied meeting (`cause="empty"`, `reason="join_window_expired"`; handlers released if any were programmed, KEK dropped, GC notified after release). It is enforced as an EXACT deadline from creation (not a polling tick); an observer checks the end against window ≤ age ≤ window + one `LIFETIME_TICK` (the task's tolerance). MC logs the meeting's age on its MONOTONIC clock with the end: `age_ms` (plus `window_seconds`, `lifetime_tick_ms`) on the actor's "No participant joined within the join window; ending the meeting" line, and `age_ms` on the controller's "Meeting ended" line. Check the end against `age_ms`, never wall-clock log timestamps: on a host whose wall clock steps (WSL2 in Kind) those can disagree with the monotonic deadline by seconds. A parked first join is already on the roster and keeps the meeting. Only a successful admission disarms the window; a refused connect or join never moves it.
@@ -52,7 +52,7 @@ All MC service metrics follow ADR-0011 naming conventions with the `mc_` prefix.
 - **Dashboard**: MC Overview - Meeting Join Window
 
 ### `mc_meeting_disconnect_grace_seconds`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: CONFIG ECHO of `MC_DISCONNECT_GRACE_PERIOD_SECONDS` (ADR-0023; REQUIRED, base value 30) as every meeting actor enforces it — how long a participant whose connection was LOST stays on the roster for a reconnect. A deliberate leave (`LeaveRequest`) or clean close never waits on it. Same boot-time source as `mc_meeting_join_window_seconds`.
 - **Labels**: None (cardinality 1)
 - **Recorded in**: `main.rs` via `observability/metrics.rs::set_meeting_timers`
@@ -614,7 +614,7 @@ zero-trust measure: MC generates and holds every KEK it issues.
 - **Dashboard**: MC Media - KEK Rotation Pending Age vs Overdue Threshold (KEK Lifecycle row)
 
 ### `mc_meeting_kek_rotation_window_seconds`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: W, the rotation debounce window this pod enforces (`MC_KEK_ROTATION_DEBOUNCE_SECONDS`)
 - **Labels**:
   - `key_custody`: `operator`
@@ -626,7 +626,7 @@ zero-trust measure: MC generates and holds every KEK it issues.
 - **Dashboard**: MC Media - KEK Rotation Pending Age vs Overdue Threshold (KEK Lifecycle row)
 
 ### `mc_meeting_kek_rotation_overdue_threshold_seconds`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: W × `KEK_ROTATION_OVERDUE_MULTIPLIER` — the pending age above which `MCKekRotationOverdue` pages
 - **Labels**:
   - `key_custody`: `operator`
@@ -1078,7 +1078,7 @@ span would record as attributes, on a surface no guard covers.
 - **Dashboard**: MC Media - Connect Settles by Outcome (Media Connectivity row)
 
 ### `mc_media_connect_settle_window_seconds`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The connect settle window this pod enforces (`MC_MEDIA_CONNECT_SETTLE_MS`), in seconds
 - **Labels**:
   - `key_custody`: single value `operator`
@@ -1153,7 +1153,7 @@ Heartbeats are logged on transitions only, never per heartbeat.
 - **Dashboard**: MC Media Handlers - Handler Heartbeat Anomalies by Reason (Handler Heartbeats row)
 
 ### `mc_media_handler_heartbeat_deadline_seconds`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: N, the heartbeat timeout this pod enforces (`MC_MH_HEARTBEAT_TIMEOUT_MS`), in seconds
 - **Labels**: `key_custody` (1)
 - **A CONFIG ECHO**, set once at boot from the same `HeartbeatTiming` that derives the interval MC sends MH (`max(1, floor(N/3))` ms) and the intake's send budget. Env-tests derive their waits from it; read beside MH's QUIC idle timeout.
@@ -1272,7 +1272,7 @@ After a removal leaves a meeting below its hand-off size, the meeting actor asks
 - **Dashboard**: MC Media Handlers - Handler Migration Phase Duration p95 by Phase (Handler Replacement row)
 
 ### `mc_media_handler_replacement_retry_budget_seconds`
-- **Type**: Gauge (config echo)
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The DERIVED replacement retry budget. It has three terms:
   - the backoff ladder from `MC_MH_REPLACEMENT_MIN_INTERVAL_MS`, doubling, up to and including its first step capped at `MC_MH_REPLACEMENT_BACKOFF_MAX_MS`;
   - one more capped step;
@@ -1286,28 +1286,28 @@ After a removal leaves a meeting below its hand-off size, the meeting actor asks
 
 
 ### `mc_media_handler_planned_transfer_margin_seconds`
-- **Type**: Gauge (config echo)
+- **Type**: Gauge (config; set once at startup)
 - **Description**: `MC_PLANNED_TRANSFER_MARGIN_MS` / 1000 — how far ahead of a draining handler's deadline MC cuts a planned transfer over (cutover = the draining heartbeat's receipt + `drain_remaining_ms` − this, clamped to `mc_media_handler_replacement_retry_budget_seconds`; story 4 MC-F, ADR-0039 §4)
 - **Labels**: `key_custody` (1)
 - **Usage**: read beside MH's `mh_drain_window_seconds` (MH Media): the margin must stay below the drain window minus one heartbeat interval or every planned transfer degrades to an immediate cutover (`timed_out`); env-test 02 (`test_planned_transfer_margin_fits_inside_the_mh_drain_window`) guards it. Env-test cutover ceilings derive from this gauge.
 - **Recorded in**: `webtransport/server.rs::WebTransportServer::new` via `observability/metrics.rs::set_planned_transfer_margin` (the SAME `PlannedTransferTiming` every meeting's cutover reads)
 - **Dashboard**: MC Media Handlers - Planned Transfer Margin (Handler Replacement row)
 ### `mc_media_handler_replacement_min_interval_seconds`
-- **Type**: Gauge (config echo)
+- **Type**: Gauge (config; set once at startup)
 - **Description**: `MC_MH_REPLACEMENT_MIN_INTERVAL_MS` / 1000: the per-meeting minimum interval between replacement attempts and the backoff ladder's first step
 - **Labels**: `key_custody` (1)
 - **Recorded in**: as the retry budget (same call)
 - **Dashboard**: MC Media Handlers - Replacement Pacing and Retry Budget (Handler Replacement row)
 
 ### `mc_media_handler_replacement_backoff_max_seconds`
-- **Type**: Gauge (config echo)
+- **Type**: Gauge (config; set once at startup)
 - **Description**: `MC_MH_REPLACEMENT_BACKOFF_MAX_MS` / 1000: the backoff ladder's cap
 - **Labels**: `key_custody` (1)
 - **Recorded in**: as the retry budget (same call)
 - **Dashboard**: MC Media Handlers - Replacement Pacing and Retry Budget (Handler Replacement row)
 
 ### `mc_media_receive_slot_cap`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The configured maximum receive slots per declaration, per kind (`MC_MAX_AUDIO_RECEIVE_SLOTS` for `audio`, `MC_MAX_VIDEO_RECEIVE_SLOTS` for `video`)
 - **Labels**:
   - `media_kind`: `audio`, `video`; `content_kind`: `main` — BOTH published at boot. **A `media_kind="video", content_kind="main"` reading of 0 is how an operator confirms the R-26 video-off lever applied** (`MC_MAX_VIDEO_RECEIVE_SLOTS=0`; audio's floor is 1)
@@ -1338,7 +1338,7 @@ After a removal leaves a meeting below its hand-off size, the meeting actor asks
 
 ### `mc_media_video_keyframe_min_interval_seconds`
 - **Alerts** (story 3 OBS-B; `docs/observability/alerts.md`): the threshold source for `MHVideoKeyframeStorm` (`min()`), `MHVideoEdgeStuckPending` and `ClientVideoSlotUnfulfilled` (`max()`). Each of those rules cannot evaluate if no MC target is scraped (`MCDown` covers it).
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The minimum keyframe interval MC directs on every video stream (`MC_VIDEO_MIN_KEYFRAME_INTERVAL_MS` / 1000), in seconds (story 3 R-23)
 - **Labels**:
   - `key_custody`: single value `operator`
@@ -1405,14 +1405,14 @@ The user-required metric: at every Dead/Impaired declaration, how many of the cl
 - **Dashboard**: MC Media Handlers - Client-Loss Disagreements (Client-Loss Evidence row)
 
 ### `mc_media_handler_client_loss_disagreement_ratio`
-- **Type**: Gauge (config echo)
+- **Type**: Gauge (config; set once at startup)
 - **Description**: `MC_CLIENT_LOSS_DISAGREEMENT_FRACTION`, in (0, 1] (shipped 0.5): the share of a handler's believed-connected clients that must report loss for a disagreement
 - **Labels**: `key_custody` (1)
 - **Recorded in**: `webtransport/server.rs::WebTransportServer::new` via `observability/metrics.rs::set_client_loss_disagreement` (the SAME `DisagreementThreshold` every meeting's `assess` reads)
 - **Dashboard**: MC Media Handlers - Disagreement Threshold (Client-Loss Evidence row)
 
 ### `mc_media_handler_client_loss_disagreement_min_clients`
-- **Type**: Gauge (config echo)
+- **Type**: Gauge (config; set once at startup)
 - **Description**: `MC_CLIENT_LOSS_DISAGREEMENT_MIN_CLIENTS`, in [1, 1000] (shipped 3): the minimum count of reporting clients for a disagreement
 - **Labels**: `key_custody` (1)
 - **Recorded in**: as `mc_media_handler_client_loss_disagreement_ratio` (same call)
@@ -1463,7 +1463,7 @@ key are never logged, labelled or traced.
 - **Dashboard**: MC Media Handlers - Handler Set Pushes by Reason (Handler Set & Dial Credential row)
 
 ### `mc_media_dial_token_ttl_seconds`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The `media_dial` credential lifetime this pod mints with (`MC_MEDIA_DIAL_TOKEN_TTL_SECONDS`), in seconds
 - **Labels**: `key_custody` (1)
 - **A CONFIG ECHO**, set once at boot from the same `MediaDialTiming` the mint (`exp = iat + TTL`) and the refresh schedule read. Range [60, 900]; env-tests read the live value from here.
@@ -1471,7 +1471,7 @@ key are never logged, labelled or traced.
 - **Dashboard**: MC Media Handlers - Dial Credential TTL / Refresh Interval (Handler Set & Dial Credential row, stat panel)
 
 ### `mc_media_dial_token_refresh_interval_seconds`
-- **Type**: Gauge
+- **Type**: Gauge (config; set once at startup)
 - **Description**: The NOMINAL per-participant refresh interval, TTL/3, in seconds
 - **Labels**: `key_custody` (1)
 - **The one derivation** (`MediaDialTiming::refresh_interval`), shared by the scheduler. Each participant's actual gap is jittered EARLIER by up to a tenth of this (seeded per meeting), never later, so the longest gap between two pushes is TTL/3 < TTL: a held token expires only after about three consecutive dropped pushes.

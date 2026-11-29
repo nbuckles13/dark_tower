@@ -93,6 +93,16 @@ tonic = { workspace = true }
 # `media_dial_public_key` is not exactly 32 bytes). Same crate MC mints with.
 ring = { workspace = true }
 
+# OTLP message structs for building telemetry-proxy payloads
+# (`src/fixtures/client_probe.rs`, `tests/31_gc_telemetry.rs`). Same
+# crate/version GC's telemetry proxy decodes with (root Cargo.toml), so the
+# env-test encodes exactly what the deployed handler accepts. A NORMAL
+# dependency since the marked-probe builders moved into the lib (second
+# consumer: `tests/32_media_metric_hygiene.rs`); a message-struct crate, not a
+# service crate, and env-tests is still never part of a service image's build
+# graph (see the wtransport note above).
+opentelemetry-proto = { workspace = true }
+
 [dev-dependencies]
 # Paused tokio time for the hermetic video-fixture self-tests (`src/fixtures/video`):
 # no wall-clock sleeps anywhere (ADR-0036 §10). Same feature the service crates use.
@@ -116,10 +126,6 @@ chrono = { workspace = true }
 # Already in Cargo.lock (proc-macro dependency of the workspace).
 syn = { version = "3", features = ["full", "visit"] }
 
-# OTLP message structs for building telemetry-proxy payloads (31_gc_telemetry.rs).
-# Same crate/version GC's telemetry proxy decodes with (root Cargo.toml), so the
-# env-test encodes exactly what the deployed handler accepts.
-opentelemetry-proto = { workspace = true }
 
 # Note: env-tests is a test crate containing integration tests.
 # Test code intentionally uses expect/unwrap for cleaner assertions.
