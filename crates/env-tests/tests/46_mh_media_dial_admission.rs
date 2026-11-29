@@ -21,8 +21,8 @@
 //!   `DECLINED` (MC answers `sender_id` 0), receiving no media while a
 //!   still-joined peer DOES receive in the same window;
 //! - a meeting this MH no longer holds: after a POSITIVE per-meeting release
-//!   signal (the wrong-owner `EndMeeting` probe answers OK, not
-//!   FAILED_PRECONDITION, on every holder), ONE dial with a token that was
+//!   signal (the read-only `GetMeetingRegistration` probe answers not
+//!   registered on every holder), ONE dial with a token that was
 //!   admitted earlier in the test closes `DECLINED`.
 //!
 //! Tokens are bearer credentials: no panic or assert message here names one.
@@ -221,7 +221,6 @@ async fn a_left_participant_and_an_unheld_meeting_are_declined() {
         .join(2, "R", &JoinDeclaration::default().receiving(&[1, 2], &[]))
         .await;
     let meeting_id = p.gc.meeting_id.to_string();
-    let owner_mc = p.gc.mc_assignment.mc_id.clone();
     let (sp, sq) = (p.sender_id(), q.sender_id());
 
     // All three dial ONE handler: MC fills a slot only for a sender and a
@@ -337,15 +336,10 @@ async fn a_left_participant_and_an_unheld_meeting_are_declined() {
     for h in &holders {
         let deadline = Instant::now() + RELEASE_BOUND;
         loop {
-            // THE wrong-owner `EndMeeting` probe (`mh_grpc::holding`): it
-            // releases nothing, answers Held while the meeting is registered
-            // and NotHeld once it is not. Its only effects: each poll while
-            // held increments
-            // `mh_media_meeting_teardowns_total{outcome="rejected_ownership"}`
-            // and logs the ownership WARN; nothing alerts on that MH counter
-            // (precedent: 45), and no env-test reads its value (29 checks only
-            // that the series EXISTS, so a rise cannot change its verdict).
-            match mh_grpc::holding(&svc, h, &meeting_id, &owner_mc).await {
+            // THE read-only `GetMeetingRegistration` probe
+            // (`mh_grpc::holding`): Held while the meeting is registered,
+            // NotHeld once it is not, and no effect on MH either way.
+            match mh_grpc::holding(&svc, h, &meeting_id).await {
                 Holding::NotHeld => break,
                 Holding::Held => {
                     assert!(

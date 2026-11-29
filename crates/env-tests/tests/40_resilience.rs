@@ -31,8 +31,8 @@
 //! (operator ruling: a counter is process-wide, so it is not evidence about a
 //! leg's meeting or handler), and none reads a log line: a leg asserts only
 //! what its own clients and probes observe (the handler sets and stream
-//! assignments a participant received, frames, dials, the wrong-owner
-//! `EndMeeting` probe). A meeting that could be handed a leg's
+//! assignments a participant received, frames, dials, the read-only
+//! `GetMeetingRegistration` probe). A meeting that could be handed a leg's
 //! run-owned MH as a replacement is one whose MHs were released behind MC's
 //! back; the suites that do that (the injection suites 26 and 38) prove
 //! their OWN meeting ended before returning (`fixtures::meeting_end`), and the

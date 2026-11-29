@@ -14,10 +14,10 @@
 //! Bounded label values per `docs/observability/metrics/mh-service.md`:
 //!
 //! - `mh_grpc_requests_total`: `method` is one value per RPC on
-//!   `MediaHandlerService` — `register_meeting` and `end_meeting`, the
-//!   `observability::metrics::GrpcMethod` vocabulary, whose source of truth is
-//!   `internal.proto`'s service block. Both are emitted, so this file asserts
-//!   both. `status` ∈ {success, error}.
+//!   `MediaHandlerService` — `register_meeting`, `end_meeting` and
+//!   `get_meeting_registration`, the `observability::metrics::GrpcMethod`
+//!   vocabulary, whose source of truth is `internal.proto`'s service block.
+//!   All are emitted, so this file asserts each. `status` ∈ {success, error}.
 //! - `mh_errors_total`: `operation` is a stable identifier from the call site
 //!   (e.g. `register_meeting`, `mc_notify`), `error_type` is from
 //!   `MhError`-variant naming, `status_code` is the HTTP/gRPC status int.
@@ -53,8 +53,8 @@ fn record_grpc_request_emits_separate_series_per_status() {
         .assert_delta(0);
 }
 
-/// The two `method` label VALUES are asserted explicitly, each recorded under
-/// its own label and neither under the other's.
+/// The `method` label VALUES are asserted explicitly, each recorded under
+/// its own label and none under another's.
 ///
 /// The cross-check is the load-bearing half: a recorder that counted a
 /// teardown as `register_meeting` would forge the R-26 `RegisterMeeting`
@@ -82,6 +82,21 @@ fn record_grpc_request_emits_both_bounded_method_values_and_never_crosses_them()
     snap.counter("mh_grpc_requests_total")
         .with_labels(&[("method", "end_meeting"), ("status", "success")])
         .assert_delta(0);
+
+    // The read is its own value: never a teardown, never a receipt.
+    let snap = MetricAssertion::snapshot();
+    record_grpc_request(GrpcMethod::GetMeetingRegistration, "success");
+    record_grpc_request(GrpcMethod::GetMeetingRegistration, "error");
+    for status in ["success", "error"] {
+        snap.counter("mh_grpc_requests_total")
+            .with_labels(&[("method", "get_meeting_registration"), ("status", status)])
+            .assert_delta(1);
+        for other in ["register_meeting", "end_meeting"] {
+            snap.counter("mh_grpc_requests_total")
+                .with_labels(&[("method", other), ("status", status)])
+                .assert_delta(0);
+        }
+    }
 
     // The three values retired by the 2026-09-01 `internal.proto` reshape can
     // never be emitted again — the proto's tombstone block forbids resurrecting

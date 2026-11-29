@@ -30,7 +30,8 @@ use proto_gen::dark_tower::internal::v1::media_handler_service_server::{
     MediaHandlerService, MediaHandlerServiceServer,
 };
 use proto_gen::dark_tower::internal::v1::{
-    EndMeetingRequest, EndMeetingResponse, RegisterMeetingRequest, RegisterMeetingResponse,
+    EndMeetingRequest, EndMeetingResponse, GetMeetingRegistrationRequest,
+    GetMeetingRegistrationResponse, RegisterMeetingRequest, RegisterMeetingResponse,
     SourceStreamEcho,
 };
 use proto_gen::dark_tower::signaling::v1::TransportMode;
@@ -495,6 +496,18 @@ impl MediaHandlerService for MediaHandlerStub {
             return Err(Status::new(code, "stub-configured EndMeeting status"));
         }
         Ok(Response::new(EndMeetingResponse { acknowledged: true }))
+    }
+
+    /// MC never calls this read (its only caller is the Layer 7 suite, against
+    /// a real MH), so the stub does not model it: a call here is a test fault
+    /// and is answered `UNIMPLEMENTED`, never a made-up registration state.
+    async fn get_meeting_registration(
+        &self,
+        _request: Request<GetMeetingRegistrationRequest>,
+    ) -> Result<Response<GetMeetingRegistrationResponse>, Status> {
+        Err(Status::unimplemented(
+            "MediaHandlerStub does not model GetMeetingRegistration; MC never calls it",
+        ))
     }
 }
 

@@ -496,6 +496,14 @@ for field in heartbeatIntervalMs mediaDialPublicKey; do
 done
 assert_message_field "${INT}" EndMeetingRequest cause
 
+# The read-only registration query on MediaHandlerService. Presence only;
+# `getMeetingRegistration: {` is the service descriptor's method entry.
+assert_generated "${INT}" "getMeetingRegistration: {"
+assert_exported "${INT}" GetMeetingRegistrationRequest
+assert_exported "${INT}" GetMeetingRegistrationResponse
+assert_message_field "${INT}" GetMeetingRegistrationRequest meetingId
+assert_message_field "${INT}" GetMeetingRegistrationResponse registered
+
 # Story 4 P2 (ADR-0039 §4, §5, §7) — the signalling handler set, refs, dial
 # token and close codes. Presence; the superseded surfaces' absence is the
 # story 4 P3 block below.

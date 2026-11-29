@@ -14,12 +14,11 @@
 //!   positive arm. So an unchanged set after N + interval means every holder's
 //!   heartbeats for this meeting were accepted by MC throughout. No heartbeat
 //!   counter is read: it is process-wide, and it moves for any meeting.
-//! - STILL HELD, per entity, after that window: a wrong-owner `EndMeeting` for
-//!   THIS meeting id (`mh_grpc::holding`; cause `MEETING_ENDED`, so the cause
-//!   check passes and the ownership check is what answers) is refused exactly
-//!   `FAILED_PRECONDITION` by every holder — an unknown meeting would be
-//!   acknowledged instead. MC answered OWNED and MH released nothing: that
-//!   answer for THIS meeting id is the whole "no release" proof.
+//! - STILL HELD, per entity, after that window: every holder answers
+//!   `registered` to a read-only `GetMeetingRegistration` for THIS meeting id
+//!   (`mh_grpc::holding`) — a released meeting would answer not registered.
+//!   MC answered OWNED and MH released nothing: that answer for THIS meeting
+//!   id is the whole "no release" proof.
 //!
 //! The zombie leg (a declared-dead handler answered RELEASED) belongs to MC-B2.
 //!
@@ -89,15 +88,15 @@ async fn every_holder_heartbeats_the_real_mc_and_keeps_the_owned_meeting() {
         holder_pods.len()
     );
 
-    // (2) Still held after that window: per entity, by the ownership check's
-    // answer for THIS meeting id.
+    // (2) Still held after that window: per entity, by MH's own answer for
+    // THIS meeting id.
     let token = mh_grpc::mc_service_token(&cluster.ac_base_url).await;
     for h in &holders {
         assert_eq!(
-            mh_grpc::holding(&token, h, &meeting_id, &owner_mc).await,
+            mh_grpc::holding(&token, h, &meeting_id).await,
             Holding::Held,
-            "HELD on {}: FAILED_PRECONDITION means the meeting is still registered (an unknown \
-             meeting is acknowledged); a released meeting would answer OK",
+            "HELD on {}: the meeting must still be registered after the heartbeat window; a \
+             released meeting answers not registered",
             h.name
         );
     }

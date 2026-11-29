@@ -53,6 +53,20 @@ pub fn mint_wrong_service_type_token(keypair: &TestKeypair, service_type: &str) 
     keypair.sign_token(&claims)
 }
 
+/// Mint a correctly-signed MC-typed service token WITHOUT `service.write.mh`
+/// (it holds `scope` instead) — used to probe Layer 1.
+pub fn mint_wrong_scope_mc_token(keypair: &TestKeypair, scope: &str) -> String {
+    let now = Utc::now().timestamp();
+    let claims = ServiceClaims::new(
+        "mc-service-test".to_string(),
+        now + 3600,
+        now,
+        scope.to_string(),
+        Some(MC_SERVICE_TYPE.to_string()),
+    );
+    keypair.sign_token(&claims)
+}
+
 /// Mint a service token with no `service_type` claim (hits the `unwrap_or("unknown")`
 /// fail-closed branch in Layer 2).
 pub fn mint_no_service_type_token(keypair: &TestKeypair) -> String {

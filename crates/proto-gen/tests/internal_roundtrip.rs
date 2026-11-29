@@ -96,8 +96,9 @@
 use proto_gen::dark_tower::internal::v1::{
     AcquireMediaHandlerRequest, AcquireMediaHandlerResponse, ApplyRefusal,
     AssignMeetingWithMhRequest, CandidateSource, DisconnectReason, EgressStream, EndMeetingRequest,
-    EndMeetingResponse, HeartbeatVerdict, MeetingHeartbeatRequest, MeetingHeartbeatResponse,
-    MhAssignment, NotifyMeetingEndedOutcome, NotifyMeetingEndedRequest, NotifyMeetingEndedResponse,
+    EndMeetingResponse, GetMeetingRegistrationRequest, GetMeetingRegistrationResponse,
+    HeartbeatVerdict, MeetingHeartbeatRequest, MeetingHeartbeatResponse, MhAssignment,
+    NotifyMeetingEndedOutcome, NotifyMeetingEndedRequest, NotifyMeetingEndedResponse,
     NotifyParticipantConnectedRequest, NotifyParticipantConnectedResponse,
     NotifyParticipantDisconnectedRequest, RegisterMcResponse, RegisterMeetingRequest,
     RegisterMeetingResponse, ReleaseCause, SelectionRules, ServingState, SourceDisposition,
@@ -472,6 +473,22 @@ fn default_end_meeting_response_is_not_an_acknowledgement() {
         EndMeetingResponse { acknowledged: true }.encode_to_vec(),
         Vec::<u8>::new()
     );
+}
+
+/// Why a handler that cannot answer `GetMeetingRegistration` returns a gRPC
+/// error status: the default-decoded response IS `registered: false`, which is
+/// also the legitimate "not registered" answer, so an empty reply must never
+/// stand in for a failure.
+#[test]
+fn get_meeting_registration_roundtrips_and_defaults_to_not_registered() {
+    let out = roundtrip(&GetMeetingRegistrationRequest {
+        meeting_id: "meeting-1".to_string(),
+    });
+    assert_eq!(out.meeting_id, "meeting-1");
+
+    let empty = GetMeetingRegistrationResponse::decode(&[][..]).expect("empty decodes");
+    assert!(!empty.registered);
+    assert!(roundtrip(&GetMeetingRegistrationResponse { registered: true }).registered);
 }
 
 // ---------------------------------------------------------------------------

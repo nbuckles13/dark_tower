@@ -1,6 +1,7 @@
 //! Direct `MediaHandlerService` access for env-tests — authenticate as the
-//! Kind meeting-controller and call `RegisterMeeting` / `EndMeeting` on ONE MH
-//! pod through a per-test gRPC port-forward this fixture owns ([`handlers`]).
+//! Kind meeting-controller and call `RegisterMeeting` / `EndMeeting` /
+//! `GetMeetingRegistration` on ONE MH pod through a per-test gRPC port-forward
+//! this fixture owns ([`handlers`]).
 //!
 //! # Discovery and the forward (story 4 T-0, ADR-0039 §7)
 //!
@@ -79,7 +80,7 @@ use crate::fixtures::AuthClient;
 use crate::NAMESPACE;
 use proto_gen::dark_tower::internal::v1::media_handler_service_client::MediaHandlerServiceClient;
 use proto_gen::dark_tower::internal::v1::{
-    EndMeetingRequest, RegisterMeetingRequest, ReleaseCause,
+    EndMeetingRequest, GetMeetingRegistrationRequest, RegisterMeetingRequest, ReleaseCause,
 };
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, Endpoint};
@@ -508,48 +509,30 @@ pub async fn try_connect(handler: &Handler) -> Result<MediaHandlerServiceClient<
 /// What one handler answers about one meeting ([`holding`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Holding {
-    /// The meeting is registered there (for another MC than the probe's).
+    /// The meeting is registered there.
     Held,
     /// The handler holds no such meeting.
     NotHeld,
 }
 
-/// The `mc_id` [`holding`] probes with for a meeting owned by `owner_mc`: an
-/// id that is never the owner's, so the probe can never release anything.
-#[must_use]
-pub fn not_the_owner(owner_mc: &str) -> String {
-    format!("{owner_mc}-not-the-owner")
-}
-
-/// THE per-meeting "does this handler hold this meeting?" probe: an
-/// `EndMeeting` for `meeting_id` from [`not_the_owner`] with cause
-/// `MEETING_ENDED` (so the cause check passes and the ownership check is what
-/// answers). MH refuses it `FAILED_PRECONDITION` while the meeting is
-/// registered — releasing nothing — and acknowledges it as a no-op when it
-/// holds no such meeting (`crates/mh-service/src/session/mod.rs`,
-/// `handle_end_meeting`). Evidence about THIS meeting on THIS handler; no
-/// gauge or counter is read. Hoisted from `tests/45_mh_meeting_heartbeat.rs`
-/// when the zombie leg (`tests/40_resilience_handler_loss.rs`) became its
-/// second consumer.
+/// THE per-meeting "does this handler hold this meeting?" probe: MH's
+/// read-only `GetMeetingRegistration` for `meeting_id`. MH answers from the
+/// same registration record its `EndMeeting` ownership check reads
+/// (`crates/mh-service/src/grpc/mh_service.rs`, `get_meeting_registration`)
+/// and changes nothing: it releases nothing, rebinds nothing, records no
+/// teardown outcome and logs no refusal. "Not registered" is an ordinary
+/// answer, not an error; a handler that cannot answer returns an error status,
+/// which fails the probe rather than reading as [`Holding::NotHeld`].
 ///
-/// # Side effect on MH (known, and read by nothing)
-///
-/// The probe is a real `EndMeeting`, so MH accounts for it as one. Each call
-/// increments `mh_media_meeting_teardowns_total` — `rejected_ownership` while
-/// the meeting is held, `unknown_meeting` once it is not — and, while held,
-/// logs MH's WARN "Refusing EndMeeting from an MC that did not register this
-/// meeting". Through [`crate::fixtures::meeting_end::EndProbe`] that is once
-/// per serving MH per poll, for every meeting end in the suite. Nothing in
-/// either suite (env-tests or the browser specs) reads that counter or that
-/// line, so no assertion is skewed, but an operator reading a Kind cluster's
-/// dashboards or MH logs after a run sees refusals no MC caused. A read-only
-/// "is this meeting registered" RPC would remove the side effect; adding one
-/// is a contract change pending the user's ruling.
+/// Evidence about THIS meeting on THIS handler; no gauge or counter is read.
+/// The only trace on MH is the request count every RPC leaves
+/// (`mh_grpc_requests_total{method="get_meeting_registration"}`), which
+/// nothing in either suite reads.
 ///
 /// # Panics
-/// Any other status, or an un-acknowledged OK (the token is never printed).
-pub async fn holding(token: &str, handler: &Handler, meeting_id: &str, owner_mc: &str) -> Holding {
-    try_holding(token, handler, meeting_id, owner_mc)
+/// Any error status (the token is never printed).
+pub async fn holding(token: &str, handler: &Handler, meeting_id: &str) -> Holding {
+    try_holding(token, handler, meeting_id)
         .await
         .unwrap_or_else(|e| panic!("{e}"))
 }
@@ -557,39 +540,35 @@ pub async fn holding(token: &str, handler: &Handler, meeting_id: &str, owner_mc:
 /// [`holding`] for a caller that must clean up before it fails.
 ///
 /// # Errors
-/// PRECONDITION from [`try_connect`]; any status but `FAILED_PRECONDITION`;
-/// an un-acknowledged OK (the token is never printed).
+/// PRECONDITION from [`try_connect`]; any error status (the token is never
+/// printed).
 pub async fn try_holding(
     token: &str,
     handler: &Handler,
     meeting_id: &str,
-    owner_mc: &str,
 ) -> Result<Holding, String> {
     let answer = try_connect(handler)
         .await?
-        .end_meeting(authed(
+        .get_meeting_registration(authed(
             token,
-            EndMeetingRequest {
+            GetMeetingRegistrationRequest {
                 meeting_id: meeting_id.to_string(),
-                mc_id: not_the_owner(owner_mc),
-                cause: ReleaseCause::MeetingEnded as i32,
             },
         ))
-        .await;
-    match answer {
-        Err(status) if status.code() == tonic::Code::FailedPrecondition => Ok(Holding::Held),
-        Ok(ack) if ack.get_ref().acknowledged => Ok(Holding::NotHeld),
-        Ok(_) => Err(format!(
-            "HOLDING probe on {}: an OK EndMeeting must be acknowledged",
-            handler.name
-        )),
-        Err(status) => Err(format!(
-            "HOLDING probe on {}: a wrong-owner EndMeeting answers FAILED_PRECONDITION (held) or \
-             OK (not held), got {:?}",
-            handler.name,
-            status.code()
-        )),
-    }
+        .await
+        .map_err(|status| {
+            format!(
+                "HOLDING probe on {}: GetMeetingRegistration answers OK for held and not held \
+                 alike, got {:?}",
+                handler.name,
+                status.code()
+            )
+        })?;
+    Ok(if answer.get_ref().registered {
+        Holding::Held
+    } else {
+        Holding::NotHeld
+    })
 }
 
 /// An MC gRPC endpoint that never ANSWERS. Syntactically valid so it passes

@@ -14,7 +14,8 @@
 //! Kept: one proof per outcome class (success, UNAUTHENTICATED,
 //! PERMISSION_DENIED) plus two security-critical attack vectors and two
 //! non-negotiable Layer 2 routing cases, and the same gate on the `EndMeeting`
-//! path (story 2 R-20), which inherits it through the service's path prefix.
+//! path (story 2 R-20) and the `GetMeetingRegistration` path, which inherit it
+//! through the service's path prefix.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -28,7 +29,7 @@ use common::observability::testing::MetricAssertion;
 use mh_service::session::SessionManagerHandle;
 use proto_gen::dark_tower::internal::v1::media_handler_service_client::MediaHandlerServiceClient;
 use proto_gen::dark_tower::internal::v1::{
-    EndMeetingRequest, RegisterMeetingRequest, ReleaseCause,
+    EndMeetingRequest, GetMeetingRegistrationRequest, RegisterMeetingRequest, ReleaseCause,
 };
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, Endpoint};
@@ -38,8 +39,8 @@ use test_common::grpc_rig::GrpcRig;
 use test_common::jwks_rig::JwksRig;
 use test_common::tokens::{
     craft_alg_none_token, craft_hs256_key_confusion_token, mint_expired_mc_token,
-    mint_no_service_type_token, mint_valid_mc_token, mint_wrong_service_type_token, MC_SCOPE,
-    MC_SERVICE_TYPE,
+    mint_no_service_type_token, mint_valid_mc_token, mint_wrong_scope_mc_token,
+    mint_wrong_service_type_token, MC_SCOPE, MC_SERVICE_TYPE,
 };
 use test_common::TestKeypair;
 
@@ -411,4 +412,103 @@ async fn end_meeting_path_inherits_both_auth_layers() {
         acked.acknowledged,
         "an unknown meeting is an acknowledged no-op once past the gate"
     );
+}
+
+// ---------------------------------------------------------------------------
+// GetMeetingRegistration inherits the gate
+// ---------------------------------------------------------------------------
+
+fn registration_query_with_bearer(
+    meeting_id: &str,
+    token: Option<&str>,
+) -> Request<GetMeetingRegistrationRequest> {
+    let mut request = Request::new(GetMeetingRegistrationRequest {
+        meeting_id: meeting_id.to_string(),
+    });
+    if let Some(t) = token {
+        let value: MetadataValue<_> = format!("Bearer {t}")
+            .parse()
+            .expect("authorization header parses");
+        request.metadata_mut().insert("authorization", value);
+    }
+    request
+}
+
+/// The read sits under the same `MediaHandlerService` path prefix, so it gets
+/// BOTH layers with no auth code of its own, refused exactly as its
+/// neighbours are: no bearer and a token without `service.write.mh` are
+/// UNAUTHENTICATED, a non-MC caller (and one with no `service_type`) is
+/// PERMISSION_DENIED, and only a valid MC token gets an answer.
+///
+/// Asked about a meeting that IS registered, so a refusal that leaked the
+/// answer would be visible: every refusal is an error status, never
+/// `registered: true`.
+#[tokio::test]
+async fn get_meeting_registration_path_inherits_both_auth_layers() {
+    let rig = AuthRig::start().await;
+    let mut client = connect_client(&rig.grpc).await;
+    let mc_token = mint_valid_mc_token(&rig.jwks.keypair);
+    client
+        .register_meeting(req_with_bearer(Some(&mc_token)))
+        .await
+        .expect("setup registration");
+    let held = "meeting-auth-test";
+
+    let err = client
+        .get_meeting_registration(registration_query_with_bearer(held, None))
+        .await
+        .expect_err("missing bearer must be rejected at the layer");
+    assert_eq!(err.code(), Code::Unauthenticated);
+
+    let snap = MetricAssertion::snapshot();
+    let unscoped = mint_wrong_scope_mc_token(&rig.jwks.keypair, "service.write.gc");
+    let err = client
+        .get_meeting_registration(registration_query_with_bearer(held, Some(&unscoped)))
+        .await
+        .expect_err("a token without service.write.mh must not reach the read");
+    assert_eq!(err.code(), Code::Unauthenticated);
+    snap.counter("mh_jwt_validations_total")
+        .with_labels(&[
+            ("result", "failure"),
+            ("token_type", "service"),
+            ("failure_reason", "scope_mismatch"),
+        ])
+        .assert_delta(1);
+
+    let gc_token = mint_wrong_service_type_token(&rig.jwks.keypair, "global-controller");
+    let err = client
+        .get_meeting_registration(registration_query_with_bearer(held, Some(&gc_token)))
+        .await
+        .expect_err("a GC-typed token must not reach the read");
+    assert_eq!(err.code(), Code::PermissionDenied);
+
+    let untyped = mint_no_service_type_token(&rig.jwks.keypair);
+    let err = client
+        .get_meeting_registration(registration_query_with_bearer(held, Some(&untyped)))
+        .await
+        .expect_err("a token without service_type must fail closed");
+    assert_eq!(err.code(), Code::PermissionDenied);
+
+    // No refused call reached the handler: it counted no request.
+    for status in ["success", "error"] {
+        snap.counter("mh_grpc_requests_total")
+            .with_labels(&[("method", "get_meeting_registration"), ("status", status)])
+            .assert_delta(0);
+    }
+
+    let answer = client
+        .get_meeting_registration(registration_query_with_bearer(held, Some(&mc_token)))
+        .await
+        .expect("a valid MC token reaches the handler")
+        .into_inner();
+    assert!(answer.registered, "the meeting registered above is held");
+    let answer = client
+        .get_meeting_registration(registration_query_with_bearer(
+            "meeting-never-registered",
+            Some(&mc_token),
+        ))
+        .await
+        .expect("not registered is an answer, not an error")
+        .into_inner();
+    assert!(!answer.registered);
 }

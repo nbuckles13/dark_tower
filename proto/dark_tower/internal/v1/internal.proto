@@ -569,9 +569,21 @@ message ComprehensiveHeartbeatRequest {
 // the `end_meeting` value is emitted, zero-initialised and PRESENT AT 0 from
 // process start -- so a FLAT-ZERO count, never an absent series, is what "no
 // MC is ending meetings on this handler" looks like.
+//
+// `GetMeetingRegistration` IS A READ, NOT A THIRD CONTROL RPC. It answers one
+// question about one meeting on this handler and changes nothing (see
+// `GetMeetingRegistrationRequest`). It carries no forwarding policy and
+// releases nothing, so neither rule above is bent by it. Its `method` label
+// value is `get_meeting_registration`, present at 0 like the other two.
 service MediaHandlerService {
   rpc RegisterMeeting(RegisterMeetingRequest) returns (RegisterMeetingResponse);
   rpc EndMeeting(EndMeetingRequest) returns (EndMeetingResponse);
+  // Does this handler currently hold a registration for the meeting?
+  // Read-only: NO side effect on the registration (nothing is created,
+  // rebound, refreshed or released, and no teardown is counted). "Not
+  // registered" is a NORMAL ANSWER (`registered: false`), never an error
+  // status.
+  rpc GetMeetingRegistration(GetMeetingRegistrationRequest) returns (GetMeetingRegistrationResponse);
 }
 
 // Request to register a meeting with a media handler (MC->MH).
@@ -1106,6 +1118,45 @@ message EndMeetingRequest {
 // indistinguishable from an empty reply.
 message EndMeetingResponse {
   bool acknowledged = 1;
+}
+
+// Request for `GetMeetingRegistration`: is `meeting_id` registered on THIS
+// handler right now?
+//
+// READ-ONLY. MH consults the same registration record `EndMeeting`'s ownership
+// decision reads and mutates nothing: no registration is created, rebound or
+// released, the owner-silence clock is not reset (asking is not the owner
+// communicating), and no `mh_media_meeting_teardowns_total` sample is
+// recorded. It is counted only as a received request
+// (`mh_grpc_requests_total{method="get_meeting_registration"}`).
+//
+// DELIBERATELY NO `mc_id`: the answer is about the HANDLER's state, not about
+// who owns the meeting, and the response does not disclose the owner. A caller
+// that needs to release a meeting still has to name the registering `mc_id` on
+// `EndMeeting`.
+//
+// The answer is a point-in-time read: a `RegisterMeeting` or `EndMeeting`
+// racing it may land either side. It is not a lease and reserves nothing.
+//
+// Channel authenticity is MhAuthLayer's existing two-layer gate, inherited
+// unchanged with every method on this service (see `EndMeetingRequest`). The
+// meeting-existence oracle recorded there as accepted is the same one this
+// method answers directly, to the same `service.write.mh` holders.
+//
+// OBSERVABILITY: `meeting_id` is never a metric label.
+message GetMeetingRegistrationRequest {
+  string meeting_id = 1;
+}
+
+// Response to `GetMeetingRegistration`.
+//
+// `registered: false` is the normal answer for a meeting this handler never
+// held or has released; it is not a failure. A handler that CANNOT answer
+// (its session state is unavailable or did not answer in time) returns a gRPC
+// error status, never `false`: the decoded default must not be mistaken for
+// "not registered" by a caller proving a meeting ended.
+message GetMeetingRegistrationResponse {
+  bool registered = 1;
 }
 
 // Meeting controller service (Global Controller -> Meeting Controller)

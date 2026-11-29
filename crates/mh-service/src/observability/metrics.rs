@@ -221,16 +221,18 @@ pub fn record_token_refresh_metrics(event: &common::token_manager::TokenRefreshE
 /// `MediaHandlerService`.
 ///
 /// **The method set is `internal.proto`'s `MediaHandlerService` service block,
-/// which is the source of truth: `RegisterMeeting` and `EndMeeting`.** This
-/// enum is its compile-checked local binding, and it is the label vocabulary's
-/// only home (`docs/observability/label-taxonomy.md`). Both values are emitted
-/// and both are zero-initialised with both statuses, so each of the four
-/// series is present from process start.
+/// which is the source of truth: `RegisterMeeting`, `EndMeeting` and
+/// `GetMeetingRegistration`.** This enum is its compile-checked local binding,
+/// and it is the label vocabulary's only home
+/// (`docs/observability/label-taxonomy.md`). Every value is emitted and
+/// zero-initialised with both statuses, so each of the six series is present
+/// from process start.
 ///
 /// ADR-0036 §8: FORWARDING POLICY gains fields, never sibling RPCs, so a new
 /// forwarding knob never lands here. Meeting lifecycle teardown is a distinct
-/// concern with its own RPC (story 2 R-20), which is why the set has two
-/// members. A third RPC on the service is a compile error at
+/// concern with its own RPC (story 2 R-20), and `GetMeetingRegistration` is a
+/// read that changes nothing, which is why the set has three members. Another
+/// RPC on the service is a compile error at
 /// [`GrpcMethod::as_label`] and at the written-out length of
 /// [`GrpcMethod::ALL`], which is the catalogued cardinality. The `register`,
 /// `route_media` and `stream_telemetry` values retired with the 2026-09-01
@@ -247,12 +249,19 @@ pub enum GrpcMethod {
     RegisterMeeting,
     /// `MediaHandlerService.EndMeeting` — meeting teardown (story 2 R-20).
     EndMeeting,
+    /// `MediaHandlerService.GetMeetingRegistration` — the read-only "is this
+    /// meeting registered here" query.
+    GetMeetingRegistration,
 }
 
 impl GrpcMethod {
     /// Every value, in `internal.proto` service-block order. The one
     /// hand-maintained list — same reasoning as [`PolicyApplyOutcome::ALL`].
-    pub const ALL: [Self; 2] = [Self::RegisterMeeting, Self::EndMeeting];
+    pub const ALL: [Self; 3] = [
+        Self::RegisterMeeting,
+        Self::EndMeeting,
+        Self::GetMeetingRegistration,
+    ];
 
     /// The wire label value.
     #[must_use]
@@ -260,6 +269,7 @@ impl GrpcMethod {
         match self {
             Self::RegisterMeeting => "register_meeting",
             Self::EndMeeting => "end_meeting",
+            Self::GetMeetingRegistration => "get_meeting_registration",
         }
     }
 }
@@ -267,10 +277,10 @@ impl GrpcMethod {
 /// Record an incoming gRPC request from MC.
 ///
 /// Metric: `mh_grpc_requests_total`
-/// Labels: `method` (the two [`GrpcMethod`] values — `internal.proto`'s
+/// Labels: `method` (the three [`GrpcMethod`] values — `internal.proto`'s
 ///   service block is the source of truth for the set), `status`
 ///   (success | error)
-/// Cardinality: 4 = 2 methods x 2 statuses
+/// Cardinality: 6 = 3 methods x 2 statuses
 pub fn record_grpc_request(method: GrpcMethod, status: &str) {
     counter!(
         "mh_grpc_requests_total",
@@ -2907,7 +2917,7 @@ pub fn zero_initialize_counters() {
         counter!("mh_gc_registration_total", "status" => *s).increment(0);
         counter!("mh_gc_heartbeats_total", "status" => *s).increment(0);
         counter!("mh_token_refresh_total", "status" => *s).increment(0);
-        // Both methods x both statuses: an absent `end_meeting` series would
+        // Every method x both statuses: an absent `end_meeting` series would
         // make "no MC is ending meetings here" indistinguishable from a scrape
         // fault; present-at-zero makes it a flat zero instead.
         for m in GrpcMethod::ALL {
@@ -3260,21 +3270,28 @@ mod tests {
 
     #[test]
     fn test_record_grpc_request() {
-        // Every combination this recorder can emit: 2 methods x 2 statuses.
+        // Every combination this recorder can emit: 3 methods x 2 statuses.
         for method in GrpcMethod::ALL {
             record_grpc_request(method, "success");
             record_grpc_request(method, "error");
         }
     }
 
-    /// The method vocabulary is exactly `internal.proto`'s two RPCs, with
+    /// The method vocabulary is exactly `internal.proto`'s three RPCs, with
     /// distinct labels. Written against the source of truth's names so that
     /// dropping `end_meeting` from `ALL` (the partial-restoration failure)
     /// fails here rather than silently leaving the teardown RPC uncounted.
     #[test]
-    fn grpc_method_vocabulary_is_the_two_media_handler_service_rpcs() {
+    fn grpc_method_vocabulary_is_the_media_handler_service_rpcs() {
         let labels: Vec<&str> = GrpcMethod::ALL.iter().map(|m| m.as_label()).collect();
-        assert_eq!(labels, ["register_meeting", "end_meeting"]);
+        assert_eq!(
+            labels,
+            [
+                "register_meeting",
+                "end_meeting",
+                "get_meeting_registration"
+            ]
+        );
     }
 
     #[test]
@@ -3479,8 +3496,8 @@ mod tests {
             record_gc_heartbeat(status);
         }
 
-        // The `method` label is bounded by `GrpcMethod::ALL` (the two
-        // `MediaHandlerService` RPCs), so cardinality is 2 methods x 2 statuses.
+        // The `method` label is bounded by `GrpcMethod::ALL` (the three
+        // `MediaHandlerService` RPCs), so cardinality is 3 methods x 2 statuses.
         for method in GrpcMethod::ALL {
             for status in &valid_statuses {
                 record_grpc_request(method, status);

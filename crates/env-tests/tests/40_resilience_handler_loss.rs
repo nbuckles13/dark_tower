@@ -50,8 +50,9 @@ use env_tests::fixtures::resilience_legs::*;
 //
 // EVIDENCE. Only what the leg's own clients and probes observe: each
 // participant's own MediaHandlerSet history and StreamAssignments, frames on a
-// named transport, a dial with the token it was handed, and the wrong-owner
-// `EndMeeting` probe about the test's own meeting (`mh_grpc::holding`). No log
+// named transport, a dial with the token it was handed, and the read-only
+// `GetMeetingRegistration` probe about the test's own meeting
+// (`mh_grpc::holding`). No log
 // line is read and NO Prometheus counter is waited on or asserted on; the only
 // metric reads are config-published gauges (N, the retry budget, MH's
 // owner-silence timeout).
@@ -247,9 +248,9 @@ async fn crash_leg(pool: Arc<MhPool>, prom_url: &str) {
 /// verdict, not MH's own.
 ///
 /// HELD / NOT HELD is asked of the owned MH about the meeting itself: a
-/// wrong-owner `EndMeeting` (`mh_grpc::holding`) is refused while MH holds
-/// the meeting (before the freeze) and acknowledged as a no-op once it does
-/// not (after the release). It is asked AGAIN at the end of the leg, of every
+/// read-only `GetMeetingRegistration` (`mh_grpc::holding`) answers registered
+/// while MH holds the meeting (before the freeze) and not registered once it
+/// does not (after the release). It is asked AGAIN at the end of the leg, of every
 /// serving MH (`meeting_end`): a stale RegisterMeeting buffered across the
 /// freeze re-creating the meeting would answer held there.
 ///
@@ -326,7 +327,6 @@ async fn zombie_leg(pool: Arc<MhPool>, prom_url: &str) {
         slot.slot, meeting.attempts
     );
     let meeting_id = z.gc.meeting_id;
-    let owner_mc = z.gc.mc_assignment.mc_id.clone();
     // HELD, per entity: the owned MH answers for THIS meeting id. Z's set
     // names it with a dial token, and MC registers a meeting on a handler
     // before it mints a token for it, so the answer is immediate. The forward
@@ -338,14 +338,10 @@ async fn zombie_leg(pool: Arc<MhPool>, prom_url: &str) {
         .find(|h| h.name == owned_pod)
         .unwrap_or_else(|| panic!("ZOMBIE PRECONDITION: no live MH pod named {owned_pod}"));
     let held = |when: &'static str| {
-        let (token, id, mc) = (
-            probe_token.clone(),
-            meeting_id.to_string(),
-            owner_mc.clone(),
-        );
+        let (token, id) = (probe_token.clone(), meeting_id.to_string());
         let handler = &owned_handler;
         async move {
-            let answer = mh_grpc::holding(&token, handler, &id, &mc).await;
+            let answer = mh_grpc::holding(&token, handler, &id).await;
             eprintln!("40/zombie: {when}: the owned MH answers {answer:?} for the meeting");
             answer
         }

@@ -18,20 +18,13 @@
 //!
 //! # The proof, per meeting
 //!
-//! The probe is the wrong-owner `EndMeeting` ([`mh_grpc::holding`]): an MH
-//! refuses it `FAILED_PRECONDITION` while it holds the meeting and
-//! acknowledges it as a no-op when it does not, releasing nothing either way.
+//! The probe is MH's read-only `GetMeetingRegistration`
+//! ([`mh_grpc::holding`]): an MH answers `registered` while it holds the
+//! meeting and not once it does not, changing nothing either way — no
+//! teardown is counted and nothing is logged as a refusal.
 //! It is asked of EVERY serving MH pod ([`EndProbe::open`]), which is a
 //! superset of "every handler the meeting used": a replacement MC acquired
 //! after the participants last read a handler set is asked too.
-//!
-//! "Releasing nothing" is not "leaving no trace": MH counts each ask in
-//! `mh_media_meeting_teardowns_total` (`rejected_ownership` while held,
-//! `unknown_meeting` after) and logs its refusal WARN while held — once per
-//! serving MH per poll, for every meeting end in the suite. Nothing in either
-//! suite reads those; a read-only "is this meeting registered" RPC would
-//! remove the side effect (pending the user's ruling; [`mh_grpc::holding`]
-//! §Side effect).
 //!
 //! 1. **Positive control, before the leave** ([`EndProbe::witness`]) — at
 //!    least one serving MH HOLDS the meeting whenever a participant's current
@@ -96,7 +89,6 @@ const POLL: Duration = Duration::from_millis(500);
 #[derive(Clone, Debug)]
 pub struct Witness {
     meeting_id: String,
-    owner_mc: String,
     /// The serving MH pods that held the meeting at the witness.
     held_before: Vec<String>,
 }
@@ -105,9 +97,8 @@ pub struct Witness {
 /// pod, MC's service credential, and the failure ceiling. Open it AFTER the
 /// last pod change of the scenario (a forward dies with its pod).
 ///
-/// Not free of side effects on MH: every ask is a wrong-owner `EndMeeting`
-/// that MH counts and (while it holds the meeting) logs — see
-/// [`mh_grpc::holding`] §Side effect. Nothing in either suite reads those.
+/// Read-only on MH: every ask is a `GetMeetingRegistration`
+/// ([`mh_grpc::holding`]).
 pub struct EndProbe {
     token: String,
     handlers: Vec<Handler>,
@@ -154,18 +145,12 @@ impl EndProbe {
         }
     }
 
-    /// The serving MH pods that hold `meeting_id` right now.
-    ///
-    /// SIDE EFFECT, read by nothing: each ask is a wrong-owner `EndMeeting`,
-    /// which MH counts in `mh_media_meeting_teardowns_total`
-    /// (`rejected_ownership` while held, `unknown_meeting` after) and, while
-    /// held, logs as a refusal WARN — once per serving MH per poll, for
-    /// every meeting end in the suite ([`mh_grpc::holding`] §Side effect; a
-    /// read-only RPC would remove it, pending the user's ruling).
-    async fn holders(&self, meeting_id: &str, owner_mc: &str) -> Result<Vec<String>, String> {
+    /// The serving MH pods that hold `meeting_id` right now (a read-only ask
+    /// of each: [`mh_grpc::holding`]).
+    async fn holders(&self, meeting_id: &str) -> Result<Vec<String>, String> {
         let mut held = Vec::new();
         for h in &self.handlers {
-            if mh_grpc::try_holding(&self.token, h, meeting_id, owner_mc).await? == Holding::Held {
+            if mh_grpc::try_holding(&self.token, h, meeting_id).await? == Holding::Held {
                 held.push(h.name.clone());
             }
         }
@@ -194,8 +179,7 @@ impl EndProbe {
                 "{phase}: witness takes the participants of ONE meeting"
             ));
         }
-        let owner_mc = first.gc.mc_assignment.mc_id.clone();
-        let held_before = self.holders(&meeting_id, &owner_mc).await?;
+        let held_before = self.holders(&meeting_id).await?;
         let offered: Vec<Vec<String>> = ps.iter().map(Participant::offered).collect();
         control_verdict(offered.iter().any(|urls| !urls.is_empty()), &held_before).map_err(
             |e| {
@@ -208,7 +192,6 @@ impl EndProbe {
         )?;
         Ok(Witness {
             meeting_id,
-            owner_mc,
             held_before,
         })
     }
@@ -231,7 +214,7 @@ impl EndProbe {
         let deadline = started + self.ceiling;
         for w in witnesses {
             loop {
-                let still = self.holders(&w.meeting_id, &w.owner_mc).await?;
+                let still = self.holders(&w.meeting_id).await?;
                 if still.is_empty() {
                     break;
                 }
@@ -364,7 +347,7 @@ pub fn control_verdict(offered_any: bool, held_before: &[String]) -> Result<(), 
         return Err(
             "a participant's current MediaHandlerSet is non-empty, yet NO serving MH holds the \
              meeting before the leave — so \"held nowhere\" after it would prove nothing. The \
-             probe asks about the wrong meeting or owner, or the test released the meeting on \
+             probe asks about the wrong meeting, or the test released the meeting on \
              its handlers itself and left none holding it"
                 .to_string(),
         );
