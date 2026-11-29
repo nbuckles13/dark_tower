@@ -583,7 +583,10 @@ persisted depends on it.
 
 `auth-admin` is not a service type the admin API knows: the API can neither create a client
 of that type nor change the scopes of one, and no service accepts it as a caller type. It
-can rotate the bootstrap admin's secret and revoke it like any other client.
+also cannot revoke one: `DELETE /api/v1/admin/clients/{id}` on the bootstrap admin answers
+`409` and leaves the row active (a revoked row would make every later AC start refuse to
+boot, and nothing reactivates a client). It can rotate the bootstrap admin's secret like
+any other client's — see **Rotation** below before doing so.
 
 **AC refuses to boot — `Bootstrap admin check failed`.** The message names the mismatch:
 
@@ -596,16 +599,22 @@ can rotate the bootstrap admin's secret and revoke it like any other client.
   (`POST /api/v1/admin/clients/{id}/rotate-secret`) and store the returned secret. With no
   valid admin token and no old secret, the row must be repaired in the database by the
   `database` owner — there is deliberately no flag that makes AC adopt a new secret.
-- *`is deactivated`* — the credential was revoked (`DELETE /api/v1/admin/clients/{id}`).
-  AC never reactivates it. Configure a different client id (a new row is created) or
-  unset both variables.
+- *`is deactivated`* — the row is inactive. The admin API refuses to revoke the bootstrap
+  admin, so this is a row deactivated before that refusal existed or directly in the
+  database. AC never reactivates it. Configure a different client id (a new row is created)
+  or unset both variables.
 - *`its scopes are [...]`* / *`an existing credential of service_type ...`* — the configured
   id names a row that is not the bootstrap admin AC would have created. Configure another id.
 
 **Rotation.** `POST /api/v1/admin/clients/{id}/rotate-secret` with an admin token, then put
-the returned secret in the Secret and roll AC. Roll order matters only in that a pod started
-between the two steps refuses to boot; running pods are unaffected, and tokens already
-issued stay valid until they expire (1 hour).
+the returned secret in the Secret and roll AC. **Update the Secret in the same step as the
+rotation.** The rotation takes effect in the database at once, and AC never adopts a new
+secret on its own: from that moment until the Secret holds the returned value, every AC pod
+that starts (a roll, a reschedule, a crash restart) refuses to boot with
+`AC_BOOTSTRAP_ADMIN_CLIENT_SECRET is not its secret`. The returned secret is shown once; if
+it is lost before it reaches the Secret, rotate again with a still-valid admin token.
+Running pods are unaffected, and tokens already issued stay valid until they expire
+(1 hour).
 
 **Lockout.** Like every service credential, the bootstrap admin is locked for the
 rate-limit window (`AC_RATE_LIMIT_WINDOW_MINUTES`) after `AC_RATE_LIMIT_MAX_ATTEMPTS` failed

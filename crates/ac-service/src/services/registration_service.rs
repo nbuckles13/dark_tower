@@ -273,11 +273,33 @@ pub async fn update_service_scopes(
 /// audit row; `service_deactivated` is written only on the active→inactive
 /// transition. Tokens already issued stay valid until `exp` (stateless JWTs,
 /// ADR-0007). Unknown id → `NotFound`.
+///
+/// The bootstrap admin credential ([`BOOTSTRAP_ADMIN_SERVICE_TYPE`]) is
+/// REFUSED with `Conflict`, whatever its state, and a `success=false` row
+/// with `failure_reason = "bootstrap_admin_protected"`: an inactive bootstrap
+/// row makes every later AC start refuse to boot
+/// ([`BootstrapAdminRefusal::Inactive`]), and nothing in the admin API
+/// reactivates a credential.
 pub async fn deactivate_service(
     pool: &PgPool,
     credential_id: Uuid,
     actor_sub: &str,
 ) -> Result<ServiceCredential, AcError> {
+    // `service_type` never changes after creation, so this read cannot go
+    // stale before the UPDATE below.
+    let credential = get_service(pool, credential_id).await?;
+    if credential.service_type == BOOTSTRAP_ADMIN_SERVICE_TYPE {
+        log_admin_event(
+            pool,
+            AuthEventType::ServiceDeactivated,
+            credential_id,
+            false,
+            Some("bootstrap_admin_protected"),
+            serde_json::json!({ "actor_sub": actor_sub }),
+        )
+        .await;
+        return Err(AcError::Conflict(BOOTSTRAP_ADMIN_PROTECTED_MESSAGE));
+    }
     // The conditional UPDATE is authoritative: only the call that performs the
     // active→inactive transition gets a row back and writes the audit row, so
     // concurrent DELETEs record the transition exactly once.
@@ -339,6 +361,10 @@ pub async fn rotate_service_secret(
     .await;
     Ok((rotated, new_secret))
 }
+
+/// The message of a refused revoke of the bootstrap admin credential.
+pub const BOOTSTRAP_ADMIN_PROTECTED_MESSAGE: &str =
+    "the bootstrap admin client cannot be revoked through the admin API";
 
 /// Record a refused rotation of an inactive credential and build its error.
 async fn refuse_rotation_of_inactive(
@@ -1557,9 +1583,13 @@ mod tests {
     async fn bootstrap_admin_inactive_refuses(pool: PgPool) {
         ensure(&pool, ADMIN_SECRET).await.expect("created");
         let row = admin_row(&pool).await;
-        deactivate_service(&pool, row.credential_id, "admin")
+        // Through the repository: the admin path refuses this row
+        // (`bootstrap_admin_row_cannot_be_deactivated`), so an inactive
+        // bootstrap row is one deactivated in the database.
+        service_credentials::deactivate(&pool, row.credential_id)
             .await
-            .expect("deactivate");
+            .expect("deactivate")
+            .expect("was active");
 
         let err = ensure(&pool, ADMIN_SECRET).await.expect_err("must refuse");
         assert!(matches!(err, BootstrapAdminError::Inactive), "{err:?}");
@@ -1618,6 +1648,50 @@ mod tests {
             matches!(result, Err(AcError::BadRequest(msg)) if msg == INVALID_SERVICE_TYPE_MESSAGE)
         );
         assert_eq!(credential_count(&pool).await, 0);
+    }
+
+    /// The bootstrap admin row cannot be revoked: it stays active (so the
+    /// next boot does not refuse), the refusal is audited, and an ordinary
+    /// client is still revocable (the refusal is not a blanket one).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn bootstrap_admin_row_cannot_be_deactivated(pool: PgPool) {
+        ensure(&pool, ADMIN_SECRET).await.expect("created");
+        let row = admin_row(&pool).await;
+        for _ in 0..2 {
+            let result = deactivate_service(&pool, row.credential_id, "admin").await;
+            assert!(
+                matches!(result, Err(AcError::Conflict(msg)) if msg == BOOTSTRAP_ADMIN_PROTECTED_MESSAGE),
+                "revoking the bootstrap admin must be refused"
+            );
+        }
+        assert!(admin_row(&pool).await.is_active, "still active");
+        // The next boot still accepts the row.
+        ensure(&pool, ADMIN_SECRET).await.expect("still boots");
+        let refused: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM auth_events WHERE credential_id = $1 \
+             AND event_type = $2 AND success = false \
+             AND failure_reason = 'bootstrap_admin_protected'",
+        )
+        .bind(row.credential_id)
+        .bind(AuthEventType::ServiceDeactivated.as_str())
+        .fetch_one(&pool)
+        .await
+        .expect("count audit rows");
+        assert_eq!(refused, 2, "each refusal is audited");
+
+        // Positive control: an ordinary client is revoked as before.
+        let other = register_service(&pool, "media-handler", None, MIN_BCRYPT_COST)
+            .await
+            .expect("register");
+        let other_id = service_credentials::get_by_client_id(&pool, &other.client_id)
+            .await
+            .expect("read back")
+            .expect("registered row")
+            .credential_id;
+        let revoked = deactivate_service(&pool, other_id, "admin")
+            .await
+            .expect("an ordinary client is revocable");
+        assert!(!revoked.is_active);
     }
 
     /// The bootstrap admin row cannot be re-scoped: not widened, not
