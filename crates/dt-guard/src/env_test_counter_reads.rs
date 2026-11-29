@@ -756,8 +756,14 @@ pub fn evaluate(sources: &[(String, String)], allow: &AllowList) -> Vec<Problem>
         .iter()
         .flat_map(|(rel, content)| scan_source(rel, content))
         .collect();
+    // An exact-series entry registers a PRESENCE or name use of that series,
+    // so it covers the series literal only. A rate-family read is by
+    // definition a read of how the counter MOVED: only a whole-file catalog
+    // entry (a module that parses PromQL, never queries it) covers one.
     let covers = |e: &AllowEntry, h: &Hit| {
-        e.file == h.file && (e.series == WHOLE_FILE || e.series == h.series)
+        e.file == h.file
+            && (e.series == WHOLE_FILE
+                || (e.series == h.series && h.rule_id == SERIES_LITERAL_RULE_ID))
     };
 
     let mut problems: Vec<Problem> = hits
@@ -1252,6 +1258,28 @@ mod tests {
         assert!(evaluate(&one(RS, src), &exact).is_empty());
         let wildcard = allow(&format!(
             "allowed:\n  - file: {RS}\n    series: \"*\"\n    kind: catalog\n    reason: name catalog\n"
+        ));
+        assert!(evaluate(&one(RS, src), &wildcard).is_empty());
+    }
+
+    /// A presence entry registers that the series is NAMED; it must not also
+    /// let the same file read how the counter moved.
+    #[test]
+    fn exact_series_entry_does_not_cover_a_rate_read_of_that_series() {
+        let src = "const P: &str = \"count(mc_joins_total)\";\nconst R: &str = \"sum(increase(mc_joins_total[1m])) > 0\";\n";
+        let exact = allow(&format!(
+            "allowed:\n  - file: {RS}\n    series: mc_joins_total\n    kind: presence\n    reason: zero-init series exists\n"
+        ));
+        let problems = evaluate(&one(RS, src), &exact);
+        assert!(
+            problems.iter().any(|p| matches!(
+                p,
+                Problem::Unlisted(h) if h.rule_id == RATE_FUNCTION_RULE_ID && h.line == 2
+            )),
+            "{problems:?}"
+        );
+        let wildcard = allow(&format!(
+            "allowed:\n  - file: {RS}\n    series: \"*\"\n    kind: catalog\n    reason: parses PromQL\n"
         ));
         assert!(evaluate(&one(RS, src), &wildcard).is_empty());
     }

@@ -186,40 +186,69 @@ export async function createOwnedClient(
   const clientSecret = stringField(created, 'client_secret', what);
   const createdType = stringField(created, 'service_type', what);
 
-  const narrowedResponse = await postJson(
-    deps,
-    'PUT',
-    `/api/v1/admin/clients/${encodeURIComponent(id)}`,
-    { scopes },
-    adminToken.token,
-  );
-  if (!narrowedResponse.ok) {
-    const body = withoutSecrets(await narrowedResponse.text().catch(() => ''), [
-      clientSecret,
-      deps.admin.clientSecret,
-    ]);
-    throw new Error(
-      `AC should narrow the ${serviceType} client to ${JSON.stringify(scopes)} (a subset of ` +
-        `that type's default scopes), got ${narrowedResponse.status}: ${body}`,
+  // Until the narrowing is CONFIRMED the client holds its type's full default
+  // scopes, so a failure here revokes it before failing (twin of the Rust
+  // helper): a half-made client is never left active with more than asked.
+  let registered: string[];
+  try {
+    const narrowedResponse = await postJson(
+      deps,
+      'PUT',
+      `/api/v1/admin/clients/${encodeURIComponent(id)}`,
+      { scopes },
+      adminToken.token,
     );
-  }
-  const registered = ((await narrowedResponse.json()) as { scopes?: unknown }).scopes;
-  if (!Array.isArray(registered) || !registered.every((s) => typeof s === 'string')) {
-    throw new Error(`AC narrow-scopes response for ${serviceType} has no string array \`scopes\``);
-  }
-  const sorted = (list: readonly string[]): string => JSON.stringify([...list].sort());
-  if (sorted(registered as string[]) !== sorted(scopes)) {
-    throw new Error(
-      `AC should register exactly the scopes asked for the ${serviceType} client: asked ` +
-        `${sorted(scopes)}, registered ${sorted(registered as string[])}`,
-    );
+    if (!narrowedResponse.ok) {
+      const body = withoutSecrets(await narrowedResponse.text().catch(() => ''), [
+        clientSecret,
+        deps.admin.clientSecret,
+      ]);
+      throw new Error(
+        `AC should narrow the ${serviceType} client to ${JSON.stringify(scopes)} (a subset of ` +
+          `that type's default scopes), got ${narrowedResponse.status}: ${body}`,
+      );
+    }
+    const answered = ((await narrowedResponse.json()) as { scopes?: unknown }).scopes;
+    if (!Array.isArray(answered) || !answered.every((s) => typeof s === 'string')) {
+      throw new Error(
+        `AC narrow-scopes response for ${serviceType} has no string array \`scopes\``,
+      );
+    }
+    const sorted = (list: readonly string[]): string => JSON.stringify([...list].sort());
+    if (sorted(answered as string[]) !== sorted(scopes)) {
+      throw new Error(
+        `AC should register exactly the scopes asked for the ${serviceType} client: asked ` +
+          `${sorted(scopes)}, registered ${sorted(answered as string[])}`,
+      );
+    }
+    registered = answered as string[];
+  } catch (err) {
+    let revoked: string;
+    try {
+      const response = await deps.fetch(
+        `${deps.acUrl}/api/v1/admin/clients/${encodeURIComponent(id)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${adminToken.token}` },
+          signal: AbortSignal.timeout(AC_TIMEOUT_MS),
+        },
+      );
+      revoked = response.ok
+        ? 'revoked'
+        : `NOT revoked (AC answered ${response.status}): revoke it by hand`;
+    } catch (revokeErr) {
+      revoked = `NOT revoked (${(revokeErr as Error).message}): revoke it by hand`;
+    }
+    throw new Error(`${(err as Error).message}. The un-narrowed client ${id} was ${revoked}`, {
+      cause: err,
+    });
   }
   return {
     id,
     clientId,
     clientSecret,
     serviceType: createdType,
-    scopes: registered as string[],
+    scopes: registered,
   };
 }
 
