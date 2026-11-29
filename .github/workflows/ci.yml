@@ -59,6 +59,7 @@ jobs:
             timeout_minutes: 20  # projected cold ~9 min
             needs_nightly: true
             needs_kubectl: true
+            needs_promtool: true
             needs_audit: true
           - shard: test
             layers: "4"
@@ -218,6 +219,21 @@ jobs:
         # See docs/TODO.md "validate-kustomize maps 'I did not check this'...".
         if: matrix.needs_kubectl
         run: kubectl version --client && kubectl kustomize --help >/dev/null
+
+      - name: Install promtool (alert-rule unit tests, Layer 3)
+        # scripts/alert-rule-tests.sh runs `promtool test rules` and refuses to run without
+        # promtool, or with one that is not the Prometheus release the Kind manifest
+        # deploys (PRECONDITION_FAILURE promtool-missing / promtool-version-mismatch). The
+        # version comes from the manifest through its one reader, and the install is the
+        # same script the devloop image runs (sha256-checked against the release's
+        # sha256sums.txt), so there is no version or installer to keep in step here.
+        if: matrix.needs_promtool
+        run: |
+          source infra/lib/prometheus-version.sh
+          prom_v="$(prometheus_image_version infra/kubernetes/observability/prometheus-config.yaml)"
+          mkdir -p "$HOME/.local/bin"
+          infra/devloop/promtool-install.sh "$prom_v" "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Install Playwright Chromium
         # INTERIM PATCH (see TODO: run CI in the devloop image). Layer 4

@@ -1,0 +1,351 @@
+# promtool rule unit tests for infra/docker/prometheus/rules/mh-alerts.yaml.
+#
+# WHAT THESE PROVE. Each test feeds input series and asserts which alerts are
+# FIRING at given times. That is the half nothing else in the tree covers:
+# `dt-guard alert-rules-policy` checks a rule is well-formed, and env-test 33
+# checks the rule is loaded and each selector resolves to a series on a real
+# pod. A rule that can never fire (a threshold the condition cannot reach, a
+# `for:` longer than the condition lasts, a matcher on a label value no series
+# carries) passes both. See docs/TODO.md, "No alert rule is ever tested for
+# whether it can fire".
+#
+# HOW IT RUNS. `scripts/alert-rule-tests.sh` (Layer 3) runs `promtool test
+# rules` on every `*.test.yaml` in this directory, with the promtool of the
+# Prometheus version the Kind cluster deploys. `required-fire-tests.txt` lists
+# the alerts that must have a firing case here; the step fails if one has none.
+#
+# ADDING A TEST. Per alert: (a) an adverse input under which it fires, asserted
+# just before and at the first firing evaluation, so `for:` is pinned from both
+# sides; (b) a healthy input under which it does not; (c) one case per piece an
+# edit is likely to break (a label matcher, the comparison, an aggregation).
+# Keep each `alert_rule_test` entry's keys in the order `eval_time`,
+# `alertname`, `exp_alerts`: the required-fire-test check reads them in that
+# order.
+#
+# ANNOTATIONS ARE COMPARED WHOLE. promtool matches an expected alert's labels
+# and annotations exactly; it has no subset match. So each alert's static
+# annotations appear here once (a YAML anchor at the first firing case, aliases
+# after), and rewording an annotation in the rules file needs the same edit
+# here. The test failing on that is the drift check, not noise: the templated
+# `summary` is only rendered by a firing alert.
+#
+# INPUT SHAPE. Counters start at 0 (`0+Nx...`), as the services zero-initialise
+# them; `rate()`/`increase()` see nothing in a series whose first sample is
+# already non-zero. `interval: 1m` matches the mh-service-warning group.
+# An `alert_rule_test` entry with no `exp_alerts` asserts that the alert is
+# NOT firing at that time (pending counts as not firing).
+
+rule_files:
+  - ../mh-alerts.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # ====================================================================
+  # MHVideoEdgeStuckPending
+  #   max(mh_media_edge_pending_oldest_seconds)
+  #     > 10 * max(mc_media_video_keyframe_min_interval_seconds), for: 5m
+  # ====================================================================
+
+  # FIRES: one pod's oldest pending edge never exits (age grows 60 s per
+  # minute) while the other pod has nothing pending. MC directs the default
+  # 0.5 s interval, so the threshold is 5 s. The condition holds from 1m;
+  # `for: 5m` makes 6m the first firing evaluation. max() across pods: one
+  # stuck edge is enough.
+  - name: MHVideoEdgeStuckPending fires when one pod's pending edge never exits
+    interval: 1m
+    input_series:
+      - series: 'mc_media_video_keyframe_min_interval_seconds{job="mc-service", pod="mc-service-0", key_custody="operator"}'
+        values: '0.5x20'
+      - series: 'mh_media_edge_pending_oldest_seconds{job="mh-service", pod="mh-service-0", key_custody="operator"}'
+        values: '0x20'
+      - series: 'mh_media_edge_pending_oldest_seconds{job="mh-service", pod="mh-service-1", key_custody="operator"}'
+        values: '0+60x20'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: MHVideoEdgeStuckPending
+      - eval_time: 6m
+        alertname: MHVideoEdgeStuckPending
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: mh-service
+              component: media-stream
+            exp_annotations:
+              summary: "An MH stream edge has been waiting for a group start far past the directed keyframe interval (360s)"
+              description: &edge_description "mh_media_edge_pending_oldest_seconds has exceeded 10 x mc_media_video_keyframe_min_interval_seconds for 5 minutes: an assigned stream edge has seen no group start for far longer than a publisher takes to key. Nothing retries, so this is a missing event, not a slow retry. Check MH pod age first. Then read mh_media_edge_pending_exits_total and mh_media_keyframe_requests_sent_total{trigger=initial}: no request means MH never saw the source (the publisher should key unprompted); requests with no exit mean the publisher is not answering; mh_media_keyframe_request_write_failures_total rising means the request never reached the publisher (its control stream is gone). max() means one edge holds this, and a patched publisher that is directed but never starts a group holds it indefinitely: one stuck edge is not a fleet fault. A directed camera whose capture never starts (an open permission prompt) holds this until reported. Blind spot: a publisher not connected to this handler is never pending here (ClientVideoSlotUnfulfilled covers it). If no MC is scraped this rule cannot evaluate (MCDown)."
+              impact: &edge_impact "At least one subscriber sees a frozen or blank tile for a slot MC reports live, while every liveness signal reads healthy."
+              runbook_url: &edge_runbook "docs/runbooks/mh-incident-response.md#scenario-22-video-slot-stuck-pending"
+
+  # DOES NOT FIRE: an edge pending just under the threshold (4 s against 5 s)
+  # for the whole run. Also the inverted-comparison pin: `<` would fire here.
+  - name: MHVideoEdgeStuckPending stays quiet while the oldest pending edge is under the threshold
+    interval: 1m
+    input_series:
+      - series: 'mc_media_video_keyframe_min_interval_seconds{job="mc-service", pod="mc-service-0", key_custody="operator"}'
+        values: '0.5x20'
+      - series: 'mh_media_edge_pending_oldest_seconds{job="mh-service", pod="mh-service-0", key_custody="operator"}'
+        values: '4x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: MHVideoEdgeStuckPending
+
+  # DOES NOT FIRE: an edge over the threshold that exits after 3 minutes
+  # (a slow publisher that does key). Pins `for: 5m` as a debounce.
+  - name: MHVideoEdgeStuckPending stays quiet when a slow edge exits inside the for window
+    interval: 1m
+    input_series:
+      - series: 'mc_media_video_keyframe_min_interval_seconds{job="mc-service", pod="mc-service-0", key_custody="operator"}'
+        values: '0.5x20'
+      - series: 'mh_media_edge_pending_oldest_seconds{job="mh-service", pod="mh-service-0", key_custody="operator"}'
+        values: '0 60 120 180 0x16'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: MHVideoEdgeStuckPending
+      - eval_time: 15m
+        alertname: MHVideoEdgeStuckPending
+
+  # THE THRESHOLD FOLLOWS MC's GAUGE, AND TAKES ITS max(). Two MCs under
+  # config skew direct 0.5 s and 2 s, so the bound is 20 s. A 15 s edge is
+  # under it (a literal 5, or min(), would fire); a 25 s edge is over it and
+  # fires at 5m (the condition holds from the first sample).
+  - name: MHVideoEdgeStuckPending threshold is ten times the largest directed interval
+    interval: 1m
+    input_series:
+      - series: 'mc_media_video_keyframe_min_interval_seconds{job="mc-service", pod="mc-service-0", key_custody="operator"}'
+        values: '0.5x20'
+      - series: 'mc_media_video_keyframe_min_interval_seconds{job="mc-service", pod="mc-service-1", key_custody="operator"}'
+        values: '2x20'
+      - series: 'mh_media_edge_pending_oldest_seconds{job="mh-service", pod="mh-service-0", key_custody="operator"}'
+        values: '15x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: MHVideoEdgeStuckPending
+
+  - name: MHVideoEdgeStuckPending fires over ten times the largest directed interval
+    interval: 1m
+    input_series:
+      - series: 'mc_media_video_keyframe_min_interval_seconds{job="mc-service", pod="mc-service-0", key_custody="operator"}'
+        values: '0.5x20'
+      - series: 'mc_media_video_keyframe_min_interval_seconds{job="mc-service", pod="mc-service-1", key_custody="operator"}'
+        values: '2x20'
+      - series: 'mh_media_edge_pending_oldest_seconds{job="mh-service", pod="mh-service-0", key_custody="operator"}'
+        values: '25x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: MHVideoEdgeStuckPending
+      - eval_time: 5m
+        alertname: MHVideoEdgeStuckPending
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: mh-service
+              component: media-stream
+            exp_annotations:
+              summary: "An MH stream edge has been waiting for a group start far past the directed keyframe interval (25s)"
+              description: *edge_description
+              impact: *edge_impact
+              runbook_url: *edge_runbook
+
+  # DOCUMENTED LIMIT, pinned so it is not mistaken for coverage: with no MC
+  # scraped the threshold side is empty and the rule cannot evaluate, however
+  # old the edge. The annotation says so and MCDown covers that case.
+  - name: MHVideoEdgeStuckPending cannot evaluate when no MC is scraped
+    interval: 1m
+    input_series:
+      - series: 'mh_media_edge_pending_oldest_seconds{job="mh-service", pod="mh-service-0", key_custody="operator"}'
+        values: '0+60x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: MHVideoEdgeStuckPending
+
+  # ====================================================================
+  # MHPausedSourceIngress
+  #   sum(rate(paused[15m])) / sum(rate(forwarded{direction="ingress"}[15m]))
+  #     > 0.01, and the denominator > 0, for: 15m
+  # ====================================================================
+
+  # FIRES: 2% of fleet ingress arrives on paused streams, all of it on one of
+  # two pods (the ratio is fleet-wide). The condition holds from 1m (the first
+  # evaluation with two samples); `for: 15m` makes 16m the first firing one.
+  # THE direction="ingress" PIN: egress forwards run at ten times ingress, as
+  # fan-out does. Without the matcher the ratio is 0.18% and nothing fires.
+  - name: MHPausedSourceIngress fires at two percent of ingress on paused streams
+    interval: 1m
+    input_series:
+      - series: 'mh_media_frames_forwarded_total{job="mh-service", pod="mh-service-0", direction="ingress", key_custody="operator"}'
+        values: '0+3000x40'
+      - series: 'mh_media_frames_forwarded_total{job="mh-service", pod="mh-service-1", direction="ingress", key_custody="operator"}'
+        values: '0+3000x40'
+      - series: 'mh_media_frames_forwarded_total{job="mh-service", pod="mh-service-0", direction="egress", key_custody="operator"}'
+        values: '0+30000x40'
+      - series: 'mh_media_frames_forwarded_total{job="mh-service", pod="mh-service-1", direction="egress", key_custody="operator"}'
+        values: '0+30000x40'
+      - series: 'mh_media_paused_source_frames_total{job="mh-service", pod="mh-service-0", key_custody="operator"}'
+        values: '0x40'
+      - series: 'mh_media_paused_source_frames_total{job="mh-service", pod="mh-service-1", key_custody="operator"}'
+        values: '0+120x40'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: MHPausedSourceIngress
+      - eval_time: 16m
+        alertname: MHPausedSourceIngress
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: mh-service
+              component: media-stream
+            exp_annotations:
+              summary: "Clients are sending media on streams their users muted (2% of ingress)"
+              description: &paused_description "mh_media_paused_source_frames_total has exceeded 1% of mh_media_frames_forwarded_total{direction=ingress} for 15 minutes: frames arrive on source streams MC marks PAUSED (client-muted). MH forwards them by design (a resume keyframe that beats MC's update must reach subscribers), and 1% over 15 minutes tolerates that race at a toggle. Sustained, a client keeps sending after its user muted: a client privacy defect, not an MH fault. Correlate with SDK release and dt_client_media_mute_transitions_total. Never add this counter to an ingress received total."
+              impact: &paused_impact "Media from users who believe they are muted may be reaching other participants."
+              runbook_url: &paused_runbook "docs/runbooks/mh-incident-response.md#scenario-23-client-sending-while-client-muted"
+
+  # DOES NOT FIRE: a steady 0.5% (under the 1% threshold), and on the other
+  # pod a one-off burst at a mute toggle (the race the threshold tolerates).
+  # Also the inverted-comparison pin: `<` would fire here.
+  - name: MHPausedSourceIngress stays quiet under one percent and through a mute-toggle burst
+    interval: 1m
+    input_series:
+      - series: 'mh_media_frames_forwarded_total{job="mh-service", pod="mh-service-0", direction="ingress", key_custody="operator"}'
+        values: '0+3000x40'
+      - series: 'mh_media_frames_forwarded_total{job="mh-service", pod="mh-service-1", direction="ingress", key_custody="operator"}'
+        values: '0+3000x40'
+      - series: 'mh_media_paused_source_frames_total{job="mh-service", pod="mh-service-0", key_custody="operator"}'
+        values: '0+30x40'
+      - series: 'mh_media_paused_source_frames_total{job="mh-service", pod="mh-service-1", key_custody="operator"}'
+        values: '0x4 30x35'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: MHPausedSourceIngress
+      - eval_time: 40m
+        alertname: MHPausedSourceIngress
+
+  # THE DENOMINATOR GUARD. With no ingress the ratio is x/0; the `and ... > 0`
+  # arm keeps it from alerting. Paused frames without ingress frames cannot
+  # happen in the service (paused is counted at the forwarded{ingress} site);
+  # the input is synthetic so that only the guard stands between it and firing.
+  - name: MHPausedSourceIngress stays quiet on a handler with no ingress
+    interval: 1m
+    input_series:
+      - series: 'mh_media_frames_forwarded_total{job="mh-service", pod="mh-service-0", direction="ingress", key_custody="operator"}'
+        values: '0x40'
+      - series: 'mh_media_frames_forwarded_total{job="mh-service", pod="mh-service-0", direction="egress", key_custody="operator"}'
+        values: '0+30000x40'
+      - series: 'mh_media_paused_source_frames_total{job="mh-service", pod="mh-service-0", key_custody="operator"}'
+        values: '0+120x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: MHPausedSourceIngress
+      - eval_time: 40m
+        alertname: MHPausedSourceIngress
+
+  # ====================================================================
+  # MHTransportInconsistent
+  #   sum(rate(applies{outcome="rejected_transport_inconsistent"}[5m])) > 0
+  #   or sum(increase(dropped{reason="transport_mismatch"}[20m])) > 0, for: 15m
+  # ====================================================================
+
+  # APPLY ARM FIRES while refusals recur: one refused apply per second, the
+  # mismatch arm flat at zero. The condition holds from 1m; 16m is the first
+  # firing evaluation. $value is the apply arm's per-second rate.
+  - name: MHTransportInconsistent fires while policy applies keep being refused
+    interval: 1m
+    input_series:
+      - series: 'mh_media_policy_applies_total{job="mh-service", pod="mh-service-0", outcome="rejected_transport_inconsistent", key_custody="operator"}'
+        values: '0+60x40'
+      - series: 'mh_media_policy_applies_total{job="mh-service", pod="mh-service-0", outcome="applied", key_custody="operator"}'
+        values: '0+600x40'
+      - series: 'mh_media_frames_dropped_total{job="mh-service", pod="mh-service-0", reason="transport_mismatch", direction="ingress", key_custody="operator"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: MHTransportInconsistent
+      - eval_time: 16m
+        alertname: MHTransportInconsistent
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: mh-service
+              component: media-control-plane
+            exp_annotations:
+              summary: "MH sees transport-mode disagreement between declared streams and what arrives or is assigned (1: apply arm per second, mismatch arm count in 20m)"
+              description: &transport_description "MH has refused policy applies as rejected_transport_inconsistent continuously for 15 minutes (candidates declaring different transport modes, or naming an undeclared source stream), or dropped at least one ingress stream as transport_mismatch within the last 20 minutes (a declared stream on the wrong transport; a single refusal can be the only event). MC, MH and the SDK disagree about which stream rides which transport: version skew within the v3 era, or a cutover applied out of the required order (config -> MH -> MC -> SDK). Check which component rolled last. BEFORE ANY ROLLBACK: transport_mismatch alone, concentrated on one pod, may be one misbehaving client rather than skew (one client can produce it; rejected_transport_inconsistent comes only from MC's registrations). Rollback across the v2 to v3 break is all components together. MC's own per-stream echo mismatch pages separately as MCMediaGenerationDivergence."
+              impact: &transport_impact "Affected streams are refused or never programmed: participants on the mismatched path lose that stream's media while signalling reads healthy."
+              runbook_url: &transport_runbook "docs/runbooks/mh-deployment.md#mixed-transport-rollback-hazard"
+
+  # APPLY ARM, ONE BURST: a few refusals in one minute hold the [5m] rate for
+  # about five minutes, short of `for: 15m`. The rule comment states this ("the
+  # rule fires only while events recur"; the persistent case is backstopped by
+  # MCMediaGenerationDivergence). Pinned so a later edit that makes the apply
+  # arm one-shot, or that shortens `for:`, is a visible change.
+  - name: MHTransportInconsistent stays quiet after a single burst of refused applies
+    interval: 1m
+    input_series:
+      - series: 'mh_media_policy_applies_total{job="mh-service", pod="mh-service-0", outcome="rejected_transport_inconsistent", key_custody="operator"}'
+        values: '0x4 3x35'
+      - series: 'mh_media_frames_dropped_total{job="mh-service", pod="mh-service-0", reason="transport_mismatch", direction="ingress", key_custody="operator"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: MHTransportInconsistent
+      - eval_time: 20m
+        alertname: MHTransportInconsistent
+      - eval_time: 40m
+        alertname: MHTransportInconsistent
+
+  # MISMATCH ARM FIRES ON ONE REFUSED STREAM. The counter steps 0 -> 1 at 10m
+  # and never moves again (the SDK does not re-key after MH's stop). The [20m]
+  # increase holds the condition from 10m, so 25m is the first firing
+  # evaluation: the window outlasting `for: 15m` is the whole point of this
+  # arm, and a [5m] or [15m] window here could never fire on one event. It
+  # resolves once the step leaves the window.
+  - name: MHTransportInconsistent fires on a single transport_mismatch drop
+    interval: 1m
+    input_series:
+      - series: 'mh_media_policy_applies_total{job="mh-service", pod="mh-service-0", outcome="rejected_transport_inconsistent", key_custody="operator"}'
+        values: '0x50'
+      - series: 'mh_media_frames_dropped_total{job="mh-service", pod="mh-service-0", reason="transport_mismatch", direction="ingress", key_custody="operator"}'
+        values: '0x9 1x40'
+    alert_rule_test:
+      - eval_time: 24m
+        alertname: MHTransportInconsistent
+      - eval_time: 25m
+        alertname: MHTransportInconsistent
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: mh-service
+              component: media-control-plane
+            exp_annotations:
+              summary: "MH sees transport-mode disagreement between declared streams and what arrives or is assigned (1: apply arm per second, mismatch arm count in 20m)"
+              description: *transport_description
+              impact: *transport_impact
+              runbook_url: *transport_runbook
+      - eval_time: 45m
+        alertname: MHTransportInconsistent
+
+  # DOES NOT FIRE, AND THE LABEL-VALUE PIN FOR BOTH ARMS: other apply outcomes
+  # and other drop reasons are busy while both alerted values stay at zero.
+  # Dropping either matcher, or naming another value, fires here. Also the
+  # inverted-comparison pin: both arms read exactly 0.
+  - name: MHTransportInconsistent stays quiet on other apply outcomes and drop reasons
+    interval: 1m
+    input_series:
+      - series: 'mh_media_policy_applies_total{job="mh-service", pod="mh-service-0", outcome="rejected_transport_inconsistent", key_custody="operator"}'
+        values: '0x40'
+      - series: 'mh_media_policy_applies_total{job="mh-service", pod="mh-service-0", outcome="applied", key_custody="operator"}'
+        values: '0+600x40'
+      - series: 'mh_media_policy_applies_total{job="mh-service", pod="mh-service-0", outcome="rejected_stale", key_custody="operator"}'
+        values: '0+6x40'
+      - series: 'mh_media_frames_dropped_total{job="mh-service", pod="mh-service-0", reason="transport_mismatch", direction="ingress", key_custody="operator"}'
+        values: '0x40'
+      - series: 'mh_media_frames_dropped_total{job="mh-service", pod="mh-service-0", reason="server_muted", direction="ingress", key_custody="operator"}'
+        values: '0+300x40'
+      - series: 'mh_media_frames_dropped_total{job="mh-service", pod="mh-service-0", reason="unmatched_stream", direction="ingress", key_custody="operator"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: MHTransportInconsistent
+      - eval_time: 40m
+        alertname: MHTransportInconsistent

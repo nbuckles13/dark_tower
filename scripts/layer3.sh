@@ -280,6 +280,20 @@ layer_lifecycle_begin 3
   # a format-target cwd, and the zero-targets vacuity guard — are exercised here against synthetic config via
   # the TSFMT_* seams. Deliberately NOT under guards/simple/ (the find -name '*.sh' reason). No cluster.
   parallel_queue_add "ts-fmt-proto-excluded-guard-selftest" "${__here}/guards/validate-ts-fmt-proto-excluded.test.sh"
+  # Alert-rule unit tests: `promtool test rules` over infra/docker/prometheus/rules/tests/
+  # (*.test.yaml), the only check that a rule FIRES on its adverse input — alert-rules-policy
+  # (in `guards` above) checks form, env-test 33 checks the rule is loaded. Static config
+  # validation: no cluster, no network, no cargo, well under a second. promtool is the
+  # Prometheus release the Kind manifest deploys (infra/lib/prometheus-version.sh), baked
+  # into the devloop image and installed in CI; absent or at another version this is
+  # PRECONDITION_FAILURE promtool-missing / promtool-version-mismatch, never a skip. It also
+  # fails when an alert in tests/required-fire-tests.txt has no firing case. Not under
+  # guards/simple/: it is not a dt-guard wrapper and has its own precondition lane.
+  parallel_queue_add "alert-rule-tests" "${__here}/alert-rule-tests.sh"
+  # Its self-test: the precondition, vacuity and required-fire-test branches against
+  # throwaway roots with a PATH-stubbed promtool, plus one positive control with the real
+  # promtool (an inverted comparison in a COPY of the rules must fail the step).
+  parallel_queue_add "alert-rule-tests-selftest" "${__here}/alert-rule-tests.test.sh"
   parallel_queue_run "${DEVLOOP_LAYER3_JOBS:-4}" || true
 } | tee_collect_statuses || layer_lifecycle_child_rc "$?"
 # Normal end (lifecycle): without this mark a killed/aborted layer renders

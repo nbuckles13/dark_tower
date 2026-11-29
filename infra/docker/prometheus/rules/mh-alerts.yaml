@@ -1129,7 +1129,8 @@ groups:
       # it indefinitely; one stuck edge is not a fleet
       # fault.
       # DEMONSTRATION (ADR-0036 §11, both halves):
-      #   | FIRE  | NONE live since 2026-11-28 (env-test 39 phase (f) deleted with its file) | the gauge's exits are in-process: mh-service/tests/media_keyframe_integration.rs |
+      #   | FIRE  | promtool rule test: tests/mh-alerts.test.yaml (Layer 3, scripts/alert-rule-tests.sh) | one stuck edge fires at 6m; quiet under the threshold, on an exit inside `for:`, and with no MC scraped; the threshold follows max() of MC's gauge |
+      #   |       | not live since 2026-11-28 (env-test 39 phase (f) deleted with its file) | the gauge's exits are in-process: mh-service/tests/media_keyframe_integration.rs |
       #   | APPLY | env-test 33: each selector of this expr | >= 1 series on a real pod |
       - alert: MHVideoEdgeStuckPending
         expr: |
@@ -1157,7 +1158,8 @@ groups:
       # forwarded{ingress}. Never add paused to a received total; no second
       # ingress counter. Guard on the denominator; `for:` = window.
       # DEMONSTRATION (ADR-0036 §11, both halves):
-      #   | FIRE  | NONE live; counter only, in-process: mh-service/tests/media_attribution_integration.rs (a_paused_stream_forwards_and_is_counted_as_a_paused_arrival) | paused counter rises; the ratio is not evaluated |
+      #   | FIRE  | promtool rule test: tests/mh-alerts.test.yaml (Layer 3, scripts/alert-rule-tests.sh) | 2% of ingress fires at 16m (egress forwards must not dilute it); quiet at 0.5%, through a toggle burst, and with no ingress |
+      #   |       | not live; counter only, in-process: mh-service/tests/media_attribution_integration.rs (a_paused_stream_forwards_and_is_counted_as_a_paused_arrival) | paused counter rises; the ratio is not evaluated there |
       #   | APPLY | env-test 33: each selector of this expr | >= 1 series on a real pod |
       - alert: MHPausedSourceIngress
         expr: |
@@ -1215,7 +1217,8 @@ groups:
       # is not client-reachable. Only-transport_mismatch on one pod may be one
       # misbehaving client, not skew: the annotation says check before rollback.
       # DEMONSTRATION (ADR-0036 §11, both halves):
-      #   | FIRE  | NONE live since 2026-11-28 (env-test 37 deleted) | each arm's counter is in-process: mh-service/tests/media_attribution_integration.rs, src/routing/tests.rs |
+      #   | FIRE  | promtool rule test: tests/mh-alerts.test.yaml (Layer 3, scripts/alert-rule-tests.sh) | recurring refused applies fire at 16m; ONE transport_mismatch drop fires 15m after it; quiet after a single apply burst and on other outcomes/reasons |
+      #   |       | not live since 2026-11-28 (env-test 37 deleted) | each arm's counter is in-process: mh-service/tests/media_attribution_integration.rs, src/routing/tests.rs |
       #   | APPLY | env-test 33: each selector of this expr | >= 1 series on a real pod |
       - alert: MHTransportInconsistent
         expr: |
