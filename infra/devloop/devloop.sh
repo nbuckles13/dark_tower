@@ -198,13 +198,25 @@ read_cargo_tool_version() {
     cargo_tool_version "${script_dir}/../../infra/cargo-tools.versions" "$tool" || exit 1
 }
 
+# ─── promtool pin (SSoT = the Kind Prometheus Deployment's image tag) ───
+# The image's promtool runs the alert-rule unit tests (scripts/alert-rule-tests.sh, Layer 3).
+# It must be the release the cluster evaluates the rules with, so the value comes from the
+# ONE reader of `image: prom/prometheus:vX.Y.Z`, shared with CI and the step's own version
+# check. The Dockerfile takes `ARG PROMETHEUS_VERSION` (no default; fails loud if unset).
+# shellcheck source=../lib/prometheus-version.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/prometheus-version.sh"
+read_prometheus_version() {
+    local script_dir="$1"
+    prometheus_image_version "${script_dir}/../../infra/kubernetes/observability/prometheus-config.yaml" || exit 1
+}
+
 # ─── Image build (the ONE build site) ───────────────────────────
 # Every pin is read here, once per build, and passed as a build arg; the previous image
 # is removed only after a successful build produced a different one.
 build_devloop_image() {
     local script_dir="$1" image="$2" old_image_id
     local RUST_VERSION NODE_VERSION SQLX_CLI_VERSION PNPM_PACKAGE_MANAGER PLAYWRIGHT_VERSION
-    local CARGO_NEXTEST_VERSION CARGO_LLVM_COV_VERSION CARGO_AUDIT_VERSION
+    local CARGO_NEXTEST_VERSION CARGO_LLVM_COV_VERSION CARGO_AUDIT_VERSION PROMETHEUS_VERSION
     echo "Building dev container image..."
     old_image_id=$(podman images -q "$image" 2>/dev/null || true)
     NODE_VERSION="$(read_node_version "$script_dir")"
@@ -215,6 +227,7 @@ build_devloop_image() {
     CARGO_NEXTEST_VERSION="$(read_cargo_tool_version "$script_dir" cargo-nextest)"
     CARGO_LLVM_COV_VERSION="$(read_cargo_tool_version "$script_dir" cargo-llvm-cov)"
     CARGO_AUDIT_VERSION="$(read_cargo_tool_version "$script_dir" cargo-audit)"
+    PROMETHEUS_VERSION="$(read_prometheus_version "$script_dir")"
     podman build --build-arg "RUST_VERSION=${RUST_VERSION}" \
         --build-arg "NODE_VERSION=${NODE_VERSION}" \
         --build-arg "SQLX_CLI_VERSION=${SQLX_CLI_VERSION}" \
@@ -222,6 +235,7 @@ build_devloop_image() {
         --build-arg "PLAYWRIGHT_VERSION=${PLAYWRIGHT_VERSION}" \
         --build-arg "CARGO_NEXTEST_VERSION=${CARGO_NEXTEST_VERSION}" \
         --build-arg "CARGO_LLVM_COV_VERSION=${CARGO_LLVM_COV_VERSION}" \
+        --build-arg "PROMETHEUS_VERSION=${PROMETHEUS_VERSION}" \
         --build-arg "CARGO_AUDIT_VERSION=${CARGO_AUDIT_VERSION}" -t "$image" "$script_dir"
     if [ -n "$old_image_id" ] && [ "$old_image_id" != "$(podman images -q "$image")" ]; then
         podman rmi "$old_image_id" 2>/dev/null || true

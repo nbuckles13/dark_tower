@@ -1,0 +1,15 @@
+# Alerts whose ONLY proof that the rule can fire is a promtool rule test in this
+# directory. scripts/alert-rule-tests.sh (Layer 3) fails if a name here has no firing
+# case in any *.test.yaml (REASON=fire-test-missing), or names an alert no rules file
+# defines (REASON=fire-test-unknown-alert).
+#
+# One alert name per line. Add a name in the same diff as its test. This is not the list
+# of every alert that has a test, and not a claim about alerts that are absent from it:
+# most rules in this tree still have no fire test (docs/TODO.md, "No alert rule is ever
+# tested for whether it can fire").
+#
+# These three lost their live FIRE probes when env-tests 37 and 39 were deleted
+# (2026-11-28); their rule comments in ../mh-alerts.yaml point here.
+MHVideoEdgeStuckPending
+MHPausedSourceIngress
+MHTransportInconsistent

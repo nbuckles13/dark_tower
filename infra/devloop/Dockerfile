@@ -4,8 +4,9 @@
 # Used by devloop.sh for isolated Claude Code execution.
 #
 # Build:  ./infra/devloop/devloop.sh --rebuild   (reads rust-toolchain.toml, .nvmrc, package.json
-#         packageManager, Cargo.lock, pnpm-lock.yaml and infra/cargo-tools.versions; passes
-#         RUST_VERSION, NODE_VERSION, PNPM_PACKAGE_MANAGER, SQLX_CLI_VERSION, PLAYWRIGHT_VERSION
+#         packageManager, Cargo.lock, pnpm-lock.yaml, infra/cargo-tools.versions and the Kind
+#         Prometheus Deployment's image tag; passes RUST_VERSION, NODE_VERSION,
+#         PNPM_PACKAGE_MANAGER, SQLX_CLI_VERSION, PLAYWRIGHT_VERSION, PROMETHEUS_VERSION
 #         and the CARGO_*_VERSION tool pins)
 # Rebuild weekly or when toolchain/dependencies change.
 # NOTE: none of those pins has a default; the build FAILS without them.
@@ -96,6 +97,20 @@ RUN curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kub
     && echo "$(cat /tmp/kubectl.sha256)  /usr/local/bin/kubectl" | sha256sum -c - \
     && chmod +x /usr/local/bin/kubectl \
     && rm -f /tmp/kubectl.sha256
+
+# promtool for the alert-rule unit tests (Layer 3, scripts/alert-rule-tests.sh).
+# Version contract: PROMETHEUS_VERSION is DERIVED, never typed here — devloop.sh reads the
+# Kind Deployment's `image: prom/prometheus:vX.Y.Z` (infra/kubernetes/observability/
+# prometheus-config.yaml) through infra/lib/prometheus-version.sh, so the promtool that
+# tests a rule is the release the cluster evaluates it with. No ARG default: an unset
+# value fails the build. The installer checks the tarball against the release's
+# sha256sums.txt and the installed binary's reported version; CI runs the same script.
+# The step itself re-checks the version at run time, so an image older than the manifest
+# reds Layer 3 with REASON=promtool-version-mismatch until the host rebuilds.
+ARG PROMETHEUS_VERSION
+COPY promtool-install.sh /usr/local/lib/devloop/promtool-install.sh
+RUN : "${PROMETHEUS_VERSION:?PROMETHEUS_VERSION build-arg is required — derived from infra/kubernetes/observability/prometheus-config.yaml; build via devloop.sh --rebuild}" \
+ && bash /usr/local/lib/devloop/promtool-install.sh "${PROMETHEUS_VERSION}" /usr/local/bin
 
 # Node.js + Claude Code CLI.
 # Version contract: NODE_VERSION is derived from the repo-root `.nvmrc` — the SINGLE
