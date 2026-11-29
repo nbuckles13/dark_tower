@@ -116,7 +116,9 @@ rejection cannot false-pass it:
   was reachable). No server-side signal is attributable to the failed attempt
   (MC's rejection counter is fleet-wide and is not read), so "it was MC's
   auth gate, not a transport failure" is proven in-process, by
-  `crates/mc-service/tests/join_tests.rs::test_join_wrong_meeting_id_returns_unauthorized`.
+  `crates/mc-service/tests/join_tests.rs::test_join_wrong_meeting_id_returns_unauthorized`
+  (wire reply, no participant added, and the `jwt_validation` count on
+  `mc_session_join_failures_total`).
 
 All three additionally assert that no `joined` bus event exists (a
 point-in-time scan after each spec's terminal condition — never a
