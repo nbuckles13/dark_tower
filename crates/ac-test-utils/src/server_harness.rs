@@ -57,6 +57,18 @@ impl TestAuthServer {
     /// * `Ok(TestAuthServer)` - Running server instance
     /// * `Err(anyhow::Error)` - If server spawn fails
     pub async fn spawn(pool: PgPool) -> Result<Self, anyhow::Error> {
+        Self::spawn_with_bootstrap_admin(pool, None).await
+    }
+
+    /// [`Self::spawn`] with `Config::bootstrap_admin` set, as AC runs when
+    /// `AC_BOOTSTRAP_ADMIN_CLIENT_ID` / `_SECRET` are configured. Only the
+    /// CONFIG is set: the harness does not run AC's startup, so a test that
+    /// needs the row calls `registration_service::ensure_bootstrap_admin`
+    /// itself.
+    pub async fn spawn_with_bootstrap_admin(
+        pool: PgPool,
+        bootstrap_admin: Option<ac_service::config::BootstrapAdmin>,
+    ) -> Result<Self, anyhow::Error> {
         // Use test master key from crypto_fixtures
         let master_key = test_master_key();
 
@@ -85,7 +97,7 @@ impl TestAuthServer {
                 ac_service::config::RECOMMENDED_REGISTRATION_RATE_LIMIT_MAX_ATTEMPTS,
             cluster_name: "test-cluster".to_string(),
             drain_seconds: 0,
-            bootstrap_admin: None,
+            bootstrap_admin,
         };
 
         // Create application state

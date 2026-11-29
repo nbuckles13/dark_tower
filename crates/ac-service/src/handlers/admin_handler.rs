@@ -817,9 +817,11 @@ pub async fn handle_update_client(
 /// Response shape `{"deleted": true}` is kept. Tokens already issued remain
 /// valid until `exp` (stateless JWTs, ADR-0007).
 ///
-/// The bootstrap admin client (`auth-admin`) is refused with 409: revoking it
-/// would make every later AC start refuse to boot, and no admin endpoint
-/// reactivates a client (`registration_service::deactivate_service`).
+/// The CONFIGURED bootstrap admin client (the row `AC_BOOTSTRAP_ADMIN_CLIENT_ID`
+/// names) is refused with 409: revoking it would make every later AC start
+/// refuse to boot, and no admin endpoint reactivates a client
+/// (`registration_service::deactivate_service`). Any other `auth-admin` row —
+/// a retired bootstrap admin — is revoked like any client.
 ///
 /// ADR-0011: Handler instrumented with skip_all to prevent PII leakage.
 #[instrument(name = "ac.admin.delete_client", skip_all, fields(status))]
@@ -828,7 +830,19 @@ pub async fn handle_delete_client(
     Extension(claims): Extension<crypto::Claims>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, AcError> {
-    match registration_service::deactivate_service(&state.pool, id, &claims.sub).await {
+    let bootstrap_admin_client_id = state
+        .config
+        .bootstrap_admin
+        .as_ref()
+        .map(|admin| admin.client_id.as_str());
+    match registration_service::deactivate_service(
+        &state.pool,
+        id,
+        &claims.sub,
+        bootstrap_admin_client_id,
+    )
+    .await
+    {
         Ok(_) => {
             tracing::Span::current().record("status", "success");
             tracing::info!(

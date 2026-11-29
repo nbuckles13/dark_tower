@@ -393,7 +393,7 @@ async fn audit_log_failure_emits_event_type_service_deactivated(pool: PgPool) {
 
     break_auth_events_inserts(&pool).await;
     let snap = MetricAssertion::snapshot();
-    let result = registration_service::deactivate_service(&pool, id, "admin").await;
+    let result = registration_service::deactivate_service(&pool, id, "admin", None).await;
     assert!(result.is_ok(), "audit failure is non-fatal: {result:?}");
     let (is_active,): (bool,) =
         sqlx::query_as("SELECT is_active FROM service_credentials WHERE credential_id = $1")
