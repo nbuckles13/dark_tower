@@ -1,0 +1,152 @@
+# Env-Test Counter Reads — allow-list (crates/env-tests/README.md §Counter rule)
+#
+# Consumed by `dt-guard env-test-counter-reads`
+# (crates/dt-guard/src/env_test_counter_reads.rs), invoked by the wrapper
+# beside this file. Typed `serde` deserialization with `deny_unknown_fields`,
+# so an unknown or misspelled key is a hard failure rather than a silently
+# ignored line.
+#
+# THE RULE
+#   A Layer-7 test (crates/env-tests, packages/web-app/e2e) must not WAIT on or
+#   ASSERT the value of a Prometheus counter: a counter is shared by every
+#   concurrently running test, so the test would pass or fail on another
+#   test's traffic. The guard flags every string literal that is a
+#   query-shaped reference to a counter. Each one must be listed here, and
+#   only these uses may be listed:
+#
+#     presence  the test checks that the series EXISTS (with its labels) —
+#               never its value, never a change in it.
+#     catalog   the literal is a metric NAME or label-shape entry (metric
+#               hygiene, alert-rule selector resolution, a series the test
+#               itself posts) — no value is read through it.
+#
+#   A counter whose value a test waits on or asserts is NOT listed here. It is
+#   fixed: assert what the test's own clients and probes observe, and leave
+#   "the event is counted" to the owning service's in-process tests.
+#
+# SCHEMA
+#   allowed: a list of
+#     file:    repo-relative path of a file in the guard's scan set.
+#     series:  the exact series name the guard reports, or "*" for every hit
+#              in a file that is a catalog as a whole (kind must be catalog).
+#              Prefer the exact name in a test file: "*" also covers the next
+#              counter someone adds there.
+#     kind:    presence | catalog
+#     reason:  mandatory, non-empty: why this is not a value read.
+#
+# THIS LIST CANNOT ROT
+#   An entry whose file is gone, or whose file no longer has a hit it covers,
+#   FAILS the guard (`stale_allow_entry`). Remove the entry with the code.
+
+allowed:
+  # --- Catalog modules: names and PromQL shapes, no Prometheus value read ----
+  - file: crates/env-tests/src/fixtures/metric_hygiene.rs
+    series: "*"
+    kind: catalog
+    reason: >-
+      The label-hygiene predicate and the eager-series name lists
+      (STORY_3_/STORY_4_ EAGER series, KUBE_STATE_SERIES) that tests 32 and 33
+      check for PRESENCE, plus the predicate's unit fixtures. `Series` is a
+      projection that drops the sample value, so nothing here can read one.
+  - file: crates/env-tests/src/fixtures/alert_rules_loaded.rs
+    series: "*"
+    kind: catalog
+    reason: >-
+      Pure PromQL/rule-file parsing (selectors, windows, marker injection) with
+      no Prometheus client in the module. One series name is matched to find a
+      rule's selector; every other hit is a parser unit-test expression.
+  - file: crates/env-tests/src/fixtures/client_frame_series.rs
+    series: "*"
+    kind: catalog
+    reason: >-
+      The exported names of the SDK frame counters. Test 31 POSTS series under
+      these names with a per-run marker and checks which names and kind labels
+      were stored for that marker; no value is read.
+  - file: packages/web-app/e2e/clientMetricNames.ts
+    series: "*"
+    kind: catalog
+    reason: >-
+      The client metric names the MCMediaMissingKeyMaterial rule selects,
+      compared set-equal to the names in the rule Prometheus LOADED (rule
+      configuration, not a series read).
+
+  # --- Test files: exact series only -----------------------------------------
+  - file: crates/env-tests/tests/10_auth_smoke.rs
+    series: http_requests_total
+    kind: presence
+    reason: >-
+      One of the name fragments looked for in AC's /metrics text to show
+      request metrics are exposed at all; a substring check, no value parsed.
+  - file: crates/env-tests/tests/29_mh_meeting_teardown.rs
+    series: mh_media_meeting_teardowns_total
+    kind: presence
+    reason: >-
+      Each zero-initialised outcome series must EXIST on the pinned pod (the
+      predicate is `|_| true`). The outcomes themselves are asserted from MH's
+      own EndMeeting replies, never from this counter.
+  - file: crates/env-tests/tests/30_observability.rs
+    series: mh_media_frames_forwarded_total
+    kind: presence
+    reason: >-
+      MH's eagerly-registered anchor: `count(...)` non-empty and the name in
+      the fetched set, so the label checks below it are not vacuous.
+  - file: crates/env-tests/tests/30_observability.rs
+    series: mh_media_frames_dropped_total
+    kind: presence
+    reason: >-
+      Every MediaDropReason series must be registered with its `reason`,
+      `direction` and `key_custody` labels; labels only, the value is not read.
+  - file: crates/env-tests/tests/31_gc_telemetry.rs
+    series: dt_client_media_frames_dropped_total
+    kind: presence
+    reason: >-
+      A series this test POSTS itself through GC with a per-run
+      `client_version` marker, then waits for that marked series to be
+      returned at all, and for the committed alert expression (marker injected
+      into every selector) to return a series. No other test can write the
+      marker, so both reads see only this run's own posts.
+  - file: crates/env-tests/tests/31_gc_telemetry.rs
+    series: dt_client_media_decoder_errors_total
+    kind: catalog
+    reason: >-
+      The name of a series this test POSTS itself with a per-run
+      `client_version` marker. It is read back only through the committed alert
+      expression with that marker injected into every selector, so the query
+      can match nothing but this run's own posts.
+  - file: crates/env-tests/tests/30_observability.rs
+    series: mc_actor_panics_total
+    kind: presence
+    reason: >-
+      The zero-init proof: a label combination no production path can create
+      must EXIST on every live MC pod (series count equals live-pod count).
+      Its value is not read.
+  - file: crates/env-tests/tests/31_gc_telemetry.rs
+    series: dt_client_media_frames_accepted_total
+    kind: catalog
+    reason: >-
+      The name of a series this test POSTS itself with a per-run
+      `client_version` marker. It is read back only through the committed alert
+      expression with that marker injected into every selector, so the query
+      can match nothing but this run's own posts.
+  - file: crates/env-tests/tests/32_media_metric_hygiene.rs
+    series: mh_media_frames_forwarded_total
+    kind: presence
+    reason: >-
+      The scrape anchor: `count(...)` non-empty and the name in the fetched
+      set, so the hygiene rules demonstrably inspected MH series.
+  - file: crates/env-tests/tests/32_media_metric_hygiene.rs
+    series: mh_media_stream_admission_total
+    kind: presence
+    reason: An eagerly-registered MH series required to be in the scrape by name.
+  - file: crates/env-tests/tests/32_media_metric_hygiene.rs
+    series: mc_media_slot_states_total
+    kind: presence
+    reason: >-
+      Zero-initialised per media kind at MC boot; required present with its
+      kind labels so the label-domain check has input. Labels only.
+  - file: crates/env-tests/tests/32_media_metric_hygiene.rs
+    series: mc_media_send_targets_total
+    kind: presence
+    reason: >-
+      Zero-initialised per media kind at MC boot; required present with its
+      kind labels so the label-domain check has input. Labels only.

@@ -1,7 +1,7 @@
 // Mirror-parity unit test for the per-instance Prometheus result parse — the TS
 // twin of the Rust `crates/env-tests/src/fixtures/metrics.rs` `#[cfg(test)]`
 // cases. Runs in the node tier (`pnpm test:unit` -> `vitest.node.config.ts`,
-// `include: tests/**/*.test.ts`) because `./instanceCounters` is pure and has NO
+// `include: tests/**/*.test.ts`) because `./instanceValues` is pure and has NO
 // `./env` import, so no E2E environment is needed.
 //
 // The two language families MUST keep identical semantics; these cases pin
@@ -14,7 +14,7 @@
 
 import { expect, test } from 'vitest';
 
-import { resultsToInstanceMap, type PromResultRow } from '../e2e/instanceCounters.js';
+import { resultsToInstanceMap, type PromResultRow } from '../e2e/instanceValues.js';
 
 const TEST_PROMQL = 'sum by (instance) (mc_participant_mh_status_total{state="connected"})';
 

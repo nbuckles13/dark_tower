@@ -654,7 +654,7 @@ async fn leg(pool: Arc<MhPool>, prom_url: &str) {
         let join = expr.replacen(" > ", " > bool ", 1);
         // Keyed by instance; only WHICH instances returned a series is read
         // (the `bool` comparison's 0/1 values are never looked at).
-        let joined = prom.instance_counter_map(&join).await;
+        let joined = prom.instance_value_map(&join).await;
         // Per POD, not a bare count: a count could be met by a stale or extra
         // instance standing in for a pod whose series is missing.
         let unmatched: Vec<String> = mh_pods

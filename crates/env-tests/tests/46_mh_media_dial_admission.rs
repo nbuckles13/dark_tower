@@ -161,7 +161,7 @@ async fn a_refreshed_dial_token_is_admitted_whatever_vacated_tag_1_carries() {
 
     // MC re-pushes every TTL/3 (jittered); the derived interval is published.
     let refresh = prom
-        .instance_counter_map("max by (instance) (mc_media_dial_token_refresh_interval_seconds)")
+        .instance_value_map("max by (instance) (mc_media_dial_token_refresh_interval_seconds)")
         .await
         .into_values()
         .fold(0.0_f64, f64::max);

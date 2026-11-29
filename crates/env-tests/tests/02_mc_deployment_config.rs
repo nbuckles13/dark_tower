@@ -537,7 +537,7 @@ async fn test_planned_transfer_margin_fits_inside_the_mh_drain_window() {
     let promql = format!("max by (instance) ({MH_DRAIN_WINDOW_SERIES})");
     let deadline = std::time::Instant::now() + GAUGE_PRESENT_BOUND;
     let windows = loop {
-        let map = prom.instance_counter_map(&promql).await;
+        let map = prom.instance_value_map(&promql).await;
         let windows: Vec<(String, Option<f64>)> = pods
             .serving
             .iter()

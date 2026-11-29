@@ -24,15 +24,15 @@
 // with no `pod` target_label, so `instance` = pod IP:port is the per-pod
 // identity, fresh on every rollover
 // (`infra/kubernetes/observability/prometheus.yml`). Parsing lives in
-// `./instanceCounters` (pure, node-tested).
+// `./instanceValues` (pure, node-tested).
 
 import { e2eEnv } from './env.js';
 import {
   formatInstanceMap,
   resultsToInstanceMap,
-  type InstanceCounters,
+  type InstanceValues,
   type PromResultRow,
-} from './instanceCounters.js';
+} from './instanceValues.js';
 import { clientNamesIn } from './clientMetricNames.js';
 import { MC_SCRAPE_JOB } from './mhLegRules.js';
 
@@ -50,10 +50,10 @@ interface PromQueryResponse {
  * yields an EMPTY map, the legitimately-zero case. Query/transport/status
  * failures THROW (global-setup proved Prometheus healthy; a failure here is a
  * real problem, NOT an absent series) — the fail-loud contract the Rust twin
- * (`instance_counter_map`) now matches. Empty-vector and query-error are kept
+ * (`instance_value_map`) now matches. Empty-vector and query-error are kept
  * strictly distinct.
  */
-async function promInstantByInstance(promql: string): Promise<InstanceCounters> {
+async function promInstantByInstance(promql: string): Promise<InstanceValues> {
   return resultsToInstanceMap(promql, await promInstantRows(promql));
 }
 

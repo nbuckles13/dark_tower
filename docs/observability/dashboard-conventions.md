@@ -324,10 +324,14 @@ through the apiserver proxy, the slowest target in the cluster — for no reader
 service jobs' own timeout is clamped to their interval by the same rule; that is recorded in the
 config as a decision, with its failure mode (`up == 0` on the job).
 
-**The env-tests depend on this key.** Their stability-wait settle
-(`crates/env-tests/src/fixtures/metrics.rs`, `SERVICE_JOB_SCRAPE_SETTLE`) is derived from the
-service jobs' cadence and checked against the LIVE config before every wait; a cadence change here
-without that constant fails them loudly (`settle-not-above-scrape-interval`), never vacuously.
+**One env-test reads this key, from the LIVE config.** `crates/env-tests/tests/33_alert_rules_loaded.rs`
+derives the anchored alert `for:` bounds from the largest service-job `scrape_interval` Prometheus
+reports at `/api/v1/status/config` (`crates/env-tests/src/fixtures/metrics.rs`,
+`max_service_job_scrape_interval`), so a cadence change here flows into that check with no
+constant to keep in step; an interval it cannot read fails as `COULD-NOT-EVALUATE`, never as a
+default. No env-test waits on a scrape any more: the stability-wait settle that used to be derived
+from this cadence was removed with the counter waits it served (`crates/env-tests/README.md`,
+"Counter rule").
 
 ### What remains of D1: the mechanism
 

@@ -29,6 +29,7 @@ pub mod cross_boundary_scope;
 pub mod dashboard_panels;
 pub mod docker_context;
 pub mod env_config;
+pub mod env_test_counter_reads;
 pub mod force_delete_ban;
 pub mod grafana_datasources;
 pub mod gsa_sync;

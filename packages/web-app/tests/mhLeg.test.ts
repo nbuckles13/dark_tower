@@ -8,7 +8,7 @@ import { describe, expect, test } from 'vitest';
 import { readRepo as read, strConst } from './_rustSource.js';
 
 import type { BusHandlerSet } from '../src/lib/e2eBus.js';
-import { instanceForPodIp } from '../e2e/instanceCounters.js';
+import { instanceForPodIp } from '../e2e/instanceValues.js';
 import {
   GC_MH_LOAD_REPORT_INTERVAL_KEY,
   GC_MH_STALENESS_MULTIPLIER_KEY,
