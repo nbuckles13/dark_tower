@@ -3,7 +3,7 @@
 // it a second time (dt-guard bin-lib-single-compile).
 use ac_service::config::{self, Config};
 use ac_service::handlers::auth_handler::AppState;
-use ac_service::services::key_management_service;
+use ac_service::services::{key_management_service, registration_service};
 use ac_service::{observability, routes};
 use common::secret::ExposeSecret;
 use std::net::SocketAddr;
@@ -151,6 +151,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
 
     info!("Signing keys initialized");
+
+    // Ensure the bootstrap admin credential, when one is configured (both
+    // AC_BOOTSTRAP_ADMIN_* unset = nothing happens). An existing row that
+    // disagrees with the configuration refuses boot; it is never rewritten.
+    registration_service::ensure_bootstrap_admin(
+        &db_pool,
+        config.bootstrap_admin.as_ref(),
+        config.bcrypt_cost,
+    )
+    .await
+    .map_err(|e| {
+        error!("Bootstrap admin check failed: {}", e);
+        e
+    })?;
 
     // Initialize key management metric gauges from current DB state
     // This ensures gauges reflect actual state after restarts (not zero)

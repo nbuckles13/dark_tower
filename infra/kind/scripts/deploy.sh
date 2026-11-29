@@ -1917,7 +1917,10 @@ seed_test_data() {
     #   global-controller / global-controller-secret-dev-001
     #   meeting-controller / meeting-controller-secret-dev-002
     #   media-handler / media-handler-secret-dev-003
-    #   test-client / test-client-secret-dev-999
+    #
+    # No test client is seeded: a test creates its own through AC's admin API,
+    # with the bootstrap admin credential (Secret `ac-bootstrap-admin`,
+    # provision.sh:create_ac_bootstrap_admin_secret).
 
     # Insert credentials using idempotent ON CONFLICT DO UPDATE.
     # ON_ERROR_STOP=1: without it psql can exit 0 after a failed statement, so a
@@ -1929,8 +1932,7 @@ INSERT INTO service_credentials (client_id, client_secret_hash, service_type, re
 VALUES
     ('global-controller', '\$2b\$12\$Gcm3fKCVQzVeCKBkVumWeu9MpAqayxTo08p4aS7xScQTCK8Fi6nBu', 'global-controller', 'us-west-2', ARRAY['service.write.mc', 'internal:meeting-token'], true),
     ('meeting-controller', '\$2b\$12\$BX5OkdvGLfsj6eTM89qkGe/mPpU2nf2aAXDK7v5sedsndrwUmG6dm', 'meeting-controller', 'us-west-2', ARRAY['service.write.mh', 'service.write.gc'], true),
-    ('media-handler', '\$2b\$12\$DpQDslp37I3UFi.IBC24NOCnMWcPKkdiDO96FEACLVoXqVyYEhyZa', 'media-handler', 'us-west-2', ARRAY['service.write.mc', 'service.write.gc'], true),
-    ('test-client', '\$2b\$12\$DpBLvWIsdO2j3a8dhx0VwOd8kLdZ4/szjsuZVm.TX.z4fxjlWzOny', 'global-controller', NULL, ARRAY['test:all'], true)
+    ('media-handler', '\$2b\$12\$DpQDslp37I3UFi.IBC24NOCnMWcPKkdiDO96FEACLVoXqVyYEhyZa', 'media-handler', 'us-west-2', ARRAY['service.write.mc', 'service.write.gc'], true)
 ON CONFLICT (client_id) DO UPDATE SET
     client_secret_hash = EXCLUDED.client_secret_hash,
     service_type = EXCLUDED.service_type,

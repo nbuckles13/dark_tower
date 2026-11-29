@@ -313,12 +313,11 @@ cargo test -p env-tests --features all          # Everything
 | `resilience` | Pod restarts, chaos | ~5min |
 | `all` | All of the above | ~10min |
 
-**Pre-seeded test credentials:**
-- Client ID: `test-client`
-- Client Secret: `test-client-secret-dev-999`
-- Scope: `test:all`
-
-These credentials are automatically seeded by `deploy.sh` for env-tests.
+**Service clients:** none is seeded for tests. Each env-test creates its own through AC's
+admin API with the cluster's bootstrap admin credential (Secret
+`dark-tower/ac-bootstrap-admin`, exported to the suite by `scripts/layer7.sh` as
+`ENV_TEST_ADMIN_CLIENT_ID` / `ENV_TEST_ADMIN_CLIENT_SECRET`). See
+`crates/env-tests/README.md`, "Service Credentials".
 
 **Why separate test database?**
 - Different port (5433 vs 5432) avoids conflicts with dev cluster

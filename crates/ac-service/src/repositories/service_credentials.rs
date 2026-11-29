@@ -35,6 +35,35 @@ pub async fn create_service_credential(
     Ok(credential)
 }
 
+/// Create a service credential unless one with this `client_id` already
+/// exists. `None` when it does: the existing row is left untouched, so of
+/// several concurrent callers exactly one gets `Some`.
+pub async fn create_if_absent(
+    pool: &PgPool,
+    client_id: &str,
+    client_secret_hash: &str,
+    service_type: &str,
+    scopes: &[String],
+) -> Result<Option<ServiceCredential>, AcError> {
+    sqlx::query_as::<_, ServiceCredential>(
+        r#"
+        INSERT INTO service_credentials (client_id, client_secret_hash, service_type, scopes)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT (client_id) DO NOTHING
+        RETURNING
+            credential_id, client_id, client_secret_hash, service_type, region, scopes,
+            is_active, created_at, updated_at
+        "#,
+    )
+    .bind(client_id)
+    .bind(client_secret_hash)
+    .bind(service_type)
+    .bind(scopes)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| AcError::Database(format!("Failed to create service credential: {}", e)))
+}
+
 /// Get service credential by client_id
 pub async fn get_by_client_id(
     pool: &PgPool,

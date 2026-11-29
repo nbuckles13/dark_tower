@@ -1064,6 +1064,64 @@ __self_heal_cluster() {
 }
 
 # -----------------------------------------------------------------------------
+# AC bootstrap admin credential (Phase 1h)
+# -----------------------------------------------------------------------------
+
+# The Secret holding AC's bootstrap admin client (the one `admin:services` credential), and
+# its two keys. Created by infra/kind/scripts/provision.sh:create_ac_bootstrap_admin_secret
+# and wired into AC by the Kind overlay; the key names are AC's own variable names.
+BOOTSTRAP_ADMIN_SECRET="ac-bootstrap-admin"
+
+# Read the bootstrap admin client id + secret from the cluster and export them to the
+# env-test suite (ENV_TEST_ADMIN_CLIENT_ID / ENV_TEST_ADMIN_CLIENT_SECRET). Each test creates
+# its OWN service client through AC's admin API with a token for this credential
+# (crates/env-tests/src/fixtures/auth_client.rs, create_owned_client) — nothing is seeded.
+#
+# NEVER ECHOED. The secret exists only in shell variables and the exported environment (so
+# EVERY later child of this script inherits it — the suites, but also the build and the
+# probes; accepted for a per-cluster random credential of a disposable Kind cluster): it is
+# not printed, not written to a file, never an argument of an external command (jq decodes it
+# from kubectl's stdout; the split below is pure parameter expansion, no here-string — bash
+# backs those with a temp file), and the failure banners name the Secret and its keys, never
+# a value. kubectl's stderr (the only thing logged) carries no Secret data.
+#
+# ONE token for every way the credential can be unavailable — the Secret is absent, cannot be
+# read, or lacks a non-empty value under either key: bootstrap-admin-secret-missing, OPERATOR
+# lane, decided pre-suite. A suite that started without it would fail every service-token
+# test at AC and bill a provisioning fact to the diff.
+# Args: $1=kube context
+__export_bootstrap_admin() {
+  local context="$1" pair id secret
+  local err="${DEVLOOP_TMP}/layer-7-bootstrap-admin.stderr.log"
+  local fix="the Secret is created at PROVISION (infra/kind/scripts/provision.sh:create_ac_bootstrap_admin_secret), and only if absent — a cluster provisioned before that step existed has none. Check: kubectl --context ${context} -n dark-tower get secret ${BOOTSTRAP_ADMIN_SECRET}. Do NOT hand-create one beside a database that already holds the bootstrap admin row with another secret (AC refuses to boot on a mismatch): re-provision the cluster ('dev-cluster provision' rebuilds it when the blueprint changed; otherwise 'dev-cluster recreate'), then re-run Layer 7"
+  # Two lines out of jq: the id, then the secret. A missing/empty/non-string key makes jq
+  # FAIL (error()), never print a blank line that could be mistaken for a value. So does a
+  # value holding a line break ANYWHERE, decided inside jq: $(...) strips trailing newlines,
+  # so a Secret made from a file ending in one would otherwise be exported one byte short of
+  # what AC hashed, and every admin login would be a 401.
+  pair="$("$KUBECTL_BIN" --context "$context" -n dark-tower get secret "$BOOTSTRAP_ADMIN_SECRET" -o json 2>"$err" \
+    | jq -r '.data as $d
+        | ["AC_BOOTSTRAP_ADMIN_CLIENT_ID", "AC_BOOTSTRAP_ADMIN_CLIENT_SECRET"][]
+        | ($d[.] // "") as $v
+        | (if ($v | type) == "string" and ($v | length) > 0 then ($v | @base64d) else error("no value under key " + .) end) as $plain
+        | if ($plain | test("[\\r\\n]")) then error("the value under key " + . + " contains a line break") else $plain end' \
+      2>>"$err")" \
+    || precondition_fail bootstrap-admin-secret-missing \
+      "could not read AC's bootstrap admin credential from Secret dark-tower/${BOOTSTRAP_ADMIN_SECRET} in context ${context} (absent, unreadable, or missing a key): $(tail -n 3 "$err" | tr '\n' ' ') — without it no test can create its own service client, so neither suite is run" \
+      "$fix"
+  id="${pair%%$'\n'*}"
+  secret="${pair#*$'\n'}"
+  # Exactly two non-empty lines. A decoded value that itself contains a newline, or a short
+  # read, lands here rather than exporting a truncated credential.
+  if [[ "$pair" != *$'\n'* || -z "$id" || -z "$secret" || "$secret" == *$'\n'* ]]; then
+    precondition_fail bootstrap-admin-secret-missing \
+      "Secret dark-tower/${BOOTSTRAP_ADMIN_SECRET} in context ${context} does not hold exactly one single-line value under each of AC_BOOTSTRAP_ADMIN_CLIENT_ID and AC_BOOTSTRAP_ADMIN_CLIENT_SECRET" \
+      "$fix"
+  fi
+  export ENV_TEST_ADMIN_CLIENT_ID="$id" ENV_TEST_ADMIN_CLIENT_SECRET="$secret"
+}
+
+# -----------------------------------------------------------------------------
 # Per-run organization (Phase 1h, R-7)
 # -----------------------------------------------------------------------------
 
@@ -1352,6 +1410,10 @@ __layer7_main() {
   fi
   # The MH pool tool for the env-tests, bound to THIS cluster (resolved just above).
   __env_test_export_mh_pool "$cluster_name"
+  # AC's bootstrap admin credential, read from THIS cluster and exported (never echoed) for
+  # the suites to create their own service clients with. Before the org is provisioned: a
+  # cluster without the Secret must not gain an organization nobody will use.
+  __export_bootstrap_admin "$(__kind_context "$cluster_name")"
   # Folded into org-provision-failed with an explicit cause rather than a sixth token: the
   # runbook is scoped at five and this cause is too rare to earn a dedicated row (@operations).
   run_org="$(__generate_org_subdomain)" || precondition_fail org-provision-failed \
@@ -1666,6 +1728,8 @@ __layer7_main() {
     # this value and hard-throws if both are set and the host label disagrees, so exporting it
     # here would trip that check on the first mismatch. One knob, one encoding.
     export E2E_ORG_SUBDOMAIN="$ENV_TEST_ORG_SUBDOMAIN"
+    # AC's bootstrap admin credential (Phase 1h), the same value the Rust suite got. Never echoed.
+    export E2E_ADMIN_CLIENT_ID="$ENV_TEST_ADMIN_CLIENT_ID" E2E_ADMIN_CLIENT_SECRET="$ENV_TEST_ADMIN_CLIENT_SECRET"
     export VITE_AC_PROXY_TARGET="$ENV_TEST_AC_URL" VITE_GC_PROXY_TARGET="$ENV_TEST_GC_URL"
     # Browser telemetry endpoint: set ONCE, in packages/web-app/playwright.config.ts
     # (webServer env, which wins over this environment for the dev server it starts),

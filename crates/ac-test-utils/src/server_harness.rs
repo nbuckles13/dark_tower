@@ -85,6 +85,7 @@ impl TestAuthServer {
                 ac_service::config::RECOMMENDED_REGISTRATION_RATE_LIMIT_MAX_ATTEMPTS,
             cluster_name: "test-cluster".to_string(),
             drain_seconds: 0,
+            bootstrap_admin: None,
         };
 
         // Create application state

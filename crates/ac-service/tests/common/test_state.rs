@@ -56,6 +56,7 @@ pub fn make_app_state(pool: PgPool) -> Arc<AppState> {
             ac_service::config::RECOMMENDED_REGISTRATION_RATE_LIMIT_MAX_ATTEMPTS,
         cluster_name: "test-cluster".to_string(),
         drain_seconds: 0,
+        bootstrap_admin: None,
     };
     Arc::new(AppState { pool, config })
 }

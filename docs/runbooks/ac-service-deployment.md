@@ -479,6 +479,8 @@ psql $DATABASE_URL
 | `AC_CLUSTER_NAME` | **Yes** (no code default since 2026-11-15) | Prefix of every signing-key `kid` (initial key and rotations). Validated `^[a-z0-9][a-z0-9-]{0,62}$` (it lands in JWT headers and the JWKS). Replaces the former `CLUSTER_NAME` (startup, default `us`) / `AC_CLUSTER_NAME` (rotation, default `default`) split: one key, read once. Existing keys are unaffected (kids are resolved by exact JWKS lookup); only a fresh database's first kid prefix changes. | — (config.env) | `dark-tower-prod` |
 | `AC_DRAIN_SECONDS` | **Yes** (no code default since 2026-11-15) | Seconds AC keeps serving in-flight requests after SIGTERM. Bounds `0..=30` (inside `terminationGracePeriodSeconds`, 35); unparseable refuses boot (it used to be masked as 30). | — (config.env `30`) | `0` (local) |
 | `JWT_CLOCK_SKEW_SECONDS` | **Yes** (no code default since 2026-11-15) | Token `iat`/`exp` tolerance. Bounds `(0, 600]`; below 60 warns. | — (config.env `300`) | `300` |
+| `AC_BOOTSTRAP_ADMIN_CLIENT_ID` | No — optional, **as a pair** with the secret | Client id of the bootstrap admin credential AC ensures at startup. 1-255 bytes. Set with `AC_BOOTSTRAP_ADMIN_CLIENT_SECRET` or not at all: one without the other refuses boot. See [Bootstrap admin client](#bootstrap-admin-client). | Unset (nothing is bootstrapped) | `ac-bootstrap-admin` |
+| `AC_BOOTSTRAP_ADMIN_CLIENT_SECRET` | No — optional, **as a pair** with the id (secret) | The bootstrap admin credential's secret, taken verbatim. 32-72 bytes (bcrypt ignores bytes past 72); outside that refuses boot. | Unset | `hex(random_32_bytes)` |
 | `BCRYPT_COST` | **Yes** (no code default since 2026-11-15) | Hash cost for client secrets/passwords. Bounds `[10, 14]`; below 12 warns. Affects NEW hashes only. | — (config.env `12`) | `12` |
 | `OTEL_ENABLED` | No | Master switch for OpenTelemetry tracing. When `true`, AC initializes the OTLP exporter at startup and **fails readiness if the collector is unreachable** (fail-hard at init, R-54). Default-off keeps AC bootable without a collector. | `false` | `true` (Kind/dev) |
 | `OTLP_ENDPOINT` | When `OTEL_ENABLED=true` | OTLP-gRPC collector endpoint. **Must** include the `http://` scheme (parsed via tonic `Endpoint`; a bare `host:port` fails at init). Consumed only when `OTEL_ENABLED=true`. | `""` | `http://otel-collector.dark-tower:4317` |
@@ -563,6 +565,69 @@ kubectl rollout restart statefulset/ac-service -n dark-tower
 Rotating `AC_HASH_SECRET` changes every correlation hash (ADR-0011): hashes logged before and
 after the rotation no longer match, so log correlation across the rotation is lost. Nothing
 persisted depends on it.
+
+### Bootstrap admin client
+
+`/api/v1/admin/*` (create, list, narrow, revoke and rotate service clients) requires the
+`admin:services` scope, which no service type holds. The one credential that does is the
+**bootstrap admin**, which AC ensures at startup from `AC_BOOTSTRAP_ADMIN_CLIENT_ID` and
+`AC_BOOTSTRAP_ADMIN_CLIENT_SECRET`
+(`crates/ac-service/src/services/registration_service.rs`, `ensure_bootstrap_admin`):
+
+| State at startup | What AC does |
+|------------------|--------------|
+| Both variables unset | Nothing. No admin credential is created or checked. This is the production base manifests' state: they reference neither variable. |
+| One set without the other; id empty or over 255 bytes; secret outside 32-72 bytes | Refuses to boot (`Invalid bootstrap admin configuration: ...`). The secret is never printed, only its length. |
+| No row for the client id | Inserts one: `service_type = auth-admin`, scopes exactly `admin:services`, active, the secret bcrypt-hashed at `BCRYPT_COST`. Writes a `service_registered` audit row with `{"bootstrap": true}` and logs `Bootstrap admin credential created`. The insert is `ON CONFLICT DO NOTHING`, so replicas starting together create exactly one row. |
+| The row exists | **Never writes it.** Verifies the type, the active flag, the scopes and the secret, logs `Bootstrap admin credential verified`, and refuses to boot on any mismatch (`Bootstrap admin check failed: ...`). |
+
+`auth-admin` is not a service type the admin API knows: the API can neither create a client
+of that type nor change the scopes of one, and no service accepts it as a caller type. It
+can rotate the bootstrap admin's secret and revoke it like any other client.
+
+**AC refuses to boot — `Bootstrap admin check failed`.** The message names the mismatch:
+
+- *`AC_BOOTSTRAP_ADMIN_CLIENT_SECRET is not its secret`* — the configured secret and the
+  stored hash diverged (the Secret was regenerated or edited beside a database that kept
+  the row, or the secret was rotated through the API without updating the Secret). AC does
+  not overwrite the stored secret, because that would silently leave whoever changed the
+  configuration in control of the admin credential. Restore the previous value in the
+  Secret; or, if it is lost, rotate with a still-valid admin token
+  (`POST /api/v1/admin/clients/{id}/rotate-secret`) and store the returned secret. With no
+  valid admin token and no old secret, the row must be repaired in the database by the
+  `database` owner — there is deliberately no flag that makes AC adopt a new secret.
+- *`is deactivated`* — the credential was revoked (`DELETE /api/v1/admin/clients/{id}`).
+  AC never reactivates it. Configure a different client id (a new row is created) or
+  unset both variables.
+- *`its scopes are [...]`* / *`an existing credential of service_type ...`* — the configured
+  id names a row that is not the bootstrap admin AC would have created. Configure another id.
+
+**Rotation.** `POST /api/v1/admin/clients/{id}/rotate-secret` with an admin token, then put
+the returned secret in the Secret and roll AC. Roll order matters only in that a pod started
+between the two steps refuses to boot; running pods are unaffected, and tokens already
+issued stay valid until they expire (1 hour).
+
+**Lockout.** Like every service credential, the bootstrap admin is locked for the
+rate-limit window (`AC_RATE_LIMIT_WINDOW_MINUTES`) after `AC_RATE_LIMIT_MAX_ATTEMPTS` failed
+token requests, so anyone who knows its client id can deny admin token issuance for that
+window. Startup verification is unaffected.
+
+**Kind dev cluster.** `infra/kind/scripts/provision.sh` (`create_ac_bootstrap_admin_secret`)
+creates Secret `dark-tower/ac-bootstrap-admin` with a random secret, only if it is absent,
+and the Kind overlay
+(`infra/kubernetes/overlays/kind/services/ac-service/statefulset-bootstrap-admin-patch.yaml`)
+wires both keys into AC. Get an admin token:
+
+```bash
+ADMIN_JSON=$(kubectl -n dark-tower get secret ac-bootstrap-admin -o json)
+ADMIN_ID=$(jq -r '.data.AC_BOOTSTRAP_ADMIN_CLIENT_ID | @base64d' <<<"$ADMIN_JSON")
+ADMIN_SECRET=$(jq -r '.data.AC_BOOTSTRAP_ADMIN_CLIENT_SECRET | @base64d' <<<"$ADMIN_JSON")
+unset ADMIN_JSON
+ADMIN_TOKEN=$(curl -sf -X POST http://localhost:8082/api/v1/auth/service/token \
+  -H 'Content-Type: application/json' \
+  -d "{\"grant_type\":\"client_credentials\",\"client_id\":\"$ADMIN_ID\",\"client_secret\":\"$ADMIN_SECRET\"}" \
+  | jq -r .accessToken)
+```
 
 ### Kubernetes ConfigMap
 
@@ -749,6 +814,12 @@ psql $DATABASE_URL
   listing every existing key too (the create|apply pattern replaces the whole secret)
 - `Missing required environment variable: <KEY>` in the logs: a required ConfigMap key is
   absent — every AC behaviour key is required since 2026-11-15 (Configuration Reference)
+- `CreateContainerConfigError: secret "ac-bootstrap-admin" not found` (Kind): the cluster was
+  provisioned before that Secret existed. Re-provision the cluster; do not hand-create the
+  Secret beside a database that already holds the bootstrap admin row
+  ([Bootstrap admin client](#bootstrap-admin-client))
+- `Invalid bootstrap admin configuration` / `Bootstrap admin check failed` in the logs: see
+  [Bootstrap admin client](#bootstrap-admin-client)
 
 **Resolution:**
 
@@ -1019,8 +1090,10 @@ jq '.keys[0].kid' # Should match pattern: auth-{cluster}-{year}-{seq}
 **Purpose:** Verify end-to-end token issuance flow.
 
 **Prerequisites:**
-- Test service credentials registered in database
-- Or use admin credentials to register new service
+- A service client's credentials. No test client is seeded: create one through the admin
+  API with a bootstrap admin token ([Bootstrap admin client](#bootstrap-admin-client)):
+  `curl -sf -X POST http://localhost:8082/api/v1/admin/clients -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' -d '{"service_type":"media-handler"}'`
+  returns `client_id` and `client_secret` (shown once).
 
 **Test with existing credentials:**
 
@@ -1030,9 +1103,8 @@ kubectl port-forward -n dark-tower ac-service-0 8082:8082 &
 
 # Request service token (replace credentials)
 curl -i -X POST http://localhost:8082/api/v1/auth/service/token \
-  -H "Content-Type: application/x-www-form-urlencoded" \
-  -u "test-client-id:test-client-secret" \
-  -d "grant_type=client_credentials"
+  -u "$CLIENT_ID:$CLIENT_SECRET" \
+  -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials"}'
 
 # Expected response:
 # HTTP/1.1 200 OK
@@ -1061,8 +1133,8 @@ kill %1
 ```bash
 # Extract accessToken from response
 ACCESS_TOKEN=$(curl -s -X POST http://localhost:8082/api/v1/auth/service/token \
-  -u "test-client-id:test-client-secret" \
-  -d "grant_type=client_credentials" | jq -r '.accessToken')
+  -u "$CLIENT_ID:$CLIENT_SECRET" \
+  -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials"}' | jq -r '.accessToken')
 
 # Decode JWT header (without verification)
 echo $ACCESS_TOKEN | cut -d. -f1 | base64 -d 2>/dev/null | jq .

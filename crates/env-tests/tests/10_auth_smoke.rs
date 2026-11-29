@@ -1,13 +1,14 @@
 //! P0 Smoke Tests: Authentication
 //!
-//! Basic authentication flow tests using pre-seeded credentials.
+//! Basic authentication flow tests. Each test creates its own service client through AC's
+//! admin API (`AuthClient::create_owned_client`); nothing is seeded.
 //!
 //! Edge-sum (concurrent Σ P×(N+M)): 0
 
 #![cfg(feature = "smoke")]
 
 use env_tests::cluster::ClusterConnection;
-use env_tests::fixtures::auth_client::{TokenRequest, DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET};
+use env_tests::fixtures::auth_client::TokenRequest;
 use env_tests::fixtures::AuthClient;
 
 /// Helper to create a cluster connection for tests.
@@ -22,18 +23,26 @@ async fn test_token_issuance_with_valid_credentials() {
     let cluster = cluster().await;
     let auth_client = AuthClient::new(&cluster.ac_base_url);
 
-    let request =
-        TokenRequest::client_credentials(DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET, "test:all");
+    // Stands in for a media handler; one scope, so "the token carries the registered
+    // scopes" is not trivially true of an empty set.
+    let client = auth_client
+        .create_owned_client("media-handler", &["service.write.gc"])
+        .await;
 
     let token_response = auth_client
-        .issue_token(request)
+        .issue_token(client.token_request())
         .await
         .expect("Token issuance should succeed with valid credentials");
 
     assert_eq!(token_response.token_type, "Bearer");
     assert!(!token_response.access_token.is_empty());
     assert!(token_response.expires_in > 0);
-    assert_eq!(token_response.scope, "test:all");
+    assert_eq!(
+        token_response.scope,
+        client.scope(),
+        "the token's scope is exactly the client's registered scopes"
+    );
+    assert_eq!(token_response.scope, "service.write.gc");
 }
 
 #[tokio::test]
@@ -41,7 +50,9 @@ async fn test_token_issuance_rejected_invalid_credentials() {
     let cluster = cluster().await;
     let auth_client = AuthClient::new(&cluster.ac_base_url);
 
-    let request = TokenRequest::client_credentials(DEV_TEST_CLIENT_ID, "wrong-secret", "test:all");
+    // The test's own client: the failed attempt counts against no other test.
+    let client = auth_client.create_owned_client("media-handler", &[]).await;
+    let request = TokenRequest::client_credentials(&client.client_id, "wrong-secret", "");
 
     let result = auth_client.issue_token(request).await;
 
@@ -192,14 +203,17 @@ async fn test_rate_limiting_enabled() {
 async fn test_rate_limiting_via_requests(cluster: &ClusterConnection) {
     let auth_client = AuthClient::new(&cluster.ac_base_url);
 
+    // The lockout is per credential, so this burns a client created for the purpose —
+    // never one another test holds.
+    let burned = auth_client.create_owned_client("media-handler", &[]).await;
+
     // Send rapid requests - eventually should hit rate limit
     let mut got_rate_limited = false;
     let max_requests = 100; // Should hit rate limit well before this
 
     for i in 0..max_requests {
         // Use invalid credentials to avoid consuming valid tokens
-        let request =
-            TokenRequest::client_credentials(DEV_TEST_CLIENT_ID, "wrong-secret-xxx", "test:all");
+        let request = TokenRequest::client_credentials(&burned.client_id, "wrong-secret-xxx", "");
 
         let result = auth_client.issue_token(request).await;
 

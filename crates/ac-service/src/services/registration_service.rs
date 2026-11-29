@@ -1,13 +1,16 @@
+use crate::config::BootstrapAdmin;
 #[cfg(test)]
 use crate::config::RECOMMENDED_MIN_BCRYPT_COST;
 use crate::crypto;
 use crate::errors::AcError;
+use crate::middleware::auth::ADMIN_SERVICES_SCOPE;
 use crate::models::{AuthEventType, RegisterServiceResponse, ServiceCredential, ServiceType};
 use crate::observability::metrics::record_audit_log_failure;
 use crate::repositories::{auth_events, service_credentials};
 use common::secret::{ExposeSecret, SecretString};
 use sqlx::PgPool;
 use std::str::FromStr;
+use thiserror::Error;
 use uuid::Uuid;
 
 /// Register a new service and generate credentials
@@ -131,8 +134,10 @@ impl ScopeRejection {
 ///
 /// Policy (ADR-0003 Component 2, auth-controller ruling A1): PUT may only
 /// NARROW — every requested scope must be in the credential's
-/// `ServiceType::default_scopes()` (the SSoT). An unparseable stored
-/// `service_type` permits nothing (fail closed). An empty list is allowed.
+/// `ServiceType::default_scopes()` (the SSoT); an empty list is allowed. A
+/// stored `service_type` that is not a `ServiceType` — the bootstrap admin's
+/// [`BOOTSTRAP_ADMIN_SERVICE_TYPE`] — cannot be re-scoped at all, not even to
+/// the empty list (fail closed).
 fn check_scopes(service_type: &str, requested: &[String]) -> Result<(), ScopeRejection> {
     if requested.len() > MAX_SCOPES_PER_CLIENT {
         return Err(ScopeRejection::TooMany);
@@ -152,9 +157,10 @@ fn check_scopes(service_type: &str, requested: &[String]) -> Result<(), ScopeRej
             return Err(ScopeRejection::InvalidCharacters);
         }
     }
-    let permitted = ServiceType::from_str(service_type)
-        .map(|t| t.default_scopes())
-        .unwrap_or_default();
+    let Ok(svc_type) = ServiceType::from_str(service_type) else {
+        return Err(ScopeRejection::NotPermitted);
+    };
+    let permitted = svc_type.default_scopes();
     if requested.iter().any(|s| !permitted.contains(s)) {
         return Err(ScopeRejection::NotPermitted);
     }
@@ -350,6 +356,139 @@ async fn refuse_rotation_of_inactive(
     )
     .await;
     AcError::Conflict(CLIENT_DEACTIVATED_MESSAGE)
+}
+
+/// `service_credentials.service_type` of the bootstrap admin credential, and
+/// the `service_type` claim of its tokens.
+///
+/// Deliberately NOT a [`ServiceType`] variant: the admin API parses
+/// `service_type` through that enum, so it can neither create a credential of
+/// this type nor re-scope one ([`check_scopes`]), and no service accepts it as
+/// a caller type. Admitted by the `valid_service_type` CHECK (migration
+/// `20261129000001_service_credentials_auth_admin_type.sql`).
+pub const BOOTSTRAP_ADMIN_SERVICE_TYPE: &str = "auth-admin";
+
+/// Why [`ensure_bootstrap_admin`] refused. Every variant refuses boot. Never
+/// carries the client id, the secret or its hash.
+#[derive(Debug, Error)]
+pub enum BootstrapAdminError {
+    #[error(
+        "the bootstrap admin credential exists but AC_BOOTSTRAP_ADMIN_CLIENT_SECRET is not its \
+         secret; AC never overwrites it (rotate through the admin API, then update the \
+         configured secret)"
+    )]
+    SecretMismatch,
+
+    #[error("the bootstrap admin credential exists but is deactivated; AC never reactivates it")]
+    Inactive,
+
+    #[error(
+        "the bootstrap admin credential exists but its scopes are {found:?}, expected exactly \
+         [\"{ADMIN_SERVICES_SCOPE}\"]; AC never rewrites them"
+    )]
+    ScopeMismatch { found: Vec<String> },
+
+    #[error(
+        "AC_BOOTSTRAP_ADMIN_CLIENT_ID names an existing credential of service_type \
+         {found:?}, not \"{BOOTSTRAP_ADMIN_SERVICE_TYPE}\""
+    )]
+    WrongServiceType { found: String },
+
+    #[error("the bootstrap admin credential vanished between insert and re-read")]
+    Vanished,
+
+    #[error(transparent)]
+    Ac(#[from] AcError),
+}
+
+/// Ensure the configured bootstrap admin credential exists and is exactly
+/// what the configuration says, at startup.
+///
+/// - `None` (both variables unset): nothing is read or written.
+/// - No row for the client id: insert one of type
+///   [`BOOTSTRAP_ADMIN_SERVICE_TYPE`] holding exactly [`ADMIN_SERVICES_SCOPE`].
+///   The insert is `ON CONFLICT DO NOTHING`, so of several replicas starting
+///   together exactly one creates it (and writes the `service_registered`
+///   audit row, `{"bootstrap": true}`); the others verify the winner's row.
+/// - A row exists: it is NEVER written. Its secret, scopes, active flag and
+///   type are verified and any mismatch is an error, so a configured secret
+///   that diverged from the stored one refuses boot instead of leaving the
+///   old secret silently valid.
+pub async fn ensure_bootstrap_admin(
+    pool: &PgPool,
+    admin: Option<&BootstrapAdmin>,
+    bcrypt_cost: u32,
+) -> Result<(), BootstrapAdminError> {
+    let Some(admin) = admin else {
+        return Ok(());
+    };
+
+    let existing = match service_credentials::get_by_client_id(pool, &admin.client_id).await? {
+        Some(existing) => existing,
+        None => {
+            let hash =
+                crypto::hash_client_secret(admin.client_secret.expose_secret(), bcrypt_cost)?;
+            let scopes = vec![ADMIN_SERVICES_SCOPE.to_string()];
+            if let Some(created) = service_credentials::create_if_absent(
+                pool,
+                &admin.client_id,
+                &hash,
+                BOOTSTRAP_ADMIN_SERVICE_TYPE,
+                &scopes,
+            )
+            .await?
+            {
+                log_admin_event(
+                    pool,
+                    AuthEventType::ServiceRegistered,
+                    created.credential_id,
+                    true,
+                    None,
+                    serde_json::json!({
+                        "bootstrap": true,
+                        "service_type": BOOTSTRAP_ADMIN_SERVICE_TYPE,
+                        "scopes": scopes,
+                    }),
+                )
+                .await;
+                tracing::info!(
+                    credential_id = %created.credential_id,
+                    "Bootstrap admin credential created"
+                );
+                return Ok(());
+            }
+            // Another replica inserted it between the read and the insert:
+            // verify that row like any other existing one.
+            service_credentials::get_by_client_id(pool, &admin.client_id)
+                .await?
+                .ok_or(BootstrapAdminError::Vanished)?
+        }
+    };
+
+    if existing.service_type != BOOTSTRAP_ADMIN_SERVICE_TYPE {
+        return Err(BootstrapAdminError::WrongServiceType {
+            found: existing.service_type,
+        });
+    }
+    if !existing.is_active {
+        return Err(BootstrapAdminError::Inactive);
+    }
+    if existing.scopes != [ADMIN_SERVICES_SCOPE] {
+        return Err(BootstrapAdminError::ScopeMismatch {
+            found: existing.scopes,
+        });
+    }
+    if !crypto::verify_client_secret(
+        admin.client_secret.expose_secret(),
+        &existing.client_secret_hash,
+    )? {
+        return Err(BootstrapAdminError::SecretMismatch);
+    }
+    tracing::info!(
+        credential_id = %existing.credential_id,
+        "Bootstrap admin credential verified"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1117,13 +1256,19 @@ mod tests {
             check_scopes("media-handler", &ok(&["internal:meeting-token"])),
             Err(ScopeRejection::NotPermitted)
         );
-        // Unparseable stored service_type permits nothing (fail closed), but
-        // still allows the empty list.
-        assert_eq!(
-            check_scopes("not-a-type", &ok(&["service.write.mc"])),
-            Err(ScopeRejection::NotPermitted)
-        );
-        assert_eq!(check_scopes("not-a-type", &[]), Ok(()));
+        // A stored service_type that is not a `ServiceType` cannot be
+        // re-scoped at all (fail closed), the empty list included.
+        for stored in ["not-a-type", BOOTSTRAP_ADMIN_SERVICE_TYPE] {
+            assert_eq!(
+                check_scopes(stored, &ok(&["service.write.mc"])),
+                Err(ScopeRejection::NotPermitted)
+            );
+            assert_eq!(
+                check_scopes(stored, &ok(&[ADMIN_SERVICES_SCOPE])),
+                Err(ScopeRejection::NotPermitted)
+            );
+            assert_eq!(check_scopes(stored, &[]), Err(ScopeRejection::NotPermitted));
+        }
         // Format.
         assert_eq!(
             check_scopes("global-controller", &ok(&[""])),
@@ -1258,5 +1403,251 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    // ============================================================================
+    // Bootstrap admin (ensure_bootstrap_admin)
+    // ============================================================================
+
+    const ADMIN_ID: &str = "bootstrap-admin-under-test";
+    const ADMIN_SECRET: &str = "bootstrap-admin-secret-0123456789abcdef";
+
+    fn bootstrap_admin(secret: &str) -> BootstrapAdmin {
+        BootstrapAdmin {
+            client_id: ADMIN_ID.to_string(),
+            client_secret: SecretString::from(secret.to_string()),
+        }
+    }
+
+    async fn ensure(pool: &PgPool, secret: &str) -> Result<(), BootstrapAdminError> {
+        ensure_bootstrap_admin(pool, Some(&bootstrap_admin(secret)), MIN_BCRYPT_COST).await
+    }
+
+    async fn admin_row(pool: &PgPool) -> ServiceCredential {
+        service_credentials::get_by_client_id(pool, ADMIN_ID)
+            .await
+            .expect("query")
+            .expect("the bootstrap admin row exists")
+    }
+
+    async fn credential_count(pool: &PgPool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM service_credentials")
+            .fetch_one(pool)
+            .await
+            .expect("count")
+    }
+
+    async fn bootstrap_audit_rows(pool: &PgPool) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM auth_events \
+             WHERE event_type = 'service_registered' AND metadata @> '{\"bootstrap\": true}'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("count")
+    }
+
+    /// Both variables unset: nothing is read or written.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn bootstrap_admin_unset_writes_nothing(pool: PgPool) {
+        ensure_bootstrap_admin(&pool, None, MIN_BCRYPT_COST)
+            .await
+            .expect("unset is a no-op");
+        assert_eq!(credential_count(&pool).await, 0);
+        assert_eq!(bootstrap_audit_rows(&pool).await, 0);
+    }
+
+    /// Absent: created active, typed `auth-admin`, holding exactly
+    /// `admin:services`, with the configured secret, and audited once.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn bootstrap_admin_absent_is_created(pool: PgPool) {
+        ensure(&pool, ADMIN_SECRET).await.expect("created");
+
+        let row = admin_row(&pool).await;
+        assert_eq!(row.service_type, BOOTSTRAP_ADMIN_SERVICE_TYPE);
+        assert_eq!(row.scopes, vec![ADMIN_SERVICES_SCOPE.to_string()]);
+        assert!(row.is_active);
+        assert!(row.region.is_none());
+        assert!(
+            crypto::verify_client_secret(ADMIN_SECRET, &row.client_secret_hash).expect("verify")
+        );
+        assert_eq!(bootstrap_audit_rows(&pool).await, 1);
+
+        let metadata: serde_json::Value =
+            sqlx::query_scalar("SELECT metadata FROM auth_events WHERE credential_id = $1")
+                .bind(row.credential_id)
+                .fetch_one(&pool)
+                .await
+                .expect("audit row");
+        assert!(
+            !metadata.to_string().contains(ADMIN_SECRET),
+            "the audit row never carries the secret"
+        );
+    }
+
+    /// Present and matching: boot proceeds and the row is not written.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn bootstrap_admin_present_and_matching_is_untouched(pool: PgPool) {
+        ensure(&pool, ADMIN_SECRET).await.expect("created");
+        let before = admin_row(&pool).await;
+
+        ensure(&pool, ADMIN_SECRET)
+            .await
+            .expect("matching row verifies");
+
+        let after = admin_row(&pool).await;
+        assert_eq!(after.client_secret_hash, before.client_secret_hash);
+        assert_eq!(after.updated_at, before.updated_at);
+        assert_eq!(credential_count(&pool).await, 1);
+        assert_eq!(bootstrap_audit_rows(&pool).await, 1, "no second audit row");
+    }
+
+    /// A different configured secret refuses boot and leaves the stored one.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn bootstrap_admin_wrong_secret_refuses(pool: PgPool) {
+        ensure(&pool, ADMIN_SECRET).await.expect("created");
+        let before = admin_row(&pool).await;
+
+        let other = "a-different-bootstrap-secret-0123456789";
+        let err = ensure(&pool, other).await.expect_err("must refuse");
+        assert!(
+            matches!(err, BootstrapAdminError::SecretMismatch),
+            "{err:?}"
+        );
+        let rendered = err.to_string();
+        assert!(!rendered.contains(other) && !rendered.contains(ADMIN_SECRET));
+
+        let after = admin_row(&pool).await;
+        assert_eq!(after.client_secret_hash, before.client_secret_hash);
+        assert!(
+            crypto::verify_client_secret(ADMIN_SECRET, &after.client_secret_hash).expect("verify")
+        );
+    }
+
+    /// Scopes other than exactly `admin:services` refuse boot, unrepaired.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn bootstrap_admin_wrong_scope_refuses(pool: PgPool) {
+        ensure(&pool, ADMIN_SECRET).await.expect("created");
+        for scopes in [
+            vec![],
+            vec!["service.write.gc".to_string()],
+            vec![
+                ADMIN_SERVICES_SCOPE.to_string(),
+                "service.write.gc".to_string(),
+            ],
+        ] {
+            sqlx::query("UPDATE service_credentials SET scopes = $1 WHERE client_id = $2")
+                .bind(&scopes)
+                .bind(ADMIN_ID)
+                .execute(&pool)
+                .await
+                .expect("update");
+
+            let err = ensure(&pool, ADMIN_SECRET).await.expect_err("must refuse");
+            assert!(
+                matches!(&err, BootstrapAdminError::ScopeMismatch { found } if *found == scopes),
+                "{err:?}"
+            );
+            assert_eq!(admin_row(&pool).await.scopes, scopes, "never rewritten");
+        }
+    }
+
+    /// A deactivated row refuses boot and is not reactivated.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn bootstrap_admin_inactive_refuses(pool: PgPool) {
+        ensure(&pool, ADMIN_SECRET).await.expect("created");
+        let row = admin_row(&pool).await;
+        deactivate_service(&pool, row.credential_id, "admin")
+            .await
+            .expect("deactivate");
+
+        let err = ensure(&pool, ADMIN_SECRET).await.expect_err("must refuse");
+        assert!(matches!(err, BootstrapAdminError::Inactive), "{err:?}");
+        assert!(!admin_row(&pool).await.is_active, "never reactivated");
+    }
+
+    /// The configured id naming an ordinary service credential refuses boot,
+    /// even one that holds `admin:services` with the configured secret.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn bootstrap_admin_wrong_service_type_refuses(pool: PgPool) {
+        let hash = crypto::hash_client_secret(ADMIN_SECRET, MIN_BCRYPT_COST).expect("hash");
+        service_credentials::create_service_credential(
+            &pool,
+            ADMIN_ID,
+            &hash,
+            "global-controller",
+            None,
+            &[ADMIN_SERVICES_SCOPE.to_string()],
+        )
+        .await
+        .expect("seed");
+
+        let err = ensure(&pool, ADMIN_SECRET).await.expect_err("must refuse");
+        assert!(
+            matches!(&err, BootstrapAdminError::WrongServiceType { found } if found == "global-controller"),
+            "{err:?}"
+        );
+    }
+
+    /// Replicas starting together: all succeed, one row, one audit row.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn bootstrap_admin_concurrent_calls_leave_one_row(pool: PgPool) {
+        let (a, b, c) = tokio::join!(
+            ensure(&pool, ADMIN_SECRET),
+            ensure(&pool, ADMIN_SECRET),
+            ensure(&pool, ADMIN_SECRET)
+        );
+        a.expect("first");
+        b.expect("second");
+        c.expect("third");
+        assert_eq!(credential_count(&pool).await, 1);
+        assert_eq!(bootstrap_audit_rows(&pool).await, 1);
+    }
+
+    /// `auth-admin` is not a `ServiceType`: registration (the admin API's
+    /// create path) refuses it and writes nothing.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn bootstrap_admin_type_cannot_be_registered(pool: PgPool) {
+        assert!(ServiceType::from_str(BOOTSTRAP_ADMIN_SERVICE_TYPE).is_err());
+        assert!(!ServiceType::ALL
+            .iter()
+            .any(|t| t.as_str() == BOOTSTRAP_ADMIN_SERVICE_TYPE));
+        let result =
+            register_service(&pool, BOOTSTRAP_ADMIN_SERVICE_TYPE, None, MIN_BCRYPT_COST).await;
+        assert!(
+            matches!(result, Err(AcError::BadRequest(msg)) if msg == INVALID_SERVICE_TYPE_MESSAGE)
+        );
+        assert_eq!(credential_count(&pool).await, 0);
+    }
+
+    /// The bootstrap admin row cannot be re-scoped: not widened, not
+    /// narrowed to nothing, not even rewritten to what it already holds.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn bootstrap_admin_row_cannot_be_rescoped(pool: PgPool) {
+        ensure(&pool, ADMIN_SECRET).await.expect("created");
+        let row = admin_row(&pool).await;
+        for scopes in [
+            vec![],
+            vec![ADMIN_SERVICES_SCOPE.to_string()],
+            vec!["service.write.gc".to_string()],
+        ] {
+            let result = update_service_scopes(&pool, row.credential_id, scopes, "admin").await;
+            assert!(
+                matches!(result, Err(AcError::BadRequest(msg)) if msg == ScopeRejection::NotPermitted.message()),
+                "re-scoping the bootstrap admin must be refused"
+            );
+        }
+        assert_eq!(
+            admin_row(&pool).await.scopes,
+            vec![ADMIN_SERVICES_SCOPE.to_string()]
+        );
+    }
+
+    /// No `ServiceType` grants `admin:services` by default (ADR-0003).
+    #[test]
+    fn no_service_type_defaults_to_the_admin_scope() {
+        for t in ServiceType::ALL {
+            assert!(!t.default_scopes().iter().any(|s| s == ADMIN_SERVICES_SCOPE));
+        }
     }
 }

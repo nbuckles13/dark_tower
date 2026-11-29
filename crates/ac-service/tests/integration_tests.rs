@@ -20,3 +20,6 @@ mod user_auth_tests;
 
 #[path = "integration/internal_token_tests.rs"]
 mod internal_token_tests;
+
+#[path = "integration/bootstrap_admin_tests.rs"]
+mod bootstrap_admin_tests;

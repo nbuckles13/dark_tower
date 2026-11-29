@@ -20,9 +20,17 @@
 #![cfg(feature = "flows")]
 
 use env_tests::cluster::ClusterConnection;
-use env_tests::fixtures::auth_client::{TokenRequest, DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET};
+use env_tests::fixtures::auth_client::OwnedClient;
 use env_tests::fixtures::gc_client::{GcClient, GuestTokenRequest, UpdateMeetingSettingsRequest};
 use env_tests::fixtures::AuthClient;
+
+/// The calling test's own service client. Stands in for a media handler calling GC; one
+/// scope, so the scope assertions on `/api/v1/me` are not trivially true of an empty set.
+async fn own_client(auth_client: &AuthClient) -> OwnedClient {
+    auth_client
+        .create_owned_client("media-handler", &["service.write.gc"])
+        .await
+}
 
 /// Helper to create a cluster connection and verify GC is available.
 ///
@@ -92,12 +100,11 @@ async fn test_gc_validates_ac_token_via_me_endpoint() {
     let auth_client = AuthClient::new(&cluster.ac_base_url);
     let gc_client = GcClient::new(&cluster.gc_base_url);
 
-    // Step 1: Get token from AC
-    let token_request =
-        TokenRequest::client_credentials(DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET, "test:all");
+    // Step 1: Get token from AC, for this test's own client
+    let client = own_client(&auth_client).await;
 
     let token_response = auth_client
-        .issue_token(token_request)
+        .issue_token(client.token_request())
         .await
         .expect("AC should issue token");
 
@@ -109,13 +116,14 @@ async fn test_gc_validates_ac_token_via_me_endpoint() {
 
     // Step 3: Verify response contains expected claims
     assert_eq!(
-        me_response.sub, DEV_TEST_CLIENT_ID,
-        "Subject should match AC token subject"
+        me_response.sub, client.client_id,
+        "Subject should be the id of the client this test created"
     );
-    assert!(
-        me_response.scopes.contains(&"test:all".to_string()),
-        "Scopes should contain test:all from AC token"
+    assert_eq!(
+        me_response.scopes, client.scopes,
+        "Scopes should be exactly the client's registered scopes"
     );
+    assert_eq!(me_response.scopes, ["service.write.gc"]);
 }
 
 /// Test: GC rejects requests without authentication.
@@ -416,12 +424,11 @@ async fn test_token_validation_consistency() {
     let auth_client = AuthClient::new(&cluster.ac_base_url);
     let gc_client = GcClient::new(&cluster.gc_base_url);
 
-    // Get token from AC
-    let token_request =
-        TokenRequest::client_credentials(DEV_TEST_CLIENT_ID, DEV_TEST_CLIENT_SECRET, "test:all");
+    // Get token from AC, for this test's own client
+    let client = own_client(&auth_client).await;
 
     let token_response = auth_client
-        .issue_token(token_request)
+        .issue_token(client.token_request())
         .await
         .expect("AC should issue token");
 
@@ -433,7 +440,7 @@ async fn test_token_validation_consistency() {
             .unwrap_or_else(|_| panic!("GC should validate token on attempt {}", i + 1));
 
         assert_eq!(
-            me_response.sub, DEV_TEST_CLIENT_ID,
+            me_response.sub, client.client_id,
             "Subject should be consistent across validations"
         );
     }
@@ -448,16 +455,11 @@ async fn test_multiple_tokens_validated() {
     let gc_client = GcClient::new(&cluster.gc_base_url);
 
     // Issue multiple tokens (each with the registered scope, but distinct JWTs)
+    let client = own_client(&auth_client).await;
     let mut tokens = Vec::new();
     for i in 0..3 {
-        let token_request = TokenRequest::client_credentials(
-            DEV_TEST_CLIENT_ID,
-            DEV_TEST_CLIENT_SECRET,
-            "test:all",
-        );
-
         let token_response = auth_client
-            .issue_token(token_request)
+            .issue_token(client.token_request())
             .await
             .unwrap_or_else(|_| panic!("AC should issue token {}", i));
 
@@ -471,10 +473,10 @@ async fn test_multiple_tokens_validated() {
             .await
             .unwrap_or_else(|_| panic!("GC should validate token {}", i));
 
-        assert_eq!(me_response.sub, DEV_TEST_CLIENT_ID);
-        assert!(
-            me_response.scopes.contains(&"test:all".to_string()),
-            "Token {} should have scope test:all",
+        assert_eq!(me_response.sub, client.client_id);
+        assert_eq!(
+            me_response.scopes, client.scopes,
+            "Token {} should carry exactly the client's registered scopes",
             i
         );
     }

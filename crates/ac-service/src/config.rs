@@ -13,7 +13,7 @@ pub const MAX_DRAIN_SECONDS: u64 = 30;
 /// Maximum length of `AC_CLUSTER_NAME` (a DNS label): it is part of every
 /// signing-key `kid` in JWT headers and the JWKS.
 pub const MAX_CLUSTER_NAME_LEN: usize = 63;
-use common::secret::{ExposeSecret, SecretBox};
+use common::secret::{ExposeSecret, SecretBox, SecretString};
 use std::collections::HashMap;
 use std::env;
 use std::fmt;
@@ -75,6 +75,38 @@ pub const RECOMMENDED_REGISTRATION_RATE_LIMIT_MAX_ATTEMPTS: i64 = 5;
 pub const MIN_REGISTRATION_RATE_LIMIT_MAX_ATTEMPTS: i64 = 1;
 /// Maximum registration rate limit max attempts (100).
 pub const MAX_REGISTRATION_RATE_LIMIT_MAX_ATTEMPTS: i64 = 100;
+
+/// Fewest bytes a bootstrap admin client secret may have
+/// (`AC_BOOTSTRAP_ADMIN_CLIENT_SECRET`).
+pub const MIN_BOOTSTRAP_ADMIN_SECRET_BYTES: usize = 32;
+
+/// Most bytes a bootstrap admin client secret may have. bcrypt ignores input
+/// past 72 bytes, so a longer secret would verify on its first 72 bytes alone.
+pub const MAX_BOOTSTRAP_ADMIN_SECRET_BYTES: usize = 72;
+
+/// Most bytes a bootstrap admin client id may have
+/// (`service_credentials.client_id` is `VARCHAR(255)`).
+pub const MAX_BOOTSTRAP_ADMIN_CLIENT_ID_BYTES: usize = 255;
+
+/// The admin client AC ensures at startup (`AC_BOOTSTRAP_ADMIN_CLIENT_ID` +
+/// `AC_BOOTSTRAP_ADMIN_CLIENT_SECRET`), consumed by
+/// `registration_service::ensure_bootstrap_admin`.
+#[derive(Clone)]
+pub struct BootstrapAdmin {
+    pub client_id: String,
+    /// Use `.expose_secret()` to access.
+    pub client_secret: SecretString,
+}
+
+/// Custom Debug that redacts the secret.
+impl fmt::Debug for BootstrapAdmin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BootstrapAdmin")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[REDACTED]")
+            .finish()
+    }
+}
 
 /// Application configuration with secure handling of sensitive fields.
 ///
@@ -141,6 +173,13 @@ pub struct Config {
     /// Seconds AC keeps serving in-flight requests after SIGTERM
     /// (`AC_DRAIN_SECONDS`, REQUIRED, `0..=MAX_DRAIN_SECONDS`).
     pub drain_seconds: u64,
+    /// The bootstrap admin client (`AC_BOOTSTRAP_ADMIN_CLIENT_ID` +
+    /// `AC_BOOTSTRAP_ADMIN_CLIENT_SECRET`), OPTIONAL as a pair. `None` when
+    /// both are unset: AC then bootstraps nothing. One without the other, an
+    /// empty or over-long id, or a secret outside
+    /// `MIN_BOOTSTRAP_ADMIN_SECRET_BYTES..=MAX_BOOTSTRAP_ADMIN_SECRET_BYTES`
+    /// refuses boot.
+    pub bootstrap_admin: Option<BootstrapAdmin>,
 }
 
 /// Clone implementation that explicitly clones SecretBox fields.
@@ -163,6 +202,7 @@ impl Clone for Config {
             registration_rate_limit_max_attempts: self.registration_rate_limit_max_attempts,
             cluster_name: self.cluster_name.clone(),
             drain_seconds: self.drain_seconds,
+            bootstrap_admin: self.bootstrap_admin.clone(),
         }
     }
 }
@@ -198,6 +238,7 @@ impl fmt::Debug for Config {
             )
             .field("cluster_name", &self.cluster_name)
             .field("drain_seconds", &self.drain_seconds)
+            .field("bootstrap_admin", &self.bootstrap_admin)
             .finish()
     }
 }
@@ -233,6 +274,10 @@ pub enum ConfigError {
 
     #[error("Invalid OTel configuration: {0}")]
     InvalidOtelConfig(String),
+
+    /// Never carries the secret, only its length.
+    #[error("Invalid bootstrap admin configuration: {0}")]
+    InvalidBootstrapAdmin(String),
 }
 
 impl Config {
@@ -535,6 +580,8 @@ impl Config {
             v
         };
 
+        let bootstrap_admin = Self::parse_bootstrap_admin(vars)?;
+
         // ADR-0012: Validate TLS configuration for PostgreSQL
         // Production deployments should use sslmode=verify-full
         // Allow non-TLS for local development but warn
@@ -557,7 +604,56 @@ impl Config {
             registration_rate_limit_max_attempts,
             cluster_name,
             drain_seconds,
+            bootstrap_admin,
         })
+    }
+
+    /// Read the optional bootstrap admin pair. Both unset is `None`; anything
+    /// else must be a complete, well-formed pair. The values are taken as
+    /// given (not trimmed): a repaired secret would be a different secret
+    /// than the one the provisioner stored.
+    fn parse_bootstrap_admin(
+        vars: &HashMap<String, String>,
+    ) -> Result<Option<BootstrapAdmin>, ConfigError> {
+        const ID_VAR: &str = "AC_BOOTSTRAP_ADMIN_CLIENT_ID";
+        const SECRET_VAR: &str = "AC_BOOTSTRAP_ADMIN_CLIENT_SECRET";
+
+        let (client_id, client_secret) = match (vars.get(ID_VAR), vars.get(SECRET_VAR)) {
+            (None, None) => return Ok(None),
+            (Some(id), Some(secret)) => (id, secret),
+            (Some(_), None) => {
+                return Err(ConfigError::InvalidBootstrapAdmin(format!(
+                    "{ID_VAR} is set but {SECRET_VAR} is not; set both or neither"
+                )))
+            }
+            (None, Some(_)) => {
+                return Err(ConfigError::InvalidBootstrapAdmin(format!(
+                    "{SECRET_VAR} is set but {ID_VAR} is not; set both or neither"
+                )))
+            }
+        };
+
+        if client_id.is_empty() || client_id.len() > MAX_BOOTSTRAP_ADMIN_CLIENT_ID_BYTES {
+            return Err(ConfigError::InvalidBootstrapAdmin(format!(
+                "{ID_VAR} must be 1-{MAX_BOOTSTRAP_ADMIN_CLIENT_ID_BYTES} bytes, got {}",
+                client_id.len()
+            )));
+        }
+        let secret_len = client_secret.len();
+        if !(MIN_BOOTSTRAP_ADMIN_SECRET_BYTES..=MAX_BOOTSTRAP_ADMIN_SECRET_BYTES)
+            .contains(&secret_len)
+        {
+            return Err(ConfigError::InvalidBootstrapAdmin(format!(
+                "{SECRET_VAR} must be {MIN_BOOTSTRAP_ADMIN_SECRET_BYTES}-\
+                 {MAX_BOOTSTRAP_ADMIN_SECRET_BYTES} bytes (bcrypt ignores bytes past \
+                 {MAX_BOOTSTRAP_ADMIN_SECRET_BYTES}), got {secret_len}"
+            )));
+        }
+
+        Ok(Some(BootstrapAdmin {
+            client_id: client_id.clone(),
+            client_secret: SecretString::from(client_secret.clone()),
+        }))
     }
 
     /// Build the [`common::observability::otel::OtelConfig`] for `init_otel`,
@@ -1843,5 +1939,102 @@ mod tests {
                 "{bad:?} must refuse boot"
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Bootstrap admin (AC_BOOTSTRAP_ADMIN_CLIENT_ID / _SECRET)
+    // ------------------------------------------------------------------
+
+    fn bootstrap_vars(id: Option<&str>, secret: Option<&str>) -> HashMap<String, String> {
+        let mut vars = base_vars();
+        if let Some(id) = id {
+            vars.insert("AC_BOOTSTRAP_ADMIN_CLIENT_ID".to_string(), id.to_string());
+        }
+        if let Some(secret) = secret {
+            vars.insert(
+                "AC_BOOTSTRAP_ADMIN_CLIENT_SECRET".to_string(),
+                secret.to_string(),
+            );
+        }
+        vars
+    }
+
+    fn bootstrap_error(id: Option<&str>, secret: Option<&str>) -> String {
+        match Config::from_vars(&bootstrap_vars(id, secret)) {
+            Err(ConfigError::InvalidBootstrapAdmin(msg)) => msg,
+            other => panic!("expected InvalidBootstrapAdmin, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bootstrap_admin_unset_is_none() {
+        let config = Config::from_vars(&bootstrap_vars(None, None)).expect("loads");
+        assert!(config.bootstrap_admin.is_none());
+    }
+
+    #[test]
+    fn bootstrap_admin_pair_is_loaded_and_redacted() {
+        let secret = "s".repeat(MIN_BOOTSTRAP_ADMIN_SECRET_BYTES);
+        let config =
+            Config::from_vars(&bootstrap_vars(Some("ac-admin"), Some(&secret))).expect("loads");
+        let admin = config.bootstrap_admin.as_ref().expect("pair is set");
+        assert_eq!(admin.client_id, "ac-admin");
+        assert_eq!(admin.client_secret.expose_secret(), secret);
+
+        let debug = format!("{config:?}");
+        assert!(debug.contains("ac-admin"));
+        assert!(!debug.contains(&secret), "the secret must be redacted");
+        assert!(!format!("{:?}", config.clone()).contains(&secret));
+    }
+
+    #[test]
+    fn bootstrap_admin_one_without_the_other_refuses_boot() {
+        let secret = "s".repeat(MIN_BOOTSTRAP_ADMIN_SECRET_BYTES);
+        let only_id = bootstrap_error(Some("ac-admin"), None);
+        assert!(only_id.contains("AC_BOOTSTRAP_ADMIN_CLIENT_SECRET is not"));
+        let only_secret = bootstrap_error(None, Some(&secret));
+        assert!(only_secret.contains("AC_BOOTSTRAP_ADMIN_CLIENT_ID is not"));
+        assert!(!only_secret.contains(&secret), "the secret is never echoed");
+    }
+
+    #[test]
+    fn bootstrap_admin_secret_length_is_bounded() {
+        for len in [
+            MIN_BOOTSTRAP_ADMIN_SECRET_BYTES,
+            MAX_BOOTSTRAP_ADMIN_SECRET_BYTES,
+        ] {
+            let secret = "s".repeat(len);
+            assert!(
+                Config::from_vars(&bootstrap_vars(Some("ac-admin"), Some(&secret))).is_ok(),
+                "{len} bytes is in range"
+            );
+        }
+        for len in [
+            0,
+            MIN_BOOTSTRAP_ADMIN_SECRET_BYTES - 1,
+            MAX_BOOTSTRAP_ADMIN_SECRET_BYTES + 1,
+        ] {
+            let secret = "s".repeat(len);
+            let msg = bootstrap_error(Some("ac-admin"), Some(&secret));
+            assert!(msg.contains(&format!("got {len}")), "{msg}");
+            if len > 0 {
+                assert!(!msg.contains(&secret), "the secret is never echoed");
+            }
+        }
+        // Bytes, not characters: 24 three-byte characters are 72 bytes, 25 are 75.
+        assert!(Config::from_vars(&bootstrap_vars(
+            Some("ac-admin"),
+            Some(&"\u{20ac}".repeat(24))
+        ))
+        .is_ok());
+        assert!(bootstrap_error(Some("ac-admin"), Some(&"\u{20ac}".repeat(25))).contains("got 75"));
+    }
+
+    #[test]
+    fn bootstrap_admin_client_id_is_bounded() {
+        let secret = "s".repeat(MIN_BOOTSTRAP_ADMIN_SECRET_BYTES);
+        assert!(bootstrap_error(Some(""), Some(&secret)).contains("got 0"));
+        let long = "a".repeat(MAX_BOOTSTRAP_ADMIN_CLIENT_ID_BYTES + 1);
+        assert!(bootstrap_error(Some(&long), Some(&secret)).contains("got 256"));
     }
 }

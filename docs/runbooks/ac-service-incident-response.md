@@ -421,7 +421,7 @@ kubectl exec -it -n dark-tower deployment/ac-service -- date
 # Issue a token
 TOKEN=$(curl -X POST http://ac-service:8080/api/v1/auth/service/token \
   -H "Content-Type: application/json" \
-  -d '{"client_id":"test-client","client_secret":"test-secret","grant_type":"client_credentials"}' \
+  -d "{\"client_id\":\"$CLIENT_ID\",\"client_secret\":\"$CLIENT_SECRET\",\"grant_type\":\"client_credentials\"}" \
   | jq -r '.accessToken')
 
 # Decode token (use jwt.io or jwt-cli)

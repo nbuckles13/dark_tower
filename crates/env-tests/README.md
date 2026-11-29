@@ -116,15 +116,32 @@ MHs are reclaimed with `DT_CLUSTER_NAME=<c> $DT_MH_SH drain --all --owner <run>`
 No leg waits on or asserts on a Prometheus counter (pinned to a pod or not);
 see the evidence rule and the meeting-end rule below.
 
-## Pre-Seeded Test Credentials
+## Service Credentials
 
-The kind cluster has these credentials seeded for testing:
+No service client is seeded for tests. A test that needs a service token creates its own
+client with `AuthClient::create_owned_client(service_type, scopes)`
+(`src/fixtures/auth_client.rs`), which calls AC's admin API (`POST` then `PUT`
+`/api/v1/admin/clients`) with a token for AC's **bootstrap admin** credential:
 
-- **Client ID**: `test-client`
-- **Client Secret**: `test-client-secret-dev-999`
-- **Scopes**: `test:all`
+| Variable | Meaning | Unset |
+|----------|---------|-------|
+| `ENV_TEST_ADMIN_CLIENT_ID` (`E2E_ADMIN_CLIENT_ID` in the browser) | client id of AC's bootstrap admin credential | `PRECONDITION (bootstrap-admin-env-missing)` |
+| `ENV_TEST_ADMIN_CLIENT_SECRET` (`E2E_ADMIN_CLIENT_SECRET` in the browser) | its secret; random per cluster, never printed | `PRECONDITION (bootstrap-admin-env-missing)` |
 
-`29_mh_meeting_teardown` also uses the seeded **`meeting-controller`** service client — reading its id from the live `mc-0` Deployment and its secret from the live `mc-service-secrets` Secret, never a copy — narrowed to `service.write.mh`, to call MH's `MediaHandlerService` directly: MC does not call `EndMeeting` yet, and a mismatched `mc_id` cannot be produced through MC at all. That relaxes the suite's credential convention only; the suite's own dependency policy (no service crate, only wire-contract crates) is unchanged — the MH client comes from `proto-gen`, and the suite links no service crate. The test registers only uuid-named meetings of its own and releases them on every exit path.
+`scripts/layer7.sh` Phase 1h reads both from the cluster's `ac-bootstrap-admin` Secret and
+exports them (a missing Secret is `PRECONDITION_FAILURE bootstrap-admin-secret-missing`,
+before either suite runs). Outside Layer 7, export them yourself from that Secret. Neither
+has a default.
+
+- `service_type` is the service the test stands in for; there is no default type, because
+  every type's default scope set is a real privilege.
+- `scopes` is exactly what the test needs, a subset of that type's defaults (AC only lets
+  an admin narrow): `&[]` when any valid service token will do, one scope when the test
+  asserts on the token's scopes.
+- Assertions on a service token compare against the client the test created: `sub` is its
+  `client_id`, `scope` is its registered scopes.
+
+`29_mh_meeting_teardown` instead uses the deployed **`meeting-controller`** service client — reading its id from the live `mc-0` Deployment and its secret from the live `mc-service-secrets` Secret, never a copy — narrowed to `service.write.mh`, to call MH's `MediaHandlerService` directly: MC does not call `EndMeeting` yet, and a mismatched `mc_id` cannot be produced through MC at all. That is the one exception to "a test creates its own client"; the suite's own dependency policy (no service crate, only wire-contract crates) is unchanged — the MH client comes from `proto-gen`, and the suite links no service crate. The test registers only uuid-named meetings of its own and releases them on every exit path.
 
 ## Observability Stack
 
@@ -168,10 +185,13 @@ Everything else is owned:
   `#[serial]` leg, and tears it down.
 - **Evidence**: per-entity (evidence rule below).
 
-Known exception, tracked in `docs/TODO.md` ("Env-Test Self-Sufficiency"): the
-seeded `test-client` service credential (below) is shared by every test that
-needs a service token, because nothing in the cluster can call AC's
-client-creation API yet.
+- **Service clients**: created by the test through AC's admin API
+  (`AuthClient::create_owned_client(service_type, scopes)`), as the service the
+  test stands in for and holding exactly the scopes it needs (`&[]` when any
+  valid service token will do). No client is seeded and none is shared: AC
+  locks a credential after repeated failed attempts, so a shared one lets one
+  test's deliberate wrong secrets lock out the rest. Clients are not cleaned
+  up (AC only soft-deletes).
 
 ### Evidence rule: public APIs, per-entity evidence
 

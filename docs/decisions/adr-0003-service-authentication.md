@@ -85,7 +85,9 @@ Dark Tower is a distributed system with multiple services that need to communica
 
 `admin:services` is an AC-internal HTTP scope gating `/api/v1/admin/*`; it is not in any `default_scopes()` set and does not follow the `service.*` pattern.
 
-Scopes are registered per service in AC's `ServiceType::default_scopes()` (`crates/ac-service/src/models/mod.rs`) and seeded in `infra/kind/scripts/setup.sh`. AC issues all registered scopes in the JWT `scope` claim. The caller cannot request scopes beyond what is registered.
+**Bootstrap admin** (added 2026-11-29). The one credential holding `admin:services` is created by AC itself at startup, from the optional pair `AC_BOOTSTRAP_ADMIN_CLIENT_ID` / `AC_BOOTSTRAP_ADMIN_CLIENT_SECRET` (`registration_service::ensure_bootstrap_admin`). Both unset — the production base manifests' state — bootstraps nothing. One without the other, or a secret outside 32-72 bytes (bcrypt ignores bytes past 72), refuses boot. When the row is absent AC inserts it (`ON CONFLICT DO NOTHING`, so concurrent replicas create one row) with `service_type = auth-admin` and scopes exactly `admin:services`. When the row exists AC never writes it: it verifies the secret, the scopes, the active flag and the type, and refuses to boot on a mismatch, so a changed configuration can neither silently take over the credential nor leave a superseded secret valid unnoticed. `auth-admin` is a `service_credentials.service_type` value (migration `20261129000001`) but deliberately not a `ServiceType`: the admin API cannot create a client of that type or change the scopes of one, and no service accepts it as a caller type. Rotation is the admin API's rotate-secret followed by updating the configured secret. Operations: `docs/runbooks/ac-service-deployment.md`, "Bootstrap admin client".
+
+Scopes are registered per service in AC's `ServiceType::default_scopes()` (`crates/ac-service/src/models/mod.rs`) and seeded in `infra/kind/scripts/deploy.sh` (`seed_test_data`). AC issues all registered scopes in the JWT `scope` claim. The caller cannot request scopes beyond what is registered.
 
 ### Component 3: Token Types
 

@@ -156,7 +156,12 @@ cat > "$PORTS" <<'EOF'
 {"cluster_name":"devloop-fixture","container_urls":{"ac":"http://ac:8082","gc":"http://gc:8080","prometheus":"http://prom:9090","grafana":"http://graf:3000","loki":"http://loki:3100"}}
 EOF
 
-# Fake kubectl (injected via DEVLOOP_KUBECTL) for the Phase-1g media-codec-profile resolution.
+# Fake kubectl (injected via DEVLOOP_KUBECTL) for the Phase-1g media-codec-profile resolution
+# and the Phase-1h bootstrap admin Secret read.
+# The fixture bootstrap admin credential the fake Secret holds (FAKE_ADMIN_SECRET=present).
+# Substituted into the fake below (its heredoc is quoted), so there is one copy of each.
+FIXTURE_ADMIN_ID="ac-bootstrap-admin"
+FIXTURE_ADMIN_SECRET="fixture-admin-secret-0123456789abcdef0123"
 FAKE_KUBECTL="${WORK}/fake-kubectl"
 cat > "$FAKE_KUBECTL" <<'EOF'
 #!/usr/bin/env bash
@@ -186,9 +191,28 @@ case "$args" in
     [[ "${FAKE_PROFILE_CM_RC:-0}" == "0" ]] || { echo 'Error from server (NotFound)' >&2; exit 1; }
     printf '{"data":{"MEDIA_VIDEO_CODEC":"vp8","MEDIA_VIDEO_WIDTH":"320","MEDIA_VIDEO_HEIGHT":"180","MEDIA_AUDIO_CODEC":"opus"}}\n'
     ;;
+  # Phase 1h: AC's bootstrap admin Secret. FAKE_ADMIN_SECRET picks the shape (default
+  # `present`): absent (kubectl NotFound), no-id / no-secret (a key missing), empty-secret
+  # (a key present but empty), garbage (not JSON), silent (rc 0, no output).
+  *" get secret ac-bootstrap-admin "*)
+    b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
+    id_b64="$(b64 '@FIXTURE_ADMIN_ID@')"; secret_b64="$(b64 '@FIXTURE_ADMIN_SECRET@')"
+    case "${FAKE_ADMIN_SECRET:-present}" in
+      absent) echo 'Error from server (NotFound): secrets "ac-bootstrap-admin" not found' >&2; exit 1 ;;
+      no-id) printf '{"data":{"AC_BOOTSTRAP_ADMIN_CLIENT_SECRET":"%s"}}\n' "$secret_b64" ;;
+      no-secret) printf '{"data":{"AC_BOOTSTRAP_ADMIN_CLIENT_ID":"%s"}}\n' "$id_b64" ;;
+      empty-secret) printf '{"data":{"AC_BOOTSTRAP_ADMIN_CLIENT_ID":"%s","AC_BOOTSTRAP_ADMIN_CLIENT_SECRET":""}}\n' "$id_b64" ;;
+      trailing-newline) printf '{"data":{"AC_BOOTSTRAP_ADMIN_CLIENT_ID":"%s","AC_BOOTSTRAP_ADMIN_CLIENT_SECRET":"%s"}}\n' "$id_b64" "$(printf '%s\n' '@FIXTURE_ADMIN_SECRET@' | base64 | tr -d '\n')" ;;
+      inner-newline) printf '{"data":{"AC_BOOTSTRAP_ADMIN_CLIENT_ID":"%s","AC_BOOTSTRAP_ADMIN_CLIENT_SECRET":"%s"}}\n' "$(printf 'ad\nmin' | base64 | tr -d '\n')" "$secret_b64" ;;
+      garbage) echo 'this is not JSON' ;;
+      silent) ;;
+      *) printf '{"data":{"AC_BOOTSTRAP_ADMIN_CLIENT_ID":"%s","AC_BOOTSTRAP_ADMIN_CLIENT_SECRET":"%s"}}\n' "$id_b64" "$secret_b64" ;;
+    esac
+    ;;
   *) exit 0 ;;
 esac
 EOF
+sed -i -e "s/@FIXTURE_ADMIN_ID@/${FIXTURE_ADMIN_ID}/" -e "s/@FIXTURE_ADMIN_SECRET@/${FIXTURE_ADMIN_SECRET}/" "$FAKE_KUBECTL"
 chmod +x "$FAKE_KUBECTL"
 
 # Same file with `.cluster_name` ABSENT — drives Phase-1h's fail-closed context check.
@@ -284,6 +308,8 @@ cat > "$SUITE_STUB" <<EOF
 #!/usr/bin/env bash
 touch "${MARKERS}/ran.env-suite"
 printf '%s\n' "\${ENV_TEST_ORG_SUBDOMAIN-<unset>}" > "${WORK}/seen-env-test-subdomain"
+printf '%s\n' "\${ENV_TEST_ADMIN_CLIENT_ID-<unset>}" > "${WORK}/seen-env-test-admin-id"
+printf '%s\n' "\${ENV_TEST_ADMIN_CLIENT_SECRET-<unset>}" > "${WORK}/seen-env-test-admin-secret"
 exit "\${FAKE_SUITE_RC:-0}"
 EOF
 chmod +x "$SUITE_STUB"
@@ -326,6 +352,8 @@ cat > "$BROWSER_STUB" <<EOF
 #!/usr/bin/env bash
 touch "${MARKERS}/ran.browser-suite"
 printf '%s\n' "\${E2E_ORG_SUBDOMAIN-<unset>}" > "${WORK}/seen-e2e-subdomain"
+printf '%s\n' "\${E2E_ADMIN_CLIENT_ID-<unset>}" > "${WORK}/seen-e2e-admin-id"
+printf '%s\n' "\${E2E_ADMIN_CLIENT_SECRET-<unset>}" > "${WORK}/seen-e2e-admin-secret"
 exit 0
 EOF
 chmod +x "$BROWSER_STUB"
@@ -403,6 +431,7 @@ run_layer7() {
       FAKE_DC_MARKERS="${MARKERS}" \
       DEVLOOP_SELF_HEAL_STATUS_TIMEOUT="${STATUS_TIMEOUT:-20}" \
       DEVLOOP_KUBECTL="${FAKE_KUBECTL}" \
+      FAKE_ADMIN_SECRET="${FAKE_ADMIN_SECRET:-present}" \
       FAKE_PROFILE_GENERATIONS="${FAKE_PROFILE_GENERATIONS:-1}" \
       FAKE_PROFILE_CM_RC="${FAKE_PROFILE_CM_RC:-0}" \
       FAKE_PROFILE_PODS_RC="${FAKE_PROFILE_PODS_RC:-0}" \
@@ -428,7 +457,8 @@ reset_case() {
         FAKE_STATUS_SLEEP FAKE_APISERVER_REACHABLE FAKE_PODS_FLIP_AFTER FAKE_RECREATE_OUTCOME \
         FAKE_RECREATE_NO_FLIP FAKE_RECREATE_RC FAKE_RECREATE_EVIDENCE FAKE_RECREATE_ATTEMPT \
         FAKE_RESTORE_OUTCOME FAKE_RESTORE_RC FAKE_RESTORE_ATTEMPT STATUS_TIMEOUT \
-        FAKE_PROFILE_GENERATIONS FAKE_PROFILE_CM_RC FAKE_PROFILE_PODS_RC FAKE_PROFILE_PODS_GARBAGE
+        FAKE_PROFILE_GENERATIONS FAKE_PROFILE_CM_RC FAKE_PROFILE_PODS_RC FAKE_PROFILE_PODS_GARBAGE \
+        FAKE_ADMIN_SECRET
   # Markers are per-case evidence; a stale one from the previous case would make
   # assert_no_marker report a stub that never ran (and assert_marker pass vacuously).
   rm -rf "$MARKERS"; mkdir -p "$MARKERS"
@@ -1395,6 +1425,61 @@ run_layer7 "$OUT" "$ERR"
 assert_org_precondition_lane "org-context-unresolved" "org-provision-context-unresolved"
 # Nothing was provisioned: the check runs BEFORE the call, not after it.
 assert_no_marker "org-context-unresolved-no-provision" "$MARKERS" 'ran.setup-sh'
+reset_case
+
+# (A1) BOOTSTRAP ADMIN — END-TO-END CONSUMPTION, NEVER ECHOED. Both suites receive the id and
+#      the secret the cluster's Secret holds (base64-decoded), and the secret appears NOWHERE
+#      in layer7.sh's own stdout, stderr or DEVLOOP_TMP files.
+reset_case
+rm -f "${WORK}"/seen-*-admin-*
+SOCK="$PRESENT_SOCK"
+export ENVCMD="$SUITE_STUB" BROWSER_CMD="$BROWSER_STUB"
+run_layer7 "$OUT" "$ERR"
+assert_exit   "admin-consumption-exit0" 0 "$RC"
+assert_marker "admin-consumption-env-suite-ran"     "$MARKERS" 'ran.env-suite'
+assert_marker "admin-consumption-browser-suite-ran" "$MARKERS" 'ran.browser-suite'
+for seen in env-test-admin-id:"$FIXTURE_ADMIN_ID" env-test-admin-secret:"$FIXTURE_ADMIN_SECRET" \
+            e2e-admin-id:"$FIXTURE_ADMIN_ID" e2e-admin-secret:"$FIXTURE_ADMIN_SECRET"; do
+  # EXACT equality on a non-empty expected value (assert_status is a substring check, which
+  # an empty or truncated export would pass).
+  if [[ "$(cat "${WORK}/seen-${seen%%:*}" 2>/dev/null)" == "${seen#*:}" ]]; then PASS=$((PASS+1)); else
+    FAIL=$((FAIL+1))
+    FAILURES+=("[admin-consumption-${seen%%:*}] the suite stub did not receive the bootstrap admin value the fake Secret holds for '${seen%%:*}'")
+  fi
+done
+assert_absent "admin-secret-never-echoed-stdout" "$FIXTURE_ADMIN_SECRET" "$(cat "$OUT")"
+assert_absent "admin-secret-never-echoed-stderr" "$FIXTURE_ADMIN_SECRET" "$(cat "$ERR")"
+assert_absent "admin-secret-not-in-devloop-tmp"  "$FIXTURE_ADMIN_SECRET" "$(grep -rl -- "$FIXTURE_ADMIN_SECRET" "${WORK}/devloop-tmp" 2>/dev/null || true)"
+reset_case
+
+# (A2) LANE: the bootstrap admin credential cannot be read → bootstrap-admin-secret-missing,
+#      exit 2, decided in Phase 1h BEFORE anything is provisioned: no organization is created
+#      and neither suite runs. One token for every shape of "unavailable".
+#      A value holding a line break (a Secret made from a file ending in a newline) is one
+#      of those shapes: $(...) would strip it and export one byte less than AC hashed.
+for variant in absent no-id no-secret empty-secret garbage silent trailing-newline inner-newline; do
+  reset_case
+  SOCK="$PRESENT_SOCK"; export ENVCMD="$SUITE_STUB" BROWSER_CMD="$BROWSER_STUB" FAKE_ADMIN_SECRET="$variant"
+  run_layer7 "$OUT" "$ERR"
+  assert_org_precondition_lane "admin-secret-${variant}" "bootstrap-admin-secret-missing"
+  assert_no_marker "admin-secret-${variant}-no-provision" "$MARKERS" 'ran.setup-sh'
+  assert_status    "admin-secret-${variant}-names-secret" "dark-tower/ac-bootstrap-admin" "$(cat "$ERR")"
+  assert_absent    "admin-secret-${variant}-never-echoed" "$FIXTURE_ADMIN_SECRET" "$(cat "$OUT" "$ERR")"
+done
+reset_case
+# DRIFT: the Secret's name has three homes — the provisioner that creates it, the Kind
+# overlay that mounts it into AC, and this script's reader. They must agree.
+__admin_name_l7="$(sed -n 's/^BOOTSTRAP_ADMIN_SECRET="\(.*\)"$/\1/p' "${REPO_ROOT}/scripts/layer7.sh")"
+__admin_name_prov="$(sed -n 's/^AC_BOOTSTRAP_ADMIN_SECRET_NAME="\(.*\)"$/\1/p' "${REPO_ROOT}/infra/kind/scripts/provision.sh")"
+__admin_names_overlay="$(sed -n 's/^ *name: \(ac-bootstrap-admin.*\|.*bootstrap.*\)$/\1/p' "${REPO_ROOT}/infra/kubernetes/overlays/kind/services/ac-service/statefulset-bootstrap-admin-patch.yaml" | sort -u | tr '\n' ' ')"
+assert_status "admin-secret-name-layer7-nonempty" "ac-" "$__admin_name_l7"
+assert_status "admin-secret-name-provision-agrees" "x${__admin_name_l7}x" "x${__admin_name_prov}x"
+assert_status "admin-secret-name-overlay-agrees" "x${__admin_name_l7} x" "x${__admin_names_overlay}x"
+# The absent case relays kubectl's own cause.
+reset_case
+SOCK="$PRESENT_SOCK"; export ENVCMD="$SUITE_STUB" FAKE_ADMIN_SECRET=absent
+run_layer7 "$OUT" "$ERR"
+assert_status "admin-secret-absent-cause" "NotFound" "$(cat "$ERR")"
 reset_case
 
 # (P6) LANE: the provisioning call exceeds its budget → org-provision-timeout.
