@@ -16,6 +16,8 @@
 // — which is a failure mode no browser spec can observe, because the suite would PASS.
 
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+// Type-only (erased): `env.ts` resolves at import, so it is only ever loaded by `loadEnvModule`.
+import type * as EnvModule from '../e2e/env.js';
 
 /** Every variable `env.ts` reads — cleared before each case, restored after. */
 const OWNED_VARS = [
@@ -51,7 +53,7 @@ afterEach(() => {
  * of all of them. The suite would still go green — it would just be asserting one resolution
  * ten times. The specifier is static because Vite cannot analyse a fully dynamic one.
  */
-async function loadEnvModule(): Promise<typeof import('../e2e/env.js')> {
+async function loadEnvModule(): Promise<typeof EnvModule> {
   vi.resetModules();
   return await import('../e2e/env.js');
 }

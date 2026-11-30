@@ -21,11 +21,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import {
-  ALL_REJECT_REASONS,
-  CONTENT_KIND_LABEL_VALUES,
-  MEDIA_KIND_LABEL_VALUES,
-} from '@darktower/sdk-core';
+import { ALL_REJECT_REASONS } from '@darktower/sdk-core';
 import {
   MISSING_KEY_MATERIAL_ALERT,
   MISSING_KEY_MATERIAL_SELECTED_NAMES,
@@ -38,7 +34,6 @@ import {
 
 const REPO = resolve(__dirname, '../../..');
 const RULES = resolve(REPO, 'infra/docker/prometheus/rules/mc-alerts.yaml');
-const CLIENT_RULES = resolve(REPO, 'infra/docker/prometheus/rules/client-alerts.yaml');
 const EMITTER = resolve(REPO, 'packages/sdk-core/src/media/setup/mediaMetrics.ts');
 
 /**

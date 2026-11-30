@@ -641,9 +641,26 @@ impl AuthClient {
             let body = response.text().await.unwrap_or_default();
             panic!("AC should create a {service_type} client, got {status}: {body}");
         }
-        let created: CreatedClient = response.json().await.unwrap_or_else(|e| {
-            panic!("AC create-client response for {service_type} should parse: {e}")
+        // Parsed in two steps: a 2xx whose body carries an id but is otherwise unusable
+        // still means AC created a client (active, default scopes), and it is revoked
+        // before failing. The body holds the secret, so it is never printed.
+        let body: serde_json::Value = response.json().await.unwrap_or_else(|e| {
+            panic!("AC create-client response for {service_type} should be JSON: {e}")
         });
+        let created: CreatedClient = match serde_json::from_value(body.clone()) {
+            Ok(created) => created,
+            Err(e) => {
+                let id = body.get("id").and_then(serde_json::Value::as_str);
+                let revoked = match id {
+                    Some(id) => self.revoke_half_made(&admin_token, id).await,
+                    None => "not revocable: the response carries no id".to_string(),
+                };
+                panic!(
+                    "AC create-client response for {service_type} should parse: {e}. The \
+                     client it created was {revoked}"
+                );
+            }
+        };
 
         // Until the client is CONFIRMED ephemeral and narrowed it would outlive the run's
         // sweep, or holds its type's full default scopes, so a failure here revokes it
@@ -661,24 +678,9 @@ impl AuthClient {
         let detail = match made {
             Ok(detail) => detail,
             Err(why) => {
-                self.calls.fetch_add(1, Ordering::Relaxed);
-                let revoked = match self
-                    .http_client
-                    .delete(format!(
-                        "{}/api/v1/admin/clients/{}",
-                        self.base_url, created.id
-                    ))
-                    .bearer_auth(&admin_token)
-                    .send()
-                    .await
-                {
-                    Ok(r) if r.status().is_success() => "revoked".to_string(),
-                    Ok(r) => format!(
-                        "NOT revoked (AC answered {}): revoke it by hand",
-                        r.status()
-                    ),
-                    Err(e) => format!("NOT revoked ({e}): revoke it by hand"),
-                };
+                let revoked = self
+                    .revoke_half_made(&admin_token, &created.id.to_string())
+                    .await;
                 panic!("{why}. The half-made client {} was {revoked}", created.id);
             }
         };
@@ -689,6 +691,26 @@ impl AuthClient {
             client_secret: created.client_secret,
             service_type: created.service_type,
             scopes: detail.scopes,
+        }
+    }
+
+    /// Revoke a client [`Self::create_owned_client`] created but could not finish,
+    /// and say what happened (for the failure message; never a credential).
+    async fn revoke_half_made(&self, admin_token: &str, id: &str) -> String {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        match self
+            .http_client
+            .delete(format!("{}/api/v1/admin/clients/{id}", self.base_url))
+            .bearer_auth(admin_token)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => "revoked".to_string(),
+            Ok(r) => format!(
+                "NOT revoked (AC answered {}): revoke it by hand",
+                r.status()
+            ),
+            Err(e) => format!("NOT revoked ({e}): revoke it by hand"),
         }
     }
 

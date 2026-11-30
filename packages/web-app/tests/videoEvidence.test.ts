@@ -403,7 +403,8 @@ describe('bus shape: receiveLayers rows (story-2 rows, exact-key since story 3)'
     expect(() => parseReceiveLayers([{ ...row, slot: -1 }])).toThrow(BusShapeError);
     expect(() => parseReceiveLayers([{ ...row, senderId: 7 }])).toThrow(BusShapeError);
     expect(() => parseReceiveLayers([{ ...row, verified: 1.5 }])).toThrow(BusShapeError);
-    const { keyed: _omit, ...missing } = row;
+    const missing: Partial<typeof row> = { ...row };
+    delete missing.keyed;
     expect(() => parseReceiveLayers([missing])).toThrow(/missing field 'keyed'/);
     expect(() => parseReceiveLayers({ layers: [] })).toThrow(BusShapeError);
   });

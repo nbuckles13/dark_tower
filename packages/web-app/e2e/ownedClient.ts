@@ -189,10 +189,12 @@ export async function createOwnedClient(
   }
   const created: unknown = await createdResponse.json();
   const what = `AC create-client response for ${serviceType}`;
+  // The id first, on its own: with it, a response whose OTHER fields are
+  // unusable still names a client AC created, and the catch below revokes it.
   const id = stringField(created, 'id', what);
-  const clientId = stringField(created, 'client_id', what);
-  const clientSecret = stringField(created, 'client_secret', what);
-  const createdType = stringField(created, 'service_type', what);
+  let clientId: string;
+  let clientSecret: string;
+  let createdType: string;
 
   // Until the client is CONFIRMED ephemeral and narrowed it would outlive the
   // run's sweep, or holds its type's full default scopes, so a failure here
@@ -200,6 +202,9 @@ export async function createOwnedClient(
   // never left active.
   let registered: string[];
   try {
+    clientId = stringField(created, 'client_id', what);
+    clientSecret = stringField(created, 'client_secret', what);
+    createdType = stringField(created, 'service_type', what);
     if ((created as { ephemeral?: unknown }).ephemeral !== true) {
       throw new Error(
         `AC should mark the ${serviceType} client ephemeral (the create asked for ` +
