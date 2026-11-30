@@ -83,6 +83,45 @@ For CI, the setup script manages port-forwards in the background before running 
    - `secrets_not_exposed_in_logs` - log sampling for credentials/tokens
    - Implicit validation: functional tests fail if NetworkPolicy blocks required access (e.g., AC→PostgreSQL)
 
+> **Amendment (2026-11-30).** Three statements in decisions 4 and 5 above are **no longer true of
+> the suite** and are kept as the record of what was decided in 2025-12. The rules that replaced
+> them are stated in `crates/env-tests/README.md` (§Service Credentials, §Observability Stack and,
+> under §Design, the ownership, evidence and metric-value rules); this note only points there.
+>
+> - **"using pre-seeded credentials" (decision 5).** No test client is seeded any more:
+>   `infra/kind/scripts/deploy.sh` (`seed_test_data`) seeds only the three deployed services'
+>   credentials, and the `test-client` credential is gone. A test that needs a service token creates
+>   its own client through AC's admin API (`AuthClient::create_owned_client`,
+>   `crates/env-tests/src/fixtures/auth_client.rs`) with AC's bootstrap admin credential (ADR-0003,
+>   "Bootstrap admin"), which `scripts/layer7.sh` reads from the cluster and exports as
+>   `ENV_TEST_ADMIN_CLIENT_ID` / `ENV_TEST_ADMIN_CLIENT_SECRET`. Those clients are created
+>   `ephemeral` (ADR-0003, "Ephemeral clients") and the next Layer 7 run starts by revoking every
+>   ephemeral client. Why: AC locks a credential after repeated failed token requests, so one shared
+>   credential let a test's deliberate wrong secrets lock out the others. "All P0/P1 tests are
+>   read-only" does not describe the suite either: tests create their own clients, users and
+>   meetings (README, ownership rule).
+> - **"Loki is optional with auto-skip and warning" (decision 4).** Nothing skips. Loki is read by
+>   one test, `30_observability.rs::test_all_services_have_logs_in_loki`, whose subject is the log
+>   pipeline itself, and that test fails (`PRECONDITION-loki-unavailable`) when Loki is down. No
+>   other env-test or browser spec reads a log: a log line is not used as evidence about a test's
+>   own meeting or handler. `secrets_not_exposed_in_logs` (decision 6) is unaffected — it scans pod
+>   logs with kubectl for leaked secrets, which is its subject.
+> - **Metrics (decision 4 and the `observability` row below).** Prometheus is still required, but a test in `crates/env-tests` or
+>   `packages/web-app/e2e` no longer waits on or asserts the value of a shared series (a counter or
+>   a state gauge): every concurrently running test moves it. What remains is the value of a
+>   config-published gauge and presence or label-shape checks; a test asserts what its own clients
+>   and probes observe (for example GC's `GET /api/v1/media-handlers/selectable` and MH's read-only
+>   `GetMeetingRegistration`), and "the event is counted" is left to the owning service's
+>   in-process tests. Enforced in Layer 3 by the `env-test-metric-reads` guard
+>   (`scripts/guards/simple/env-test-metric-reads.sh`, allow-list
+>   `scripts/guards/simple/env-test-metric-reads.yaml`).
+>
+> The *Crate Structure* tree and the durations in *Test Categories* and *Test Run Commands* are
+> likewise the 2025-12 sketch; the crate's README lists the current files. Layer 7 does not run the
+> suite as one `cargo test` invocation: `scripts/layer7.sh` builds once and runs each test binary
+> on its own under one per-binary budget (`DEVLOOP_ENV_TEST_BINARY_BUDGET`), with the suite-wide
+> `DEVLOOP_ENV_TEST_TIMEOUT` as the bound on the sum.
+
 ### Test Categories
 
 | Priority | Feature | Tests | Duration | Purpose |

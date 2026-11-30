@@ -168,6 +168,26 @@ travel is deliberately toward **one** client authentication path, not two.
 > service-level gRPC path prefix (`auth_interceptor.rs`), not a per-method
 > allowlist, so retiring three methods does not move it.
 
+> **Amendment note (2026-11-30).** "`MediaHandlerService` has exactly one RPC"
+> in the note above was true on 2026-09-01 and is **no longer true of the
+> contract**. The service now has three methods
+> (`proto/dark_tower/internal/v1/internal.proto`, `service MediaHandlerService`):
+> `RegisterMeeting`, `EndMeeting` (meeting teardown, ADR-0036 §8) and the
+> read-only `GetMeetingRegistration` ("does this handler hold a registration
+> for this meeting?"; it changes nothing on the handler). The 2026-09-01 note is
+> left as written because it records why the examples were renamed then; the
+> examples in Components 5 and 6 still name a method that exists. **The
+> authentication decision is again unchanged, for the reason that note gives**:
+> the Media Handler's gate (`crates/mh-service/src/grpc/auth_interceptor.rs`,
+> `MhAuthService::call`) keys on the service path prefix
+> `/dark_tower.internal.v1.MediaHandlerService/`, not on a method list, so all
+> three methods pass the same two layers — a JWKS-validated service token
+> holding `service.write.mh`, and `service_type` = `meeting-controller` — and
+> any other path is refused (fail closed). That includes the read:
+> `GetMeetingRegistration` is admitted under the same `service.write.mh` scope
+> as the two writes, and adds no authorization of its own
+> (`crates/mh-service/src/grpc/mh_service.rs`).
+
 ### Component 4: Federation
 
 **Federation Model**: Multiple clusters, cross-cluster token validation
@@ -725,6 +745,36 @@ CREATE TABLE signing_keys (
 **Layer 2: Account-Based** (prevents credential stuffing):
 - User account: 10 failed attempts → lock account for 1 hour
 - Service credential: 20 failed attempts → disable credential, require admin re-enable
+
+> **Amendment note (2026-11-30).** The service-credential line above is **not what AC does**; it
+> is kept as the 2025 decision text. What the code does
+> (`crates/ac-service/src/services/token_service.rs`, `issue_service_token`):
+>
+> - **A time-windowed lockout, not a disable.** Token issuance for a credential is refused with
+>   `AcError::RateLimitExceeded` (HTTP 429) while `auth_events` holds at least
+>   `AC_RATE_LIMIT_MAX_ATTEMPTS` failed token requests for it within the last
+>   `AC_RATE_LIMIT_WINDOW_MINUTES`. The credential row is not changed (`is_active` is not
+>   cleared), so no admin re-enable exists or is needed: the lockout ends when the failures age
+>   out of the window.
+> - **The numbers are configuration, not 20.** Both variables are required with no code default
+>   (`crates/ac-service/src/config.rs`; bounds 1-100 attempts, 1-60 minutes). The recommended
+>   values, which AC warns about when configured otherwise, are 5 attempts in 15 minutes
+>   (`RECOMMENDED_RATE_LIMIT_MAX_ATTEMPTS`, `RECOMMENDED_RATE_LIMIT_WINDOW_MINUTES`). The
+>   in-tree deployment config, `infra/services/ac-service/config.env`, sets 100 attempts in
+>   1 minute (the dev/test values, per `docs/runbooks/ac-service-deployment.md`).
+> - **Only failed token requests count** (since 2026-11-29):
+>   `auth_events::get_failed_attempts_count`
+>   (`crates/ac-service/src/repositories/auth_events.rs`) counts `service_token_failed` rows
+>   only. Before that it counted every failed audit row for the credential, so refused admin
+>   operations *targeting* a client (a refused revoke or re-scope) locked that client out.
+> - **Keyed on the client id alone**, whatever the source of the failures, so anyone who can
+>   reach the token endpoint can lock a known client out. That is open and recorded in
+>   `docs/TODO.md`, §Rate Limiting ("the service-token lockout is keyed on the client id
+>   alone"); this note does not decide it.
+>
+> The user-account line above it is served by the same pair of variables
+> (`issue_user_token`, same file), not by a separate 10-attempt / 1-hour rule. The intent of
+> Layer 2 — bound guessing against one account — is unchanged.
 
 **Layer 3: Exponential Backoff** (slows attackers):
 ```rust

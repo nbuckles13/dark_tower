@@ -96,9 +96,24 @@ syntax = "proto3";
 package dark_tower.internal.v1;  // Version in package name
 
 service MediaHandlerService {
-  rpc RouteMedia(RouteMediaCommand) returns (RouteMediaResponse);
+  rpc RegisterMeeting(RegisterMeetingRequest) returns (RegisterMeetingResponse);
 }
 ```
+
+> **Amendment (2026-11-30).** The example above was corrected to a method the
+> contract has. It previously read
+> `rpc RouteMedia(RouteMediaCommand) returns (RouteMediaResponse);`. `RouteMedia`
+> was retired with the ADR-0036 internal-contract reshape on 2026-09-01 and its
+> name must not be re-added (the tombstone block in
+> `proto/dark_tower/internal/v1/internal.proto`, "DO NOT RESURRECT THESE
+> NAMES"). The example quoted the contract as it stood when this ADR was
+> written: `RouteMediaCommand` was renamed `RouteMediaRequest` by the proto
+> STANDARD-lint rename sweep (task #31) before the RPC was retired, which is
+> why the tombstone lists only the later name. The example
+> shows one method, not the whole service: `MediaHandlerService` is
+> `RegisterMeeting`, `EndMeeting` and `GetMeetingRegistration`, and the proto
+> file is the source of truth. **The versioning decision is unchanged**: the
+> version is still carried by the package name (`dark_tower.internal.v1`).
 
 **Why different from HTTP**:
 - Protobuf has built-in versioning (field numbers, package names)

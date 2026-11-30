@@ -232,6 +232,15 @@ Three devloops, in order; each leaves Layer 7 correct:
    prod, which is why their fresh-pod and cluster-write assumptions must go rather than be
    accommodated.
 
+   *Amended 2026-11-30: the first example above ("28 reads the current count as its
+   baseline") is not how 28 was made fresh-pod-independent, and is no longer a permitted
+   shape.* A Layer-7 test may not wait on or assert the value of a shared counter or state
+   gauge, with or without a baseline (`crates/env-tests/README.md`, §Metric-value rule;
+   Layer-3 guard `env-test-metric-reads`). `28_mh_egress_admission.rs` instead drives a
+   run-owned MH past its deployed stream ceiling and asserts what its own participants
+   receive; it reads no admission counter. The direction of this paragraph — make the tests
+   fresh-pod-independent rather than add a restart verb — is unchanged.
+
    `deploy` is also the in-container route for OTel collector changes, so this step
    closes the two collector entries in `docs/TODO.md` ("No collector deploy route from
    inside the devloop container", "Collector config-staleness window"). It also rewrites

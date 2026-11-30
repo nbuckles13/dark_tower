@@ -1291,13 +1291,13 @@ Must test and handle:
 | 4a | MH Registry in GC | ✅ Done | 921ebb6 | MH registration + load reports |
 | 4a | Wire MH/MC Components | ✅ Done | pending | Wire MhService, health checker, assign_meeting_with_mh into handlers/main.rs |
 | 4a | Captcha Validation for Guest Access | ❌ Pending | | Implement reCAPTCHA v3 or Cloudflare Turnstile validation in `get_guest_token` endpoint to prevent automated abuse (currently accepts any non-empty token) |
-| 4a | Token Refresh Metrics | ❌ Pending | | Add observability for TokenManager: `gc_token_refresh_total` (counter), `gc_token_refresh_duration_seconds` (histogram), `gc_token_refresh_failures_total` (counter by error type). Enables monitoring token acquisition health and debugging AC connectivity issues. |
-| 4a | Error Counter Metrics | ❌ Pending | | Add error counter metrics to enable error budget calculations in SLO dashboards: `gc_errors_total` (counter by error_type, endpoint). Track HTTP 4xx/5xx errors, database errors, gRPC errors. Required for `gc-slos.json` error budget panels which currently show no data. Align with ADR-0011 observability framework. |
+| 4a | Token Refresh Metrics | ✅ Done | | Add observability for TokenManager: `gc_token_refresh_total` (counter), `gc_token_refresh_duration_seconds` (histogram), `gc_token_refresh_failures_total` (counter by error type). Enables monitoring token acquisition health and debugging AC connectivity issues. *Updated 2026-11-30: done; see the note below the table.* |
+| 4a | Error Counter Metrics | ✅ Done | | Add error counter metrics to enable error budget calculations in SLO dashboards: `gc_errors_total` (counter by error_type, endpoint). Track HTTP 4xx/5xx errors, database errors, gRPC errors. Required for `gc-slos.json` error budget panels which currently show no data. Align with ADR-0011 observability framework. *Updated 2026-11-30: done; see the note below the table.* |
 | 4a | McClient Actor Pattern Evaluation | ❌ Pending | | Current `McClient` uses `Arc<RwLock<HashMap>>` for connection pooling, causing lock contention under load. Evaluate refactoring to actor pattern: single actor owns connections, receives `GetChannel`/`AssignMeeting` messages. Benefits: no lock contention, natural lifecycle management (TTL, failure invalidation, health checks), cleaner concurrency model. Related: channel cache has no TTL and no invalidation on connection failure. |
-| 4a | Create Meeting API Endpoint | ❌ Pending | | `POST /api/v1/meetings` endpoint for creating meetings. Required before env-tests can validate authenticated join flow (`GET /api/v1/meetings/{code}`). Currently meetings can only be created via direct DB insertion (init.sql, sqlx::test fixtures). **Deferred env-tests** (removed 2026-02-18 — accepted 404/503 as valid without testing claimed functionality): `test_meeting_join_returns_mc_assignment`, `test_same_meeting_gets_same_mc_assignment`, `test_no_healthy_mcs_returns_503`, `test_join_response_structure_complete`, `test_guest_join_includes_mc_assignment`. **Blockers**: (1) no create endpoint, (2) env-tests only have service tokens — `join_meeting` requires user JWT with UUID `sub` but `test-client` has string `sub`, (3) meeting seed data (org→user→meeting FK chain), (4) MC registration in `meeting_controllers` table, (5) AC meeting-token endpoint requires GC service-to-service auth configured in cluster. **Alternate coverage**: `crates/gc-service/tests/meeting_tests.rs` (sqlx::test with seeded data). |
+| 4a | Create Meeting API Endpoint | ✅ Done | 72e58c8d | `POST /api/v1/meetings` endpoint for creating meetings. Required before env-tests can validate authenticated join flow (`GET /api/v1/meetings/{code}`). Currently meetings can only be created via direct DB insertion (init.sql, sqlx::test fixtures). **Deferred env-tests** (removed 2026-02-18 — accepted 404/503 as valid without testing claimed functionality): `test_meeting_join_returns_mc_assignment`, `test_same_meeting_gets_same_mc_assignment`, `test_no_healthy_mcs_returns_503`, `test_join_response_structure_complete`, `test_guest_join_includes_mc_assignment`. **Blockers**: (1) no create endpoint, (2) env-tests only have service tokens — `join_meeting` requires user JWT with UUID `sub` but `test-client` has string `sub`, (3) meeting seed data (org→user→meeting FK chain), (4) MC registration in `meeting_controllers` table, (5) AC meeting-token endpoint requires GC service-to-service auth configured in cluster. **Alternate coverage**: `crates/gc-service/tests/meeting_tests.rs` (sqlx::test with seeded data). *Updated 2026-11-30: done — the text before this sentence is the 2026-02 entry, kept as written; see the note below the table.* |
 | 4a | env-tests for MH Registry + Assignment RPC | ❌ Pending | | End-to-end tests with real GC/MC/MH: MH registration, load reports, assignment with MH selection, MC accept/reject |
 | 4a | MH Cross-Region Sync | ❌ Pending | | Sync MH registry via GC-to-GC |
-| 4a | RequestMhReplacement RPC | ❌ Pending | | MC requests MH replacement |
+| 4a | RequestMhReplacement RPC | ✅ Done | | MC requests MH replacement *Updated 2026-11-30: shipped under another name; see the note below the table.* |
 | 5 | Outbox Table Schema | ❌ Pending | | `meeting_peer_events_outbox` |
 | 5 | Publisher Background Job | ❌ Pending | | Outbox → Redis + cross-region gRPC |
 | 5 | Cross-Region GC gRPC | ❌ Pending | | `NotifyMeetingEventsBatch` |
@@ -1315,6 +1315,36 @@ Must test and handle:
 | 10 | Performance SLOs | ⏸️ Deferred | | Targets defined, not instrumented |
 | 10a | W3C Trace Context Propagation | ❌ Pending | | `tracing-opentelemetry` + OTLP exporter |
 | 11 | Chaos Engineering | ⏸️ Deferred | | Requirements defined, not implemented |
+
+> **Amendment (2026-11-30).** Four rows above were still marked ❌ Pending although the tree has
+> what they ask for. Each was flipped to ✅ Done in place, as earlier rows were, with its original
+> notes left as written. What is true now, and where:
+>
+> - **Create Meeting API Endpoint.** `POST /api/v1/meetings` exists
+>   (`crates/gc-service/src/routes/mod.rs`, `handlers::create_meeting`; user-authenticated) and
+>   has a live-cluster suite, `crates/env-tests/tests/23_meeting_creation.rs`; the authenticated
+>   join flow the row was waiting for is covered by `crates/env-tests/tests/24_join_flow.rs`. The
+>   row's "Currently meetings can only be created via direct DB insertion" and its five blockers
+>   describe 2026-02 and no longer hold. In particular blocker (2), "env-tests only have service
+>   tokens … `test-client` has string `sub`": env-tests register their own users through AC and
+>   join with user JWTs, and the seeded `test-client` credential no longer exists — a test that
+>   needs a service token creates its own client (ADR-0003, "Ephemeral clients";
+>   `crates/env-tests/README.md`, §Service Credentials).
+> - **Token Refresh Metrics.** `gc_token_refresh_total`, `gc_token_refresh_duration_seconds` and
+>   `gc_token_refresh_failures_total` are emitted
+>   (`crates/gc-service/src/observability/metrics.rs`, `record_token_refresh_metrics`, wired in
+>   `crates/gc-service/src/main.rs`) and catalogued in `docs/observability/metrics/gc-service.md`.
+> - **Error Counter Metrics.** `gc_errors_total` is emitted (same file, `record_error`). Its labels
+>   are `operation`, `error_type`, `status_code`, not the `error_type, endpoint` the row sketches.
+> - **RequestMhReplacement RPC.** No RPC of that name exists. MC asks GC for a replacement handler
+>   with `GlobalControllerService.AcquireMediaHandler`
+>   (`proto/dark_tower/internal/v1/internal.proto`; ADR-0039 §3).
+>
+> Not re-assessed here: every other row keeps the status it had. In particular "env-tests for MH
+> Registry + Assignment RPC" stays Pending as written — `crates/env-tests/tests/44_gc_mh_registration.rs`
+> covers MH registration against a live GC, but this note does not claim the row's whole list —
+> and "McClient Actor Pattern Evaluation" stays Pending (`crates/gc-service/src/services/mc_client.rs`
+> still holds `Arc<RwLock<HashMap<..>>>`).
 
 ## Debate Summary
 
