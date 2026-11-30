@@ -276,6 +276,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
         let credential_id = credential.credential_id;
@@ -314,6 +315,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
         let credential_id = credential.credential_id;
@@ -378,6 +380,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
         let credential_id = credential.credential_id;
@@ -389,6 +392,7 @@ mod tests {
             "media-handler",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
         let other_credential_id = other_credential.credential_id;
@@ -446,6 +450,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
         let cred2 = service_credentials::create_service_credential(
@@ -455,6 +460,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
         let cred3 = service_credentials::create_service_credential(
@@ -464,6 +470,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
 
@@ -497,6 +504,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
 
@@ -522,6 +530,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
 
@@ -566,6 +575,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
         let cred2 = service_credentials::create_service_credential(
@@ -575,6 +585,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
 
@@ -639,6 +650,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
         let credential_id = credential.credential_id;
@@ -697,6 +709,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
         let credential_id = credential.credential_id;
@@ -763,6 +776,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
         let credential_id = credential.credential_id;

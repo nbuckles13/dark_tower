@@ -90,6 +90,7 @@ pub async fn seed_service_credential(
         "global-controller",
         None,
         &scopes_vec,
+        false,
     )
     .await
     .map_err(|e| anyhow::anyhow!("Failed to seed service credential: {:?}", e))?;

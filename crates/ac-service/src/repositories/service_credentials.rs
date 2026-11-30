@@ -5,31 +5,10 @@ use sqlx::PgPool;
 use std::time::Instant;
 use uuid::Uuid;
 
-/// Create a new service credential (not ephemeral: one a service runs on).
-pub async fn create_service_credential(
-    pool: &PgPool,
-    client_id: &str,
-    client_secret_hash: &str,
-    service_type: &str,
-    region: Option<&str>,
-    scopes: &[String],
-) -> Result<ServiceCredential, AcError> {
-    create_service_credential_as(
-        pool,
-        client_id,
-        client_secret_hash,
-        service_type,
-        region,
-        scopes,
-        false,
-    )
-    .await
-}
-
 /// Create a new service credential, ephemeral or not. `ephemeral` is fixed at
 /// creation: no statement in this module updates it, which is what lets
 /// [`deactivate_ephemeral`] never reach a credential a service runs on.
-pub async fn create_service_credential_as(
+pub async fn create_service_credential(
     pool: &PgPool,
     client_id: &str,
     client_secret_hash: &str,
@@ -316,6 +295,7 @@ mod tests {
             "global-controller",
             Some("us-west-2"),
             &scopes,
+            false,
         )
         .await?;
 
@@ -355,6 +335,7 @@ mod tests {
             "meeting-controller",
             None,
             &initial_scopes,
+            false,
         )
         .await?;
 
@@ -388,6 +369,7 @@ mod tests {
             "media-handler",
             None,
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
         assert!(credential.is_active);
@@ -417,6 +399,7 @@ mod tests {
             "global-controller",
             None,
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
 
@@ -427,6 +410,7 @@ mod tests {
             "global-controller",
             None,
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
 
@@ -437,6 +421,7 @@ mod tests {
             "meeting-controller",
             None,
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
 
@@ -470,6 +455,7 @@ mod tests {
             "global-controller",
             None,
             &["scope1".to_string()],
+            false,
         )
         .await?;
 
@@ -481,6 +467,7 @@ mod tests {
             "meeting-controller",
             None,
             &["scope2".to_string()],
+            false,
         )
         .await;
 
@@ -516,6 +503,7 @@ mod tests {
             "global-controller",
             Some("us-west-2"),
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
 
@@ -526,6 +514,7 @@ mod tests {
             "meeting-controller",
             None,
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
 
@@ -536,6 +525,7 @@ mod tests {
             "media-handler",
             Some("eu-west-1"),
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
 
@@ -561,6 +551,7 @@ mod tests {
             "global-controller",
             Some("us-west-2"),
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
 
@@ -599,6 +590,7 @@ mod tests {
             "meeting-controller",
             None,
             &["scope1".to_string()],
+            false,
         )
         .await?;
 
@@ -649,6 +641,7 @@ mod tests {
             "global-controller",
             None,
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
 
@@ -701,6 +694,7 @@ mod tests {
             "global-controller",
             None,
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
         deactivate(&pool, created.credential_id).await?;
@@ -728,6 +722,7 @@ mod tests {
             "media-handler",
             None,
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
 
