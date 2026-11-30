@@ -7,6 +7,9 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { createOwnedClient, issueOwnedClientToken, type AcAdminDeps } from '../e2e/ownedClient.js';
+// Type-only (erased): both modules resolve the per-run org at import, so `load()` imports them.
+import type * as EnvModule from '../e2e/env.js';
+import type * as GcFleetModule from '../e2e/gcFleet.js';
 
 const ADMIN_SECRET = 'admin-secret-DO-NOT-PRINT';
 const CLIENT_SECRET = 'client-secret-DO-NOT-PRINT';
@@ -190,6 +193,25 @@ describe('createOwnedClient (twin of AuthClient::create_owned_client)', () => {
     expect(err.message).toContain('`id`');
     expect(err.message).not.toContain(CLIENT_SECRET);
   });
+
+  test('a create response with an id but another field missing is revoked', async () => {
+    const { deps, seen } = scripted([
+      { status: 200, body: { accessToken: 'admin-token' } },
+      { status: 201, body: { ...created, service_type: undefined } },
+      { status: 200, body: { deleted: true } },
+    ]);
+    const err = (await createOwnedClient(deps, 'media-handler', []).catch(
+      (e: unknown) => e,
+    )) as Error;
+    expect(err.message).toContain('`service_type`');
+    expect(err.message).toContain(`The half-made client ${created.id} was revoked`);
+    expect(err.message).not.toContain(CLIENT_SECRET);
+    expect(seen.map((r) => `${r.method} ${r.url}`)).toEqual([
+      `POST ${AC}/api/v1/auth/service/token`,
+      `POST ${AC}/api/v1/admin/clients`,
+      `DELETE ${AC}/api/v1/admin/clients/${created.id}`,
+    ]);
+  });
 });
 
 describe('issueOwnedClientToken', () => {
@@ -228,8 +250,8 @@ describe('env.ts bootstrap admin reader and gcFleet.ts body parser', () => {
 
   // Both modules import `./env`, which requires the per-run org at import.
   async function load(): Promise<{
-    env: typeof import('../e2e/env.js');
-    gcFleet: typeof import('../e2e/gcFleet.js');
+    env: typeof EnvModule;
+    gcFleet: typeof GcFleetModule;
   }> {
     vi.resetModules();
     process.env.E2E_ORG_SUBDOMAIN = 'e2e-0123456789abcdef';

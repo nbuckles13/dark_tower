@@ -61,14 +61,14 @@
       "dependsOn": [{ "projects": ["proto-gen"], "target": "codegen" }],
       "options": {
         "cwd": "packages/web-app",
-        "command": "svelte-check --tsconfig ./tsconfig.json && eslint src/ e2e/"
+        "command": "svelte-check --tsconfig ./tsconfig.json && eslint src/ e2e/ tests/"
       }
     },
     "format": {
       "executor": "nx:run-commands",
       "cache": false,
       "options": {
-        "command": "prettier \"packages/web-app/{src,e2e}/**/*.{ts,svelte}\""
+        "command": "prettier \"packages/web-app/{src,e2e,tests}/**/*.{ts,svelte}\""
       }
     }
   }

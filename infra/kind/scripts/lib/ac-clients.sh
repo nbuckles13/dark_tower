@@ -189,7 +189,7 @@ ac_revoke_client() {
 # the fault says so).
 #   ac_create_ephemeral_client <AC base url> <admin token> <service type> <scopes json>
 ac_create_ephemeral_client() {
-    local base="$1" token="$2" type_json triple rest narrowed ephemeral
+    local base="$1" token="$2" type_json triple rest narrowed ephemeral id_only
     AC_CLIENT_UUID="" AC_CLIENT_ID="" AC_CLIENT_SECRET=""
     type_json="$(__ac_json_string "$3")" || { AC_FAULT="POST /api/v1/admin/clients: bad service type; not sent"; return 1; }
     ac_call 200 POST "${base}" /api/v1/admin/clients "${token}" "{\"service_type\":${type_json},\"ephemeral\":true}" || return 1
@@ -197,6 +197,8 @@ ac_create_ephemeral_client() {
     triple="$(printf '%s' "${AC_HTTP_BODY}" | jq -r '[.id, .client_id, .client_secret]
         | if all(.[]; type == "string" and length > 0 and (test("[\\r\\n]") | not)) then .[] else error("incomplete") end' 2>/dev/null)" || triple=""
     ephemeral="$(printf '%s' "${AC_HTTP_BODY}" | jq -r 'if .ephemeral == true then "yes" else "no" end' 2>/dev/null)" || ephemeral="no"
+    # The id on its own, so a 200 whose OTHER fields are unusable can still be revoked.
+    id_only="$(printf '%s' "${AC_HTTP_BODY}" | jq -r 'if (.id | type) == "string" then .id else "" end' 2>/dev/null)" || id_only=""
     AC_HTTP_BODY=""
     AC_CLIENT_UUID="${triple%%$'\n'*}"
     rest="${triple#*$'\n'}"
@@ -205,9 +207,11 @@ ac_create_ephemeral_client() {
     if [[ "${triple}" != *$'\n'*$'\n'* || "${AC_CLIENT_SECRET}" == *$'\n'* ]] || ! __ac_uuid_ok "${AC_CLIENT_UUID}"; then
         AC_CLIENT_UUID="" AC_CLIENT_ID="" AC_CLIENT_SECRET=""
         AC_FAULT="POST /api/v1/admin/clients: HTTP 200 from ${base} without id, client_id and client_secret"
-        return 1
-    fi
-    if [[ "${ephemeral}" != "yes" ]]; then
+        # No usable id: nothing can be revoked. With one, AC DID create a client
+        # (active, default scopes): fall through to the revoke below.
+        __ac_uuid_ok "${id_only}" || return 1
+        AC_CLIENT_UUID="${id_only}"
+    elif [[ "${ephemeral}" != "yes" ]]; then
         AC_FAULT="POST /api/v1/admin/clients: HTTP 200 from ${base}, but the client is not marked ephemeral (asked for \"ephemeral\": true)"
     elif ac_call 200 PUT "${base}" "/api/v1/admin/clients/${AC_CLIENT_UUID}" "${token}" "{\"scopes\":$4}"; then
         narrowed="$(printf '%s' "${AC_HTTP_BODY}" | jq -r --argjson want "$4" 'if (.scopes | sort) == ($want | sort) then "yes" else "no" end' 2>/dev/null)" || narrowed="no"
