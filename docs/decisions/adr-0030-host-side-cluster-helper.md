@@ -384,6 +384,21 @@ cargo test -p env-tests
 
 When run manually on the host, the same tests work with `localhost` URLs (or no env vars, using defaults). The env-test code has no dependency on the helper — it just needs the correct URLs and kubectl access.
 
+> **Amendment (2026-11-30).** "it just needs the correct URLs and kubectl access" and "or no env
+> vars, using defaults" are **no longer true**; the helper-independence they argue for is. Besides
+> the URLs, the suite requires three variables that have no default:
+> `ENV_TEST_ORG_SUBDOMAIN` (the organization the run's users are registered in) and, since the
+> seeded `test-client` credential was removed, `ENV_TEST_ADMIN_CLIENT_ID` /
+> `ENV_TEST_ADMIN_CLIENT_SECRET` — AC's bootstrap admin credential (ADR-0003, "Bootstrap admin"),
+> with which a test creates the service clients it uses. Unset, the fixtures fail with a
+> `PRECONDITION` message naming the variable (`crates/env-tests/src/fixtures/auth_client.rs`).
+> `scripts/layer7.sh` provisions the organization and reads the credential from the cluster's
+> `ac-bootstrap-admin` Secret with kubectl, then exports all three; a manual run exports them
+> itself (`crates/env-tests/README.md`, §Service Credentials). None of this goes through the
+> helper, and no socket verb was added. Layer 7 also no longer issues the single `cargo test -p
+> env-tests` shown above: it builds the suite once and runs each test binary on its own under a
+> per-binary budget (`scripts/layer7.sh`, `DEVLOOP_ENV_TEST_BINARY_BUDGET`).
+
 ### Devloop Skill Integration (Layer 7)
 
 The purpose of integrating Kind and env-tests into the devloop is to **catch integration boundary regressions that unit tests cannot detect**. Bugs like the `home_org_id` fix (commit `146234d`) pass all unit tests but break at the cross-service boundary — wrong token claims, mismatched gRPC contracts, deployment config errors, secret leaks, NetworkPolicy violations. Layer 7 catches these before the human reviews the code.
@@ -404,6 +419,39 @@ The purpose of integrating Kind and env-tests into the devloop is to **catch int
 - Exit 101: test assertion failure → count toward 2-attempt budget
 - Compile error: build failure → count toward 3-attempt unit budget
 - Other: infrastructure failure → retry once, then escalate
+
+> **Amendment (2026-11-30).** *Triggers*, *Execution*, *First-run setup* and *Failure
+> classification* above describe the 2026-04 design and are **no longer how Layer 7 runs**; they
+> are kept as the record. The purpose stated at the top of this section, and "do not skip
+> observability or resilience tests; fix a flaky test rather than exclude it", are unchanged. What
+> `scripts/layer7.sh` does now (operator reference: `docs/runbooks/devloop-validation.md` §6.7):
+>
+> - **No triggers.** Layer 7 runs on every devloop whatever the diff touches (ADR-0033 §3). The
+>   only clean skip is CI with no helper socket (`SKIPPED-NO-CLUSTER`); a local run without a
+>   live helper is `PRECONDITION_FAILURE`.
+> - **No first-run flag and no `env-test` helper verb.** Every run calls `dev-cluster provision`
+>   and then `dev-cluster deploy` (ADR-0038) before the suites; nothing in the tree reads a
+>   `cluster-ready` file.
+> - **No smoke-first gate.** The Rust suite is built once (`cargo test -p env-tests --features
+>   all --no-run`), then each test executable that build reports is run directly, one at a time:
+>   the lib unit tests, every `tests/NN_*.rs` binary in name order, then the doctests. Every
+>   binary runs whatever the earlier ones did. Each runs under one per-binary budget,
+>   `DEVLOOP_ENV_TEST_BINARY_BUDGET` (default 300 s), inside the suite-wide bound
+>   `DEVLOOP_ENV_TEST_TIMEOUT` (default 2400 s, build included).
+> - **Then the browser suite** (`pnpm exec nx run web-app:test:e2e`), on the same cluster and only
+>   if the Rust suite passed; a red Rust suite leaves it for the retry.
+> - **Classification is by lane, not by the suite's exit code.** Layer 7 itself exits 0, 1 or 2.
+>   Exit 1 is `STATUS=FAIL`, the implementer lane: `env-tests-failed` (a binary or the build
+>   exited non-zero, or the suite bound was hit), `env-test-budget-exceeded` (a binary was still
+>   running at its budget and was killed; a binary that dies on its own before the limit is an
+>   ordinary failure, not an overrun), `browser-e2e-failed`, and `provision-failed` /
+>   `deploy-failed` when the tree caused them. Exit 2 is `PRECONDITION_FAILURE`, the operator
+>   lane: a pre-suite step failed on the environment. Exit code 101 is not interpreted, and the
+>   suite's output is never searched for infrastructure phrases — any non-zero binary on a
+>   cluster that passed the pre-suite checks is a test failure.
+> - **Attempts.** Layer 7 has 2 attempts, separate from the 3 for layers 1-6; the two suites
+>   share one attempt. A `FAIL` consumes one; a `PRECONDITION_FAILURE` does not (retry once, then
+>   escalate) (`.claude/skills/devloop/SKILL.md`, Step 7.5 and the limits table).
 
 ### Resource Requirements
 
