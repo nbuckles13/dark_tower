@@ -129,6 +129,7 @@ async fn audit_log_failure_emits_event_type_service_registered(pool: PgPool) {
         "global-controller",
         None,
         ac_service::config::MIN_BCRYPT_COST,
+        false,
     )
     .await;
     assert_only_event_type(&snap, "service_registered");

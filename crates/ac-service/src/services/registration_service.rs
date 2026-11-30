@@ -24,21 +24,12 @@ use uuid::Uuid;
 /// * `service_type` - Type of service (e.g., "global-controller", "media-handler")
 /// * `region` - Optional region identifier
 /// * `bcrypt_cost` - Bcrypt cost factor for password hashing (10-14, default 12)
+/// * `ephemeral` - `true` marks a credential created for a bounded job (a test
+///   run, a deploy-time check); `false` is a credential a service runs on. The
+///   flag is stored at creation, recorded on the `service_registered` audit
+///   row, and never changed afterwards; it is the only thing
+///   [`deactivate_ephemeral_services`] selects on.
 pub async fn register_service(
-    pool: &PgPool,
-    service_type: &str,
-    region: Option<String>,
-    bcrypt_cost: u32,
-) -> Result<RegisterServiceResponse, AcError> {
-    register_service_as(pool, service_type, region, bcrypt_cost, false).await
-}
-
-/// [`register_service`], with the credential's kind chosen by the caller:
-/// `ephemeral = true` marks a credential created for a bounded job (a test
-/// run, a deploy-time check). The flag is stored at creation, recorded on the
-/// `service_registered` audit row, and never changed afterwards; it is the
-/// only thing [`deactivate_ephemeral_services`] selects on.
-pub async fn register_service_as(
     pool: &PgPool,
     service_type: &str,
     region: Option<String>,
@@ -63,7 +54,7 @@ pub async fn register_service_as(
     let scopes = svc_type.default_scopes();
 
     // Store in database
-    let credential = service_credentials::create_service_credential_as(
+    let credential = service_credentials::create_service_credential(
         pool,
         &client_id,
         &client_secret_hash,
@@ -610,6 +601,7 @@ mod tests {
             malicious_service_type,
             None,
             RECOMMENDED_MIN_BCRYPT_COST,
+            false,
         )
         .await;
 
@@ -647,6 +639,7 @@ mod tests {
             "global-controller",
             Some(malicious_region.to_string()),
             RECOMMENDED_MIN_BCRYPT_COST,
+            false,
         )
         .await;
 
@@ -703,6 +696,7 @@ mod tests {
             "global-controller",
             None,
             &malicious_scopes,
+            false,
         )
         .await?;
 
@@ -756,6 +750,7 @@ mod tests {
                 "media-handler",
                 Some(region_value),
                 &["test:scope".to_string()],
+                false,
             )
             .await?;
 
@@ -799,6 +794,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await;
 
@@ -848,6 +844,7 @@ mod tests {
                 "global-controller",
                 None,
                 &["test:scope".to_string()],
+                false,
             )
             .await?;
 
@@ -890,6 +887,7 @@ mod tests {
                 "global-controller",
                 None,
                 &["test:scope".to_string()],
+                false,
             )
             .await?;
 
@@ -944,6 +942,7 @@ mod tests {
                 "global-controller",
                 None,
                 &["test:scope".to_string()],
+                false,
             )
             .await?;
 
@@ -997,6 +996,7 @@ mod tests {
             "global-controller",
             None,
             &[malicious_scope.to_string()],
+            false,
         )
         .await?;
 
@@ -1113,7 +1113,7 @@ mod tests {
             // cost keeps the timing about the SQL, not the hash: at the default cost, CPU
             // contention from parallel test processes (nextest) pushed one call to 6 s.
             let result =
-                register_service(&pool, service_type, region.clone(), MIN_BCRYPT_COST).await;
+                register_service(&pool, service_type, region.clone(), MIN_BCRYPT_COST, false).await;
 
             let elapsed = start_time.elapsed();
 
@@ -1179,6 +1179,7 @@ mod tests {
             "global-controller",
             None,
             &malicious_scopes,
+            false,
         )
         .await?;
 
@@ -1230,6 +1231,7 @@ mod tests {
                 service_type,
                 Some("us-west-2".to_string()),
                 RECOMMENDED_MIN_BCRYPT_COST,
+                false,
             )
             .await;
 
@@ -1275,6 +1277,7 @@ mod tests {
             "global-controller",
             None,
             RECOMMENDED_MIN_BCRYPT_COST,
+            false,
         )
         .await?;
 
@@ -1296,6 +1299,7 @@ mod tests {
             "meeting-controller",
             None,
             RECOMMENDED_MIN_BCRYPT_COST,
+            false,
         )
         .await?;
         let credential = service_credentials::get_by_client_id(&pool, &response.client_id)
@@ -1386,8 +1390,14 @@ mod tests {
     /// Deactivation flips `is_active`, and repeating it is a no-op `Ok`.
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_deactivate_service(pool: PgPool) -> Result<(), AcError> {
-        let response =
-            register_service(&pool, "media-handler", None, RECOMMENDED_MIN_BCRYPT_COST).await?;
+        let response = register_service(
+            &pool,
+            "media-handler",
+            None,
+            RECOMMENDED_MIN_BCRYPT_COST,
+            false,
+        )
+        .await?;
         let credential = service_credentials::get_by_client_id(&pool, &response.client_id)
             .await?
             .expect("Credential should exist");
@@ -1426,8 +1436,14 @@ mod tests {
     /// Test registration with invalid service type
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_register_invalid_service_type(pool: PgPool) -> Result<(), AcError> {
-        let result =
-            register_service(&pool, "invalid-service", None, RECOMMENDED_MIN_BCRYPT_COST).await;
+        let result = register_service(
+            &pool,
+            "invalid-service",
+            None,
+            RECOMMENDED_MIN_BCRYPT_COST,
+            false,
+        )
+        .await;
 
         // A fixed message: the caller's input is never echoed into the body.
         assert!(
@@ -1450,7 +1466,7 @@ mod tests {
 
         // Test with minimum cost (10)
         let response_min =
-            register_service(&pool, "global-controller", None, MIN_BCRYPT_COST).await?;
+            register_service(&pool, "global-controller", None, MIN_BCRYPT_COST, false).await?;
 
         // Retrieve the credential and verify the hash uses cost 10
         let credential_min = service_credentials::get_by_client_id(&pool, &response_min.client_id)
@@ -1466,7 +1482,8 @@ mod tests {
         assert_eq!(cost_min, "10", "Hash should use cost 10 (MIN_BCRYPT_COST)");
 
         // Test with maximum cost (14)
-        let response_max = register_service(&pool, "media-handler", None, MAX_BCRYPT_COST).await?;
+        let response_max =
+            register_service(&pool, "media-handler", None, MAX_BCRYPT_COST, false).await?;
 
         let credential_max = service_credentials::get_by_client_id(&pool, &response_max.client_id)
             .await?
@@ -1675,6 +1692,7 @@ mod tests {
             "global-controller",
             None,
             &[ADMIN_SERVICES_SCOPE.to_string()],
+            false,
         )
         .await
         .expect("seed");
@@ -1709,8 +1727,14 @@ mod tests {
         assert!(!ServiceType::ALL
             .iter()
             .any(|t| t.as_str() == BOOTSTRAP_ADMIN_SERVICE_TYPE));
-        let result =
-            register_service(&pool, BOOTSTRAP_ADMIN_SERVICE_TYPE, None, MIN_BCRYPT_COST).await;
+        let result = register_service(
+            &pool,
+            BOOTSTRAP_ADMIN_SERVICE_TYPE,
+            None,
+            MIN_BCRYPT_COST,
+            false,
+        )
+        .await;
         assert!(
             matches!(result, Err(AcError::BadRequest(msg)) if msg == INVALID_SERVICE_TYPE_MESSAGE)
         );
@@ -1748,7 +1772,7 @@ mod tests {
         assert_eq!(refused, 2, "each refusal is audited");
 
         // Positive control: an ordinary client is revoked as before.
-        let other = register_service(&pool, "media-handler", None, MIN_BCRYPT_COST)
+        let other = register_service(&pool, "media-handler", None, MIN_BCRYPT_COST, false)
             .await
             .expect("register");
         let other_id = service_credentials::get_by_client_id(&pool, &other.client_id)
@@ -1844,11 +1868,11 @@ mod tests {
     }
 
     // ============================================================================
-    // Ephemeral credentials (register_service_as, deactivate_ephemeral_services)
+    // Ephemeral credentials (register_service, deactivate_ephemeral_services)
     // ============================================================================
 
     async fn registered(pool: &PgPool, ephemeral: bool) -> ServiceCredential {
-        let response = register_service_as(pool, "media-handler", None, MIN_BCRYPT_COST, ephemeral)
+        let response = register_service(pool, "media-handler", None, MIN_BCRYPT_COST, ephemeral)
             .await
             .expect("register");
         service_credentials::get_by_client_id(pool, &response.client_id)
@@ -1874,11 +1898,11 @@ mod tests {
         .expect("audit rows")
     }
 
-    /// The flag is stored as given (default false through `register_service`)
+    /// The flag is stored as given
     /// and recorded on the registration audit row.
     #[sqlx::test(migrations = "../../migrations")]
     async fn ephemeral_flag_is_stored_at_registration(pool: PgPool) {
-        let plain = register_service(&pool, "media-handler", None, MIN_BCRYPT_COST)
+        let plain = register_service(&pool, "media-handler", None, MIN_BCRYPT_COST, false)
             .await
             .expect("register");
         let plain = service_credentials::get_by_client_id(&pool, &plain.client_id)
@@ -2014,7 +2038,7 @@ mod tests {
         );
         assert!(!admin_row(&pool).await.ephemeral);
 
-        let insert = service_credentials::create_service_credential_as(
+        let insert = service_credentials::create_service_credential(
             &pool,
             "another-admin",
             "hash",

@@ -949,6 +949,7 @@ mod tests {
             "global-controller",
             Some("test-region".to_string()),
             RECOMMENDED_MIN_BCRYPT_COST,
+            false,
         )
         .await
         .expect("Registration should succeed");
@@ -1008,6 +1009,7 @@ mod tests {
             "meeting-controller",
             None,
             RECOMMENDED_MIN_BCRYPT_COST,
+            false,
         )
         .await
         .expect("Registration should succeed");
@@ -1068,6 +1070,7 @@ mod tests {
             "media-handler",
             None,
             RECOMMENDED_MIN_BCRYPT_COST,
+            false,
         )
         .await
         .expect("Registration should succeed");
@@ -1126,6 +1129,7 @@ mod tests {
             "global-controller",
             None,
             RECOMMENDED_MIN_BCRYPT_COST,
+            false,
         )
         .await
         .expect("Registration should succeed");

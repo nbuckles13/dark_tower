@@ -67,6 +67,7 @@ pub async fn handle_register_service(
         &payload.service_type,
         payload.region,
         state.config.bcrypt_cost,
+        false,
     )
     .await;
 
@@ -679,7 +680,7 @@ pub async fn handle_create_client(
     }
 
     // Use existing registration service to create the client
-    let result = registration_service::register_service_as(
+    let result = registration_service::register_service(
         &state.pool,
         &payload.service_type,
         payload.region,

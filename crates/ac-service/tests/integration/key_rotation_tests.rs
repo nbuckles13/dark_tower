@@ -35,6 +35,7 @@ async fn create_service_with_token(
         "global-controller",
         None,
         &scopes,
+        false,
     )
     .await?;
 

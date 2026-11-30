@@ -204,6 +204,7 @@ impl TestAuthServer {
             "global-controller", // service_type (must be valid per DB constraint)
             None,                // region
             &scopes_vec,
+            false,
         )
         .await?;
 

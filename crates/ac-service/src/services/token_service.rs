@@ -403,6 +403,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
         // Fill the dummy-hash cache now, as main.rs does at startup, so its
@@ -461,6 +462,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
 
@@ -526,6 +528,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
 
@@ -606,6 +609,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
 
@@ -672,6 +676,7 @@ mod tests {
             "media-handler",
             None,
             &["scope-a".to_string(), "scope-b".to_string()],
+            false,
         )
         .await?;
 
@@ -720,6 +725,7 @@ mod tests {
                 "scope-b".to_string(),
                 "scope-c".to_string(),
             ],
+            false,
         )
         .await?;
 
@@ -762,6 +768,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
 
@@ -806,6 +813,7 @@ mod tests {
             "global-controller",
             None,
             &["test:scope".to_string()],
+            false,
         )
         .await?;
 
@@ -847,6 +855,7 @@ mod tests {
             "global-controller",
             Some("us-west-2"),
             &["scope-a".to_string(), "scope-b".to_string()],
+            false,
         )
         .await?;
 
@@ -908,6 +917,7 @@ mod tests {
             "media-handler",
             None,
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
 
@@ -1046,6 +1056,7 @@ mod tests {
             "global-controller",
             None,
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
 
@@ -1110,6 +1121,7 @@ mod tests {
             "global-controller",
             None,
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
 
@@ -1191,6 +1203,7 @@ mod tests {
             "global-controller",
             None,
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
 
@@ -1720,6 +1733,7 @@ mod tests {
             "global-controller",
             None,
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
 
@@ -1905,6 +1919,7 @@ mod tests {
             "media-handler",
             None,
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
 
@@ -2112,6 +2127,7 @@ mod tests {
             "global-controller",
             None,
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
 
@@ -2355,6 +2371,7 @@ mod tests {
             "global-controller",
             None,
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
 
@@ -2468,6 +2485,7 @@ mod tests {
             "global-controller",
             None,
             &["valid-scope".to_string()],
+            false,
         )
         .await?;
 
