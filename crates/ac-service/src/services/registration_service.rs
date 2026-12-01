@@ -385,13 +385,33 @@ pub async fn deactivate_ephemeral_services(
 /// row with `failure_reason = "client_deactivated"`. The audit row never
 /// carries the secret or its hash. Tokens already issued under the old secret
 /// stay valid until `exp` (ADR-0007). Unknown id → `NotFound`.
+///
+/// The CONFIGURED bootstrap admin credential is REFUSED with `Conflict` and a
+/// `success=false` row with `failure_reason = "bootstrap_admin_protected"`,
+/// for the same reason [`deactivate_service`] refuses it: its secret is
+/// configuration (`AC_BOOTSTRAP_ADMIN_CLIENT_SECRET`), so a rotation here
+/// would make every later AC start refuse to boot
+/// ([`BootstrapAdminError::SecretMismatch`]). Rotate it by changing config.
 pub async fn rotate_service_secret(
     pool: &PgPool,
     credential_id: Uuid,
     actor_sub: &str,
     bcrypt_cost: u32,
+    bootstrap_admin_client_id: Option<&str>,
 ) -> Result<(ServiceCredential, SecretString), AcError> {
     let credential = get_service(pool, credential_id).await?;
+    if bootstrap_admin_client_id == Some(credential.client_id.as_str()) {
+        log_admin_event(
+            pool,
+            AuthEventType::ServiceSecretRotated,
+            credential_id,
+            false,
+            Some("bootstrap_admin_protected"),
+            serde_json::json!({ "actor_sub": actor_sub }),
+        )
+        .await;
+        return Err(AcError::Conflict(BOOTSTRAP_ADMIN_ROTATION_MESSAGE));
+    }
     if !credential.is_active {
         return Err(refuse_rotation_of_inactive(pool, credential_id, actor_sub).await);
     }
@@ -422,6 +442,10 @@ pub async fn rotate_service_secret(
 /// The message of a refused revoke of the bootstrap admin credential.
 pub const BOOTSTRAP_ADMIN_PROTECTED_MESSAGE: &str =
     "the bootstrap admin client cannot be revoked through the admin API";
+
+/// The message of a refused secret rotation of the bootstrap admin credential.
+pub const BOOTSTRAP_ADMIN_ROTATION_MESSAGE: &str =
+    "the bootstrap admin client's secret is configuration; it cannot be rotated through the admin API";
 
 /// Record a refused rotation of an inactive credential and build its error.
 async fn refuse_rotation_of_inactive(
@@ -1784,6 +1808,41 @@ mod tests {
             .await
             .expect("an ordinary client is revocable");
         assert!(!revoked.is_active);
+    }
+
+    /// The bootstrap admin's secret cannot be rotated: the stored hash is
+    /// unchanged (so the next boot still accepts the configured secret) and
+    /// the refusal is audited.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn bootstrap_admin_secret_cannot_be_rotated(pool: PgPool) {
+        ensure(&pool, ADMIN_SECRET).await.expect("created");
+        let row = admin_row(&pool).await;
+        let result = rotate_service_secret(
+            &pool,
+            row.credential_id,
+            "admin",
+            MIN_BCRYPT_COST,
+            Some(ADMIN_ID),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(AcError::Conflict(msg)) if msg == BOOTSTRAP_ADMIN_ROTATION_MESSAGE),
+            "rotating the bootstrap admin must be refused"
+        );
+        ensure(&pool, ADMIN_SECRET)
+            .await
+            .expect("the configured secret still verifies");
+        let refused: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM auth_events WHERE credential_id = $1 \
+             AND event_type = $2 AND success = false \
+             AND failure_reason = 'bootstrap_admin_protected'",
+        )
+        .bind(row.credential_id)
+        .bind(AuthEventType::ServiceSecretRotated.as_str())
+        .fetch_one(&pool)
+        .await
+        .expect("count audit rows");
+        assert_eq!(refused, 1, "the refusal is audited");
     }
 
     /// Only the CONFIGURED bootstrap admin is protected. A retired one — an
