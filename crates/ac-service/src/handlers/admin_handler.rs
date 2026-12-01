@@ -910,6 +910,7 @@ pub async fn handle_revoke_ephemeral_clients(
                 target: "audit",
                 event = "ephemeral_clients_revoked",
                 success = true,
+                actor_sub = %claims.sub,
                 count = deactivated.len(),
                 "Ephemeral clients deactivated successfully"
             );
@@ -955,11 +956,17 @@ pub async fn handle_rotate_client_secret(
     Extension(claims): Extension<crypto::Claims>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<RotateSecretResponse>, AcError> {
+    let bootstrap_admin_client_id = state
+        .config
+        .bootstrap_admin
+        .as_ref()
+        .map(|admin| admin.client_id.as_str());
     let result = registration_service::rotate_service_secret(
         &state.pool,
         id,
         &claims.sub,
         state.config.bcrypt_cost,
+        bootstrap_admin_client_id,
     )
     .await;
 

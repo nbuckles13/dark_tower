@@ -587,8 +587,9 @@ also cannot revoke the **configured** bootstrap admin: `DELETE /api/v1/admin/cli
 on the row whose client id is `AC_BOOTSTRAP_ADMIN_CLIENT_ID` answers `409` and leaves the
 row active (a revoked row would make every later AC start refuse to boot, and nothing
 reactivates a client). Only that row is protected: with both variables unset, no row is.
-It can rotate the bootstrap admin's secret like any other client's — see **Rotation**
-below before doing so.
+Nor can it rotate that row's secret: `POST /api/v1/admin/clients/{id}/rotate-secret` on it
+also answers `409`, because the secret is configuration and a rotated row would make the
+next AC start refuse to boot. See **Rotation** below.
 
 **Ephemeral clients.** `POST /api/v1/admin/clients` takes an optional `"ephemeral": true`
 (default `false`). It marks a client created for a bounded job — a test run, a deploy-time
@@ -620,13 +621,11 @@ the revoke succeeds. Tokens it was already issued stay valid until they expire.
 
 - *`AC_BOOTSTRAP_ADMIN_CLIENT_SECRET is not its secret`* — the configured secret and the
   stored hash diverged (the Secret was regenerated or edited beside a database that kept
-  the row, or the secret was rotated through the API without updating the Secret). AC does
-  not overwrite the stored secret, because that would silently leave whoever changed the
-  configuration in control of the admin credential. Restore the previous value in the
-  Secret; or, if it is lost, rotate with a still-valid admin token
-  (`POST /api/v1/admin/clients/{id}/rotate-secret`) and store the returned secret. With no
-  valid admin token and no old secret, the row must be repaired in the database by the
-  `database` owner — there is deliberately no flag that makes AC adopt a new secret.
+  the row). AC does not overwrite the stored secret, because that would silently leave
+  whoever changed the configuration in control of the admin credential. Restore the
+  previous value in the Secret; or, if it is lost, configure a **new** client id with the
+  new secret (AC creates a fresh row) and retire the old row as above. There is deliberately
+  no flag that makes AC adopt a new secret for an existing row.
 - *`is deactivated`* — the row is inactive. The admin API refuses to revoke the bootstrap
   admin, so this is a row deactivated before that refusal existed or directly in the
   database, or a retired admin row (revoked after the id was changed) that the
@@ -635,15 +634,12 @@ the revoke succeeds. Tokens it was already issued stay valid until they expire.
 - *`its scopes are [...]`* / *`an existing credential of service_type ...`* — the configured
   id names a row that is not the bootstrap admin AC would have created. Configure another id.
 
-**Rotation.** `POST /api/v1/admin/clients/{id}/rotate-secret` with an admin token, then put
-the returned secret in the Secret and roll AC. **Update the Secret in the same step as the
-rotation.** The rotation takes effect in the database at once, and AC never adopts a new
-secret on its own: from that moment until the Secret holds the returned value, every AC pod
-that starts (a roll, a reschedule, a crash restart) refuses to boot with
-`AC_BOOTSTRAP_ADMIN_CLIENT_SECRET is not its secret`. The returned secret is shown once; if
-it is lost before it reaches the Secret, rotate again with a still-valid admin token.
-Running pods are unaffected, and tokens already issued stay valid until they expire
-(1 hour).
+**Rotation.** Rotate the bootstrap admin by changing configuration, never through the admin
+API (its rotate-secret answers `409` for the configured row): put a **new** client id and a
+new CSPRNG-generated secret in the Secret and roll AC, which creates the new row; then
+retire the old row as described under "Changing `AC_BOOTSTRAP_ADMIN_CLIENT_ID`" above.
+Running pods are unaffected until rolled, and tokens already issued stay valid until they
+expire (1 hour).
 
 **Lockout.** Like every service credential, the bootstrap admin is locked for the
 rate-limit window (`AC_RATE_LIMIT_WINDOW_MINUTES`) after `AC_RATE_LIMIT_MAX_ATTEMPTS` failed

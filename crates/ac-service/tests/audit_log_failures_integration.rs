@@ -550,6 +550,7 @@ async fn audit_log_failure_emits_event_type_service_secret_rotated(pool: PgPool)
         id,
         "admin",
         ac_service::config::MIN_BCRYPT_COST,
+        None,
     )
     .await;
     assert!(result.is_ok(), "audit failure is non-fatal: {result:?}");
