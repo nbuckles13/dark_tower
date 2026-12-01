@@ -40,6 +40,12 @@ configMapGenerator:
       - gc-logs.json=dashboards/gc-logs.json
       - gc-overview.json=dashboards/gc-overview.json
       - gc-slos.json=dashboards/gc-slos.json
+  # GC's meeting status lifecycle (ADR-0010 §3 meeting release), split out of
+  # gc-overview.json when the meeting-release rows took the GC group past the
+  # 80% headroom above (same split as MC's media boards below).
+  - name: grafana-dashboards-gc-meeting-release
+    files:
+      - gc-meeting-release.json=dashboards/gc-meeting-release.json
   - name: grafana-dashboards-mc
     files:
       - mc-logs.json=dashboards/mc-logs.json

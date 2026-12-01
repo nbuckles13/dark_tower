@@ -651,6 +651,157 @@ pub fn record_meeting_end_notification(outcome: crate::repositories::EndAssignme
     counter!("gc_meeting_end_notifications_total", "outcome" => outcome.as_label()).increment(1);
 }
 
+// ============================================================================
+// Meeting release (ADR-0010 §3 meeting status lifecycle status lifecycle)
+// ============================================================================
+
+/// How a meeting left the org-cap-counted set (`scheduled|active` ->
+/// `ended|cancelled`). ONE vocabulary for the metric label AND the
+/// `gc.meeting.lifecycle` "Meeting released" log field, so Loki `path=` and
+/// `gc_meeting_releases_total{path}` cannot drift. env-tests pin these values
+/// (`crates/env-tests/src/fixtures/loki.rs`, hermetic source pin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeetingReleasePath {
+    /// Path 1: MC's fenced `NotifyMeetingEnded` ended the meeting's last live
+    /// assignment (`active -> ended`).
+    Notify,
+    /// Path 2: no live-MC assignment past the orphan grace (dead MC, or an
+    /// admission whose MC assignment failed) (`active -> ended`).
+    Orphaned,
+    /// Path 3: never activated within the unstarted expiry
+    /// (`scheduled -> cancelled`).
+    UnstartedExpired,
+}
+
+impl MeetingReleasePath {
+    /// Every variant (zero-init enumerates this).
+    pub const ALL: [MeetingReleasePath; 3] = [Self::Notify, Self::Orphaned, Self::UnstartedExpired];
+
+    /// The `path` label / log field value.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Notify => "notify",
+            Self::Orphaned => "orphaned",
+            Self::UnstartedExpired => "unstarted_expired",
+        }
+    }
+}
+
+/// Record meetings released by one path.
+///
+/// Metric: `gc_meeting_releases_total{path}`. Increments by the number of
+/// rows that transitioned (a sweep batch is one call). `path=notify` is
+/// <= `gc_meeting_end_notifications_total{outcome="ended"}`: a notify that
+/// ends one region's row of a meeting still live in another region ends an
+/// assignment but releases no meeting.
+pub fn record_meeting_releases(path: MeetingReleasePath, count: u64) {
+    counter!("gc_meeting_releases_total", "path" => path.label()).increment(count);
+}
+
+/// `gc_meeting_readmissions_total{outcome}`: a same-org member's join of an
+/// `ended` meeting (`ended -> active`, counted against the cap again).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadmissionOutcome {
+    /// Re-admitted (the cap had room).
+    Admitted,
+    /// Refused (cap exhausted or org inactive).
+    Refused,
+}
+
+impl ReadmissionOutcome {
+    /// Every variant (zero-init enumerates this).
+    pub const ALL: [ReadmissionOutcome; 2] = [Self::Admitted, Self::Refused];
+
+    /// The `outcome` label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Admitted => "admitted",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+/// Record one re-admission attempt (`gc_meeting_readmissions_total{outcome}`).
+/// Re-admissions add back to cap occupancy, so releases alone cannot explain
+/// it.
+pub fn record_meeting_readmission(outcome: ReadmissionOutcome) {
+    counter!("gc_meeting_readmissions_total", "outcome" => outcome.label()).increment(1);
+}
+
+/// One step of the cleanup task (`tasks::assignment_cleanup`), each logged,
+/// counted and timestamped on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupStep {
+    /// Ends assignment rows whose MC died (`end_stale_assignments`).
+    AssignmentBackstop,
+    /// Hard-deletes old ended assignment rows (`cleanup_old_assignments`).
+    AssignmentRetention,
+    /// Meeting release path 2 (`active -> ended`).
+    MeetingOrphaned,
+    /// Meeting release path 3 (`scheduled -> cancelled`).
+    MeetingUnstarted,
+}
+
+impl CleanupStep {
+    /// Every variant (zero-init and the startup gauge seed enumerate this).
+    pub const ALL: [CleanupStep; 4] = [
+        Self::AssignmentBackstop,
+        Self::AssignmentRetention,
+        Self::MeetingOrphaned,
+        Self::MeetingUnstarted,
+    ];
+
+    /// The `step` label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AssignmentBackstop => "assignment_backstop",
+            Self::AssignmentRetention => "assignment_retention",
+            Self::MeetingOrphaned => "meeting_orphaned",
+            Self::MeetingUnstarted => "meeting_unstarted",
+        }
+    }
+}
+
+/// Record a failed cleanup step (`gc_cleanup_step_errors_total{step}`).
+pub fn record_cleanup_step_error(step: CleanupStep) {
+    counter!("gc_cleanup_step_errors_total", "step" => step.label()).increment(1);
+}
+
+/// Set `gc_cleanup_step_last_success_timestamp_seconds{step}` to now (unix
+/// seconds). Called after each successful step, and for EVERY step when the
+/// task starts (the seed): never zero, never unset, so the stalled-step alert
+/// (`time() - x > 3 * gc_cleanup_interval_seconds`) never fires at boot and
+/// still fires for a step that has never succeeded ("last success, or task
+/// start if none yet").
+pub fn set_cleanup_step_success_now(step: CleanupStep) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    gauge!("gc_cleanup_step_last_success_timestamp_seconds", "step" => step.label()).set(now);
+}
+
+/// Publish the cleanup / meeting-release config gauges (set once at
+/// startup), so the stated bounds are readable from the pod (dashboards,
+/// the stalled-step alert, env-test deadlines) instead of restated.
+///
+/// Metrics: `gc_cleanup_interval_seconds`, `gc_meeting_orphan_grace_seconds`,
+/// `gc_meeting_unstarted_expiry_seconds`,
+/// `gc_meeting_max_schedule_ahead_seconds`, `gc_meeting_lock_timeout_ms`.
+pub fn set_meeting_release_config_gauges(
+    cleanup: &crate::config::AssignmentCleanupConfig,
+    release: &crate::config::MeetingReleaseConfig,
+) {
+    gauge!("gc_cleanup_interval_seconds").set(cleanup.check_interval_seconds as f64);
+    gauge!("gc_meeting_orphan_grace_seconds").set(release.orphan_grace.as_secs_f64());
+    gauge!("gc_meeting_unstarted_expiry_seconds").set(release.unstarted_expiry.as_secs_f64());
+    gauge!("gc_meeting_max_schedule_ahead_seconds").set(release.max_schedule_ahead.as_secs_f64());
+    gauge!("gc_meeting_lock_timeout_ms").set(release.lock_timeout.as_millis() as f64);
+}
+
 /// `gc_mh_registrations_total{match}` on `superseded`: which endpoints of the
 /// superseded row(s) matched the registering incarnation's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1356,6 +1507,7 @@ const ASSIGNMENT_REJECTION_REASONS: &[&str] = &[
     "invalid_request",
     "no_mcs_available",
     "commit_budget_exceeded",
+    "meeting_closed",
 ];
 /// `gc_token_refresh_failures_total{error_type}` — `common::token_manager`
 /// `error_category()` wildcard-free range.
@@ -1407,6 +1559,7 @@ const CREATION_FAILURE_LITERALS: &[&str] = &[
     "db_error",
     "code_collision",
     "forbidden",
+    crate::errors::LOCK_CONTENTION_LABEL,
 ];
 /// `gc_meeting_join_total{participant}` / `_failures_total{participant}`.
 const JOIN_PARTICIPANTS: &[&str] = &["user", "guest"];
@@ -1421,6 +1574,7 @@ const JOIN_FAILURE_ERROR_TYPES: &[&str] = &[
     "mc_assignment",
     "ac_request",
     "internal",
+    crate::errors::LOCK_CONTENTION_LABEL,
 ];
 /// `gc_telemetry_rate_limited_total{reason}`. Emit: literals.
 const TELEMETRY_RATE_LIMIT_REASONS: &[&str] = &["per_user", "per_org", "global"];
@@ -1482,7 +1636,11 @@ const GC_DB_QUERY_OPERATIONS: &[&str] = &[
     "get_controller_counts_by_status",
     "create_meeting",
     "log_audit_event",
-    "activate_meeting",
+    "admit_meeting",
+    "readmit_meeting",
+    "get_meeting_status",
+    "sweep_orphaned_meetings",
+    "sweep_unstarted_meetings",
     "register_mh_txn",
     "update_load_report",
     "mark_stale_mh_unhealthy",
@@ -1582,6 +1740,23 @@ pub fn zero_initialize_counters() {
             counter!("gc_meeting_join_failures_total", "participant" => *p, "error_type" => *e)
                 .increment(0);
         }
+    }
+    // Member re-admission of an ended meeting is cap-gated: its refusals use
+    // the create causes' labels (`MeetingRefusal::metric_label()`), user only.
+    for r in MEETING_REFUSALS {
+        counter!("gc_meeting_join_failures_total", "participant" => "user", "error_type" => r.metric_label())
+            .increment(0);
+    }
+    // gc_meeting_releases_total{path} / gc_meeting_readmissions_total{outcome}
+    for p in MeetingReleasePath::ALL {
+        counter!("gc_meeting_releases_total", "path" => p.label()).increment(0);
+    }
+    for o in ReadmissionOutcome::ALL {
+        counter!("gc_meeting_readmissions_total", "outcome" => o.label()).increment(0);
+    }
+    // gc_cleanup_step_errors_total{step}
+    for st in CleanupStep::ALL {
+        counter!("gc_cleanup_step_errors_total", "step" => st.label()).increment(0);
     }
     // gc_telemetry_rate_limited_total{reason} + pii_attributes_dropped{kind}
     for r in TELEMETRY_RATE_LIMIT_REASONS {
@@ -1771,8 +1946,8 @@ mod tests {
             .filter(|l| l.contains("_total{") || l.contains("_total "))
             .count();
         assert!(
-            (60..=300).contains(&total_series),
-            "zero-init series count {total_series} outside expected band 60..=300 — a \
+            (60..=340).contains(&total_series),
+            "zero-init series count {total_series} outside expected band 60..=340 — a \
              vocabulary grew/shrank; update the band deliberately"
         );
     }

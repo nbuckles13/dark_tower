@@ -105,7 +105,7 @@ CREATE TABLE meetings (
     waiting_room_enabled BOOLEAN NOT NULL DEFAULT false,
 
     -- State
-    status VARCHAR(20) NOT NULL DEFAULT 'scheduled',  -- 'scheduled', 'active', 'ended'
+    status VARCHAR(20) NOT NULL DEFAULT 'scheduled',  -- 'scheduled', 'active', 'ended', 'cancelled'
     scheduled_start_time TIMESTAMPTZ,
     actual_start_time TIMESTAMPTZ,
     ended_at TIMESTAMPTZ,
@@ -129,6 +129,25 @@ CREATE INDEX idx_meetings_controller ON meetings(assigned_controller_id);
 -- Meeting code is unique within an organization
 CREATE UNIQUE INDEX idx_meetings_org_meeting_code ON meetings(org_id, meeting_code);
 ```
+
+**Status lifecycle** (authoritative: ADR-0010 §3 "Meeting status lifecycle", amended
+2026-11-19 for ADR-0010 §3 meeting release; this is a mirror). The organization's
+`max_concurrent_meetings` cap counts `scheduled` and `active` (the **counted set**). Every
+counted row reaches `ended` or `cancelled` within a config-driven bound. Rows are marked,
+never deleted:
+
+- `scheduled` (create, cap-gated) -> `active` on the first join (`actual_start_time` set on
+  the first activation only; count-neutral).
+- `active` -> `ended` (`actual_end_time` set) when MC reports the meeting's last live assignment
+  ended, or when no live-MC assignment remains past `GC_MEETING_ORPHAN_GRACE_SECONDS`.
+- `ended` -> `active` when a same-org member re-joins. This is cap-gated, and
+  `actual_end_time` is cleared.
+- `scheduled` -> `cancelled` (terminal) when never activated within
+  `GC_MEETING_UNSTARTED_EXPIRY_SECONDS` of `LEAST(COALESCE(scheduled_start_time, created_at),
+  created_at + GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS)`.
+
+GC writes `status`. MC never writes it. The lifecycle needed no schema change: the
+`valid_status` CHECK already allowed `ended` and `cancelled`.
 
 ### 5. Meeting Participants Table
 
@@ -618,7 +637,8 @@ cache:meeting:550e8400-e29b-41d4-a716-446655440000
 ### Example 2: Meeting Ends
 
 1. **Meeting Controller**: Detects last participant left
-   - Updates PostgreSQL: `meetings` table (status = 'ended', ended_at = NOW())
+   - Notifies GC (`NotifyMeetingEnded`); GC ends the assignment row and, if it was the meeting's
+     last live row, sets `meetings.status = 'ended'` (see the status lifecycle above)
    - Updates Redis: `meeting:{meeting_id}` (status = 'ended')
    - Sets TTL on Redis keys for cleanup
 

@@ -107,6 +107,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // push and every freshness query read) and the gc_mh_available closed
     // label set at 0 before the first health-checker tick.
     observability::metrics::set_mh_registry_config_gauges(&config.mh_registry);
+    // Cleanup interval + meeting-release bounds (ADR-0010 §3): every
+    // config-driven release bound is readable from the pod.
+    observability::metrics::set_meeting_release_config_gauges(
+        &config.assignment_cleanup,
+        &config.meeting_release,
+    );
     observability::metrics::set_mh_available(&config.region, &[]);
     info!("Prometheus metrics recorder initialized");
 
@@ -254,8 +260,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         retention_days = cleanup_config.retention_days,
         "Assignment cleanup configuration loaded"
     );
+    let meeting_release = state.config.meeting_release;
     let cleanup_handle = tokio::spawn(async move {
-        start_assignment_cleanup(cleanup_pool, cleanup_config, mc_staleness, cleanup_token).await;
+        start_assignment_cleanup(
+            cleanup_pool,
+            cleanup_config,
+            meeting_release,
+            mc_staleness,
+            cleanup_token,
+        )
+        .await;
     });
 
     // Start MH health checker background task

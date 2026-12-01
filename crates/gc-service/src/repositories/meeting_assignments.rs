@@ -46,10 +46,79 @@ macro_rules! mc_is_live {
     };
 }
 
+// Shared with `repositories::meetings` (the meeting-release sweep).
+pub(crate) use mc_is_live;
+
 /// The staleness threshold as the text `mc_is_live!` binds.
-fn staleness_param(mc_staleness: Duration) -> String {
+pub(crate) fn staleness_param(mc_staleness: Duration) -> String {
     mc_staleness.as_secs().to_string()
 }
+
+/// A duration as the whole-seconds text the `($n || ' seconds')::INTERVAL`
+/// predicates bind.
+pub(crate) fn seconds_param(d: Duration) -> String {
+    d.as_secs().to_string()
+}
+
+/// THE "this meeting has no live-MC assignment" predicate, in any region:
+/// no row with `ended_at IS NULL` whose MC is alive (`mc_is_live!`). Every
+/// meeting-release sweep carries it, so no sweep ever touches a meeting whose
+/// MC still heartbeats (ADR-0010 §3 meeting release; security S2, ops O1).
+/// It alone protects nothing under concurrency: the sweep's outer-row
+/// re-checks of `status` and `updated_at` do (see
+/// `MeetingsRepository::sweep_meetings`). `$m` is the `meetings` alias; the
+/// cast sits on the meetings side so the assignments PK serves the probe.
+macro_rules! no_live_mc_row {
+    ($m:literal, $staleness:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM meeting_assignments lr_ma \
+             JOIN meeting_controllers lr_mc ON lr_mc.controller_id = lr_ma.meeting_controller_id \
+             WHERE lr_ma.meeting_id = ",
+            $m,
+            ".meeting_id::text AND lr_ma.ended_at IS NULL AND ",
+            $crate::repositories::meeting_assignments::mc_is_live!("lr_mc", $staleness),
+            ")"
+        )
+    };
+}
+pub(crate) use no_live_mc_row;
+
+/// THE "last sign of life is older than the orphan grace" predicate, the one
+/// definition of the path-2 clock. A meeting's last sign of life is the
+/// LATEST of:
+/// - `meetings.updated_at`: trigger-maintained (`update_meetings_updated_at`)
+///   and bumped on every meetings write: admission and re-admission (status
+///   write) and `atomic_assign`'s explicit, load-bearing bump. A host settings
+///   PATCH also bumps it and so extends the grace; harmless (it only delays a
+///   release, within the host's own org) and accepted by security.
+/// - any assignment row's `ended_at`;
+/// - for a not-ended row, its MC's `last_heartbeat_at` (a draining or dying
+///   MC's last beat).
+///
+/// Path-2 bound: <= grace + interval after the later of the MC's last
+/// heartbeat and the meeting's last write (admission, assignment, or host
+/// settings PATCH). `GC_MEETING_ORPHAN_GRACE_SECONDS >= MC_STALENESS_THRESHOLD_SECONDS`
+/// (validated), so staleness is subsumed and is not a separate term.
+/// `$m` is the `meetings` alias; `$grace` binds [`seconds_param`].
+macro_rules! last_sign_of_life_older_than {
+    ($m:literal, $grace:literal) => {
+        concat!(
+            $m,
+            ".updated_at < NOW() - (",
+            $grace,
+            " || ' seconds')::INTERVAL AND NOT EXISTS (SELECT 1 FROM meeting_assignments ls_ma \
+             LEFT JOIN meeting_controllers ls_mc ON ls_mc.controller_id = ls_ma.meeting_controller_id \
+             WHERE ls_ma.meeting_id = ",
+            $m,
+            ".meeting_id::text AND (ls_ma.ended_at >= NOW() - (",
+            $grace,
+            " || ' seconds')::INTERVAL OR (ls_ma.ended_at IS NULL AND ls_mc.last_heartbeat_at >= NOW() - (",
+            $grace,
+            " || ' seconds')::INTERVAL)))"
+        )
+    };
+}
+pub(crate) use last_sign_of_life_older_than;
 
 /// What is left of the accept->commit budget, or `None` once it is spent.
 fn remaining_budget(deadline: Instant) -> Option<Duration> {
@@ -84,6 +153,12 @@ pub enum AtomicAssignOutcome {
     /// was written. The MC that accepted holds an orphan meeting whose
     /// fenced notify can end nothing; the caller tries the next MC.
     BudgetExceeded,
+    /// The meeting is not `active` (a notify or sweep ended it, or it was
+    /// never admitted) when the write came to commit: no row was written
+    /// (security CHANGE 2: this write never moves a meeting's status, so it
+    /// can never bypass the cap gate). Like `BudgetExceeded`, the accepting
+    /// MC holds a fenced orphan it ends at its join window.
+    MeetingClosed,
 }
 
 /// Outcome of [`MeetingAssignmentsRepository::end_assignment`], decided in
@@ -115,6 +190,84 @@ impl EndAssignmentOutcome {
         }
     }
 }
+
+/// Result of [`MeetingAssignmentsRepository::end_assignment`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndAssignment {
+    /// What happened to the named incarnation's assignment row.
+    pub outcome: EndAssignmentOutcome,
+    /// Whether the meeting itself went `active -> ended` (its last live row
+    /// in any region ended): a path-1 release.
+    pub meeting_released: bool,
+}
+
+/// A transaction-scoped Postgres timeout setting.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LocalTimeout {
+    /// `lock_timeout` (55P03 on expiry): the meeting-lifecycle transactions.
+    Lock,
+    /// `statement_timeout` (57014 on expiry): `atomic_assign`'s commit budget.
+    Statement,
+}
+
+/// `SET LOCAL <timeout>` for the current transaction: the ONE home of this
+/// reasoning. `SET LOCAL` cannot take a bind parameter;
+/// `set_config(.., true)` is its bindable, transaction-scoped equivalent, so
+/// nothing leaks into the pooled connection. Whole milliseconds, at least 1
+/// (0 would DISABLE the timeout).
+pub(crate) async fn set_local_timeout(
+    conn: &mut sqlx::PgConnection,
+    setting: LocalTimeout,
+    timeout: Duration,
+) -> Result<(), sqlx::Error> {
+    let name = match setting {
+        LocalTimeout::Lock => "lock_timeout",
+        LocalTimeout::Statement => "statement_timeout",
+    };
+    let ms = timeout.as_millis().max(1);
+    sqlx::query("SELECT set_config($1, $2, true)")
+        .bind(name)
+        .bind(format!("{ms}ms"))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// `lock_timeout` for a meeting-lifecycle transaction (security L3).
+pub(crate) async fn set_lock_timeout(
+    conn: &mut sqlx::PgConnection,
+    lock_timeout: Duration,
+) -> Result<(), sqlx::Error> {
+    set_local_timeout(conn, LocalTimeout::Lock, lock_timeout).await
+}
+
+/// `atomic_assign`'s first statement: the meeting must be `active`; bumps
+/// `updated_at` (LOAD-BEARING for the sweep race, see the call site). `$1`
+/// meeting id. Status literals pinned by `meetings::status_writers_pin`.
+pub const MEETING_HELD_SQL: &str =
+    "UPDATE meetings SET updated_at = NOW() WHERE meeting_id = $1 AND status = 'active' RETURNING 1";
+
+/// Path 1 release (`end_assignment` step 3): `active -> ended` when no row
+/// of the meeting is open in ANY region. `$1` meeting uuid, `$2` the same id
+/// as the assignments' TEXT. Status literals pinned by
+/// `meetings::status_writers_pin`.
+///
+/// DELIBERATE NON-COLLAPSE with the path-2 sweep
+/// (`meetings::ORPHANED_SWEEP_SQL`, which uses `no_live_mc_row!`): here ANY
+/// open row keeps the meeting counted, whatever its MC's liveness
+/// (security CLARIFY A: conservative on the notify). An open row on a dead
+/// MC is path 2's job, after the grace.
+pub(crate) const END_RELEASE_SQL: &str = r#"
+    UPDATE meetings
+    SET status = 'ended', actual_end_time = NOW()
+    WHERE meeting_id = $1
+      AND status = 'active'
+      AND NOT EXISTS (
+          SELECT 1 FROM meeting_assignments ma
+          WHERE ma.meeting_id = $2 AND ma.ended_at IS NULL
+      )
+    RETURNING 1
+"#;
 
 /// Number of candidate MCs to select for weighted random load balancing.
 const LOAD_BALANCING_CANDIDATE_COUNT: i64 = 5;
@@ -443,7 +596,8 @@ impl MeetingAssignmentsRepository {
         // Record DB query metrics (ADR-0011). A budget miss is a failed write.
         let status = match &outcome {
             Ok(AtomicAssignOutcome::Assigned { .. }) => "success",
-            Ok(AtomicAssignOutcome::BudgetExceeded) | Err(_) => "error",
+            Ok(AtomicAssignOutcome::BudgetExceeded | AtomicAssignOutcome::MeetingClosed)
+            | Err(_) => "error",
         };
         metrics::record_db_query("atomic_assign", status, start.elapsed());
 
@@ -488,14 +642,33 @@ impl MeetingAssignmentsRepository {
         let Some(remaining) = remaining_budget(deadline) else {
             return Ok(AtomicAssignOutcome::BudgetExceeded);
         };
-        // `SET LOCAL` cannot take a bind parameter; `set_config(.., true)` is
-        // its transaction-scoped equivalent. Whole milliseconds, at least 1
-        // (0 would DISABLE the timeout).
-        let timeout_ms = remaining.as_millis().max(1);
-        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-            .bind(format!("{timeout_ms}ms"))
-            .execute(&mut *tx)
-            .await?;
+        set_local_timeout(&mut tx, LocalTimeout::Statement, remaining).await?;
+
+        // LOCK ORDER (organizations -> meetings -> meeting_assignments, one
+        // rule for every writer touching more than one): the meetings row
+        // first. The meeting must be `active`; admission (cap-gated for an
+        // `ended` meeting) is the only writer that makes it so, and this write
+        // NEVER moves status (security CHANGE 2). Zero rows = the meeting was
+        // ended/cancelled under the join (or was never admitted): no row.
+        //
+        // LOAD-BEARING `SET updated_at = NOW()`: the update trigger would set
+        // the same value, but the meeting-release sweep's EvalPlanQual
+        // re-check (`MeetingsRepository::sweep_meetings`) depends on this
+        // column CHANGING under a concurrent assignment write. Do not remove
+        // it as a no-op.
+        let Ok(meeting_uuid) = uuid::Uuid::parse_str(meeting_id) else {
+            return Ok(AtomicAssignOutcome::MeetingClosed);
+        };
+        let held = sqlx::query(MEETING_HELD_SQL)
+            .bind(meeting_uuid)
+            .fetch_optional(&mut *tx)
+            .await;
+        match held {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(AtomicAssignOutcome::MeetingClosed),
+            Err(e) if is_query_canceled(&e) => return Ok(AtomicAssignOutcome::BudgetExceeded),
+            Err(e) => return Err(e.into()),
+        }
 
         // INSERT ... ON CONFLICT DO UPDATE atomically handles:
         // - New assignments (no existing row)
@@ -667,7 +840,9 @@ impl MeetingAssignmentsRepository {
         }))
     }
 
-    /// End ONE incarnation of a meeting's assignment (soft delete), fenced.
+    /// End ONE incarnation of a meeting's assignment (soft delete), fenced,
+    /// and release the meeting if that was its last live row (path 1 of
+    /// ADR-0010 §3's meeting release).
     ///
     /// Called for `NotifyMeetingEnded`. Ends the row only when it is live AND
     /// names `controller_id` AND `assignment_id`: a notify can end nothing
@@ -675,16 +850,35 @@ impl MeetingAssignmentsRepository {
     /// failover re-point) or one from an orphan meeting (a lost assignment
     /// race) is harmless, and MC may re-send a notify safely.
     ///
-    /// ONE statement (a data-modifying CTE): the conditional UPDATE, plus a
-    /// probe for THIS incarnation's row regardless of `ended_at`, both read
-    /// from the statement's snapshot. `AlreadyEnded` is exact (our row exists
-    /// and was already ended); everything else that ended nothing is
-    /// `Fenced`, including a notify for an incarnation whose row was never
-    /// written (an orphan) or was overwritten by a revive / re-point.
+    /// ONE transaction, lock order meetings -> meeting_assignments:
+    /// 1. `SELECT … FROM meetings … FOR UPDATE` (serialises against
+    ///    `atomic_assign` and admission for this meeting);
+    /// 2. the fenced data-modifying CTE: the conditional UPDATE plus a probe
+    ///    for THIS incarnation's row regardless of `ended_at`. `AlreadyEnded`
+    ///    is exact; everything else that ended nothing is `Fenced`;
+    /// 3. ONLY if 2 returned `Ended`: `active -> ended` when the meeting has
+    ///    no other row with `ended_at IS NULL` in ANY region (security S3,
+    ///    CLARIFY A: any open row, whatever its MC's liveness; a dead MC's row
+    ///    is finished later by the orphan sweep). A SEPARATE statement on
+    ///    purpose: a data-modifying CTE's write is invisible to the rest of
+    ///    its own statement, and it takes a fresh snapshot after the lock, so
+    ///    it sees another region's committed row.
+    ///
+    /// The release follows ONLY from the fenced `Ended` outcome, never from
+    /// `meeting_id` alone (security S4). Atomic: if step 3 fails the
+    /// transaction rolls back, the notify errors and MC retries.
+    ///
+    /// A `meeting_id` that is not a UUID can have no `meetings` row, so steps
+    /// 1 and 3 are skipped (no `::text` seq scan); the fenced end still runs.
     ///
     /// `controller_id` is self-asserted by the caller under the shared MC
     /// service credential: a narrowing match (no misrouted end), not an
     /// authorization check.
+    ///
+    /// # Errors
+    ///
+    /// `GcError::LockContention` when the meetings-row wait exceeds
+    /// `lock_timeout` (or deadlocks); `GcError::Database` otherwise.
     ///
     /// # Arguments
     ///
@@ -693,6 +887,7 @@ impl MeetingAssignmentsRepository {
     /// * `region` - Deployment region
     /// * `controller_id` - The notifying MC
     /// * `assignment_id` - The incarnation MC is ending
+    /// * `lock_timeout` - `GC_MEETING_LOCK_TIMEOUT_MS`
     #[instrument(skip_all, fields(meeting_id = %meeting_id, region = %region))]
     pub async fn end_assignment(
         pool: &PgPool,
@@ -700,15 +895,43 @@ impl MeetingAssignmentsRepository {
         region: &str,
         controller_id: &str,
         assignment_id: AssignmentId,
-    ) -> Result<EndAssignmentOutcome, GcError> {
+        lock_timeout: Duration,
+    ) -> Result<EndAssignment, GcError> {
         let start = Instant::now();
+        let result = Self::end_assignment_txn(
+            pool,
+            meeting_id,
+            region,
+            controller_id,
+            assignment_id,
+            lock_timeout,
+        )
+        .await;
+        let status = if result.is_ok() { "success" } else { "error" };
+        metrics::record_db_query("end_assignment", status, start.elapsed());
+        result.map_err(crate::errors::lifecycle_db_error)
+    }
 
-        // `own_row`: does a row of THIS incarnation exist at all (ended or
-        // not)? Read only when `ended` is false; then our row, if present,
-        // was already ended, so `already_ended` is exact. Anything else — a
-        // row of another incarnation or controller, or no row at all (an
-        // orphan whose row was never written) — is `fenced`.
-        let query_result: Result<(bool, bool), sqlx::Error> = sqlx::query_as(
+    async fn end_assignment_txn(
+        pool: &PgPool,
+        meeting_id: &str,
+        region: &str,
+        controller_id: &str,
+        assignment_id: AssignmentId,
+        lock_timeout: Duration,
+    ) -> Result<EndAssignment, sqlx::Error> {
+        let meeting_uuid = uuid::Uuid::parse_str(meeting_id).ok();
+        let mut tx = pool.begin().await?;
+        set_lock_timeout(&mut tx, lock_timeout).await?;
+
+        if let Some(id) = meeting_uuid {
+            sqlx::query("SELECT 1 FROM meetings WHERE meeting_id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        }
+
+        let (ended, own_row): (bool, bool) = sqlx::query_as(
             r#"
             WITH ended AS (
                 UPDATE meeting_assignments
@@ -735,20 +958,29 @@ impl MeetingAssignmentsRepository {
         .bind(region)
         .bind(controller_id)
         .bind(assignment_id.as_uuid())
-        .fetch_one(pool)
-        .await;
+        .fetch_one(&mut *tx)
+        .await?;
 
-        // Record DB query metrics (ADR-0011)
-        let (status, result) = match query_result {
-            Ok(r) => ("success", Ok(r)),
-            Err(e) => ("error", Err(e)),
-        };
-        metrics::record_db_query("end_assignment", status, start.elapsed());
-
-        Ok(match result? {
+        let outcome = match (ended, own_row) {
             (true, _) => EndAssignmentOutcome::Ended,
             (false, true) => EndAssignmentOutcome::AlreadyEnded,
             (false, false) => EndAssignmentOutcome::Fenced,
+        };
+
+        let mut meeting_released = false;
+        if let (EndAssignmentOutcome::Ended, Some(id)) = (outcome, meeting_uuid) {
+            meeting_released = sqlx::query(END_RELEASE_SQL)
+                .bind(id)
+                .bind(meeting_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_some();
+        }
+
+        tx.commit().await?;
+        Ok(EndAssignment {
+            outcome,
+            meeting_released,
         })
     }
 

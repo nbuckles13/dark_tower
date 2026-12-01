@@ -543,6 +543,7 @@ impl GlobalControllerService for McService {
             &req.region,
             &req.controller_id,
             assignment_id,
+            self.state.config.meeting_release.lock_timeout,
         )
         .await
         .map_err(|e| {

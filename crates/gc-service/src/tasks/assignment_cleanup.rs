@@ -1,9 +1,14 @@
-//! Assignment cleanup background task.
+//! Cleanup background task: ONE task, ONE interval
+//! (`GC_CLEANUP_INTERVAL_SECONDS`), four steps per tick. It touches
+//! assignment rows (steps 1-2) AND meeting rows (steps 3-4). Each step is
+//! logged, counted (`gc_cleanup_step_errors_total{step}`) and timestamped
+//! (`gc_cleanup_step_last_success_timestamp_seconds{step}`) on its own, and a
+//! failing step never skips the others.
 //!
-//! Periodically cleans up meeting assignments:
-//! 1. BACKSTOP: soft-ends assignments MC never reported ended -- rows whose MC
-//!    is no longer alive (heartbeat older than `MC_STALENESS_THRESHOLD_SECONDS`)
-//!    and that are older than `GC_INACTIVITY_HOURS`. MC itself ends a meeting and notifies GC
+//! 1. ASSIGNMENT BACKSTOP: soft-ends assignments MC never reported ended --
+//!    rows whose MC is no longer alive (heartbeat older than
+//!    `MC_STALENESS_THRESHOLD_SECONDS`) and that are older than
+//!    `GC_INACTIVITY_HOURS`. MC itself ends a meeting and notifies GC
 //!    (`NotifyMeetingEnded`) when its last participant leaves or when no
 //!    participant connects within MC's join window (ADR-0010 §3); this step
 //!    only covers an MC that died before it could. GC has no participant data,
@@ -14,8 +19,14 @@
 //!    notify lost while MC stays alive is not this job's case either: the
 //!    notify is incarnation-fenced, so MC retries it until GC answers
 //!    (ADR-0010 §3).
-//! 2. Hard-deletes ended assignments older than `GC_RETENTION_DAYS` -- the
-//!    only remover of soft-ended rows.
+//! 2. ASSIGNMENT RETENTION: hard-deletes ended assignments older than
+//!    `GC_RETENTION_DAYS` -- the only remover of soft-ended rows.
+//! 3. MEETING RELEASE, orphaned (ADR-0010 §3 release path 2; [`super::meeting_release`]):
+//!    `active -> ended` for meetings with no live-MC assignment past the
+//!    orphan grace.
+//! 4. MEETING RELEASE, unstarted (ADR-0010 §3 release path 3): `scheduled -> cancelled`
+//!    for meetings never activated within the unstarted expiry. Same safety
+//!    property for both: no meeting whose MC still heartbeats is touched.
 //!
 //! # Graceful Shutdown
 //!
@@ -23,13 +34,15 @@
 //! is cancelled, the task completes its current iteration and exits cleanly.
 
 pub use crate::config::AssignmentCleanupConfig;
+use crate::config::MeetingReleaseConfig;
+use crate::observability::metrics::{self, CleanupStep};
 use crate::repositories::MeetingAssignmentsRepository;
 use sqlx::PgPool;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, instrument, warn};
 
-/// Start the assignment cleanup background task.
+/// Start the cleanup background task.
 ///
 /// This task runs in a loop, performing cleanup operations at the configured interval.
 /// It will exit gracefully when the cancellation token is triggered.
@@ -37,15 +50,10 @@ use tracing::{info, instrument, warn};
 /// # Arguments
 ///
 /// * `pool` - Database connection pool
-/// * `config` - Cleanup configuration
+/// * `config` - Cleanup configuration (interval, backstop age, retention)
+/// * `meeting_release` - Meeting-release bounds (steps 3-4)
 /// * `mc_staleness` - MC liveness threshold (`MC_STALENESS_THRESHOLD_SECONDS`)
 /// * `cancel_token` - Token for graceful shutdown
-///
-/// # Operations
-///
-/// Each iteration performs:
-/// 1. Backstop: end rows whose MC is no longer alive, older than `inactivity_hours`
-/// 2. Hard-delete old ended assignments (older than `retention_days`)
 ///
 /// # Returns
 ///
@@ -54,6 +62,7 @@ use tracing::{info, instrument, warn};
 pub async fn start_assignment_cleanup(
     pool: PgPool,
     config: AssignmentCleanupConfig,
+    meeting_release: MeetingReleaseConfig,
     mc_staleness: Duration,
     cancel_token: CancellationToken,
 ) {
@@ -62,16 +71,25 @@ pub async fn start_assignment_cleanup(
         check_interval_seconds = config.check_interval_seconds,
         inactivity_hours = config.inactivity_hours,
         retention_days = config.retention_days,
+        orphan_grace_seconds = meeting_release.orphan_grace.as_secs(),
+        unstarted_expiry_seconds = meeting_release.unstarted_expiry.as_secs(),
         "Starting assignment cleanup task"
     );
+
+    // Seed every step's last-success gauge with the task start time: never
+    // zero (the stalled-step alert would fire at boot), never unset (a step
+    // that never succeeds would be silent). It fires after
+    // 3 x interval (+ `for:`) only if a step really never succeeds.
+    for step in CleanupStep::ALL {
+        metrics::set_cleanup_step_success_now(step);
+    }
 
     let mut interval = tokio::time::interval(Duration::from_secs(config.check_interval_seconds));
 
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                // Run cleanup operations
-                run_cleanup(&pool, &config, mc_staleness).await;
+                run_cleanup(&pool, &config, &meeting_release, mc_staleness).await;
             }
             _ = cancel_token.cancelled() => {
                 info!(
@@ -89,13 +107,14 @@ pub async fn start_assignment_cleanup(
     );
 }
 
-/// Run a single cleanup iteration.
+/// Run a single cleanup iteration (all four steps).
 ///
-/// This is separated from the main loop to allow direct testing.
-/// Made public within the crate for testing access.
-pub(crate) async fn run_cleanup(
+/// Separated from the main loop to allow direct testing. Each step logs and
+/// counts its own failure and continues.
+pub async fn run_cleanup(
     pool: &PgPool,
     config: &AssignmentCleanupConfig,
+    meeting_release: &MeetingReleaseConfig,
     mc_staleness: Duration,
 ) {
     // Step 1: Backstop -- end rows a no-longer-alive MC never reported ended
@@ -109,6 +128,7 @@ pub(crate) async fn run_cleanup(
     .await
     {
         Ok(count) => {
+            metrics::set_cleanup_step_success_now(CleanupStep::AssignmentBackstop);
             if count > 0 {
                 warn!(
                     target: "gc.task.assignment_cleanup",
@@ -120,8 +140,10 @@ pub(crate) async fn run_cleanup(
             }
         }
         Err(e) => {
+            metrics::record_cleanup_step_error(CleanupStep::AssignmentBackstop);
             tracing::error!(
                 target: "gc.task.assignment_cleanup",
+                step = CleanupStep::AssignmentBackstop.label(),
                 error = %e,
                 "Failed to end stale assignments"
             );
@@ -134,6 +156,7 @@ pub(crate) async fn run_cleanup(
         .await
     {
         Ok(count) => {
+            metrics::set_cleanup_step_success_now(CleanupStep::AssignmentRetention);
             if count > 0 {
                 info!(
                     target: "gc.task.assignment_cleanup",
@@ -144,240 +167,16 @@ pub(crate) async fn run_cleanup(
             }
         }
         Err(e) => {
+            metrics::record_cleanup_step_error(CleanupStep::AssignmentRetention);
             tracing::error!(
                 target: "gc.task.assignment_cleanup",
+                step = CleanupStep::AssignmentRetention.label(),
                 error = %e,
                 "Failed to cleanup old assignments"
             );
         }
     }
-}
 
-/// Integration tests for assignment cleanup task requiring database.
-#[cfg(test)]
-mod integration_tests {
-    use super::*;
-    use crate::repositories::MeetingControllersRepository;
-    use sqlx::PgPool;
-    use std::time::Duration;
-
-    /// Test that the cleanup task starts and stops gracefully.
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn test_assignment_cleanup_starts_and_stops(pool: PgPool) {
-        let cancel_token = CancellationToken::new();
-        let cancel_clone = cancel_token.clone();
-
-        // Use a short interval for testing
-        let config = AssignmentCleanupConfig {
-            check_interval_seconds: 1,
-            inactivity_hours: 1,
-            retention_days: 7,
-        };
-
-        // Spawn the cleanup task
-        let handle = tokio::spawn(start_assignment_cleanup(
-            pool,
-            config,
-            Duration::from_secs(30),
-            cancel_token,
-        ));
-
-        // Let it run briefly
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        // Cancel the task
-        cancel_clone.cancel();
-
-        // Task should complete within a reasonable time
-        let result = tokio::time::timeout(Duration::from_secs(2), handle).await;
-        assert!(
-            result.is_ok(),
-            "Assignment cleanup should stop within 2 seconds after cancellation"
-        );
-        result.unwrap().expect("Task should not panic");
-    }
-
-    /// Register an MC with the given status and heartbeat age, and give it one
-    /// 2-hour-old live assignment (well past the 1-hour age floor).
-    async fn mc_with_old_row(pool: &PgPool, id: &str, status: &str, heartbeat_age_secs: i64) {
-        MeetingControllersRepository::register_mc(
-            pool,
-            id,
-            "us-east-1",
-            "https://mc:50051",
-            Some("https://mc:443"),
-            100,
-            1000,
-        )
-        .await
-        .expect("Failed to register controller");
-        sqlx::query(
-            "UPDATE meeting_controllers SET health_status = $2, \
-             last_heartbeat_at = NOW() - ($3 || ' seconds')::INTERVAL WHERE controller_id = $1",
-        )
-        .bind(id)
-        .bind(status)
-        .bind(heartbeat_age_secs.to_string())
-        .execute(pool)
-        .await
-        .expect("Failed to set MC status/heartbeat");
-        sqlx::query(
-            r#"
-            INSERT INTO meeting_assignments
-                (meeting_id, meeting_controller_id, region, assigned_by_gc_id, assigned_at, assignment_id)
-            VALUES ($1, $1, 'us-east-1', 'gc-test', NOW() - INTERVAL '2 hours', gen_random_uuid())
-            "#,
-        )
-        .bind(id)
-        .execute(pool)
-        .await
-        .expect("Failed to create assignment");
-    }
-
-    /// THE BACKSTOP'S SAFETY PROPERTY: it ends a row iff the row's MC has
-    /// stopped heartbeating, whatever the MC's `health_status`. A draining,
-    /// degraded, re-registered (`pending`) or even self-reported-unhealthy MC
-    /// that still heartbeats holds its meetings; ending its row would let the
-    /// next join re-assign a live meeting to a second MC (split meeting). A
-    /// stale MC is ended even if its last status read `healthy` (or
-    /// `draining`, which `mark_stale_controllers_unhealthy` never re-marks).
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn test_backstop_ends_iff_mc_heartbeat_is_stale(pool: PgPool) {
-        let staleness = Duration::from_secs(30);
-        let statuses = ["healthy", "degraded", "draining", "pending", "unhealthy"];
-        for status in statuses {
-            mc_with_old_row(&pool, &format!("live-{status}"), status, 1).await;
-            mc_with_old_row(&pool, &format!("dead-{status}"), status, 100).await;
-        }
-
-        let config = AssignmentCleanupConfig {
-            check_interval_seconds: 3600,
-            inactivity_hours: 1,
-            retention_days: 7,
-        };
-        run_cleanup(&pool, &config, staleness).await;
-
-        for status in statuses {
-            for (prefix, want_ended) in [("live", false), ("dead", true)] {
-                let id = format!("{prefix}-{status}");
-                let ended: (Option<chrono::DateTime<chrono::Utc>>,) = sqlx::query_as(
-                    "SELECT ended_at FROM meeting_assignments WHERE meeting_id = $1",
-                )
-                .bind(&id)
-                .fetch_one(&pool)
-                .await
-                .expect("Failed to get assignment");
-                assert_eq!(
-                    ended.0.is_some(),
-                    want_ended,
-                    "{id}: backstop must end the row iff the MC's heartbeat is stale"
-                );
-            }
-        }
-    }
-
-    /// Test that the cleanup task hard-deletes old ended assignments.
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn test_assignment_cleanup_hard_deletes_old_assignments(pool: PgPool) {
-        // Register an MC
-        MeetingControllersRepository::register_mc(
-            &pool,
-            "old-mc-001",
-            "us-east-1",
-            "https://old-mc:50051",
-            None,
-            100,
-            1000,
-        )
-        .await
-        .expect("Failed to register controller");
-
-        // Create an old ended assignment (10 days old, ended 10 days ago)
-        sqlx::query(
-            r#"
-            INSERT INTO meeting_assignments (meeting_id, meeting_controller_id, region, assigned_by_gc_id, assigned_at, ended_at, assignment_id)
-            VALUES ($1, $2, $3, $4, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days', gen_random_uuid())
-            "#,
-        )
-        .bind("old-meeting-001")
-        .bind("old-mc-001")
-        .bind("us-east-1")
-        .bind("gc-test")
-        .execute(&pool)
-        .await
-        .expect("Failed to create assignment");
-
-        // Run cleanup directly with 7 day retention
-        let config = AssignmentCleanupConfig {
-            check_interval_seconds: 3600,
-            inactivity_hours: 1,
-            retention_days: 7,
-        };
-
-        run_cleanup(&pool, &config, Duration::from_secs(30)).await;
-
-        // Verify the assignment was hard-deleted
-        let count: (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM meeting_assignments WHERE meeting_id = $1")
-                .bind("old-meeting-001")
-                .fetch_one(&pool)
-                .await
-                .expect("Failed to count assignments");
-
-        assert_eq!(count.0, 0, "Old ended assignment should be hard-deleted");
-    }
-
-    /// Test that recently ended assignments are not hard-deleted.
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn test_assignment_cleanup_preserves_recent_ended_assignments(pool: PgPool) {
-        // Register an MC
-        MeetingControllersRepository::register_mc(
-            &pool,
-            "recent-mc-001",
-            "us-east-1",
-            "https://recent-mc:50051",
-            None,
-            100,
-            1000,
-        )
-        .await
-        .expect("Failed to register controller");
-
-        // Create a recently ended assignment (1 day old)
-        sqlx::query(
-            r#"
-            INSERT INTO meeting_assignments (meeting_id, meeting_controller_id, region, assigned_by_gc_id, assigned_at, ended_at, assignment_id)
-            VALUES ($1, $2, $3, $4, NOW() - INTERVAL '1 day', NOW() - INTERVAL '1 day', gen_random_uuid())
-            "#,
-        )
-        .bind("recent-meeting-001")
-        .bind("recent-mc-001")
-        .bind("us-east-1")
-        .bind("gc-test")
-        .execute(&pool)
-        .await
-        .expect("Failed to create assignment");
-
-        // Run cleanup directly with 7 day retention
-        let config = AssignmentCleanupConfig {
-            check_interval_seconds: 3600,
-            inactivity_hours: 1,
-            retention_days: 7,
-        };
-
-        run_cleanup(&pool, &config, Duration::from_secs(30)).await;
-
-        // Verify the assignment was NOT hard-deleted
-        let count: (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM meeting_assignments WHERE meeting_id = $1")
-                .bind("recent-meeting-001")
-                .fetch_one(&pool)
-                .await
-                .expect("Failed to count assignments");
-
-        assert_eq!(
-            count.0, 1,
-            "Recently ended assignment should not be hard-deleted"
-        );
-    }
+    // Steps 3-4: meeting release (ADR-0010 §3 release paths 2 and 3).
+    super::meeting_release::run_meeting_release(pool, meeting_release, mc_staleness).await;
 }

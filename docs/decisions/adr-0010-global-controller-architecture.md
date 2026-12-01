@@ -362,6 +362,52 @@ WHERE ended_at < NOW() - INTERVAL '7 days';
 
 **Why soft delete?**: Preserves audit trail for debugging. Hard delete via configurable background job (default 7 days, shorter for dev/staging) keeps table size manageable.
 
+**Meeting status lifecycle.** *Amended 2026-11-19 (GC meeting release).* The items above end ASSIGNMENT rows.
+`meetings.status` had no writer except creation, so an organization's
+`max_concurrent_meetings` cap, which counts `scheduled|active`, was a lifetime cap. Every
+counted meeting now reaches an uncounted state within a stated, config-driven bound. Rows
+are marked, never deleted, and every transition re-asserts its source status:
+
+| From -> To | Writer | Cap |
+|---|---|---|
+| — -> `scheduled` | create | gated |
+| `scheduled\|active` -> `active` | join admission, before the MC call; `actual_start_time` is set on the first activation only | count-neutral |
+| `ended` -> `active` | **same-org member** re-admission, before the MC call; clears `actual_end_time` | **gated** (same org lock and count as create) |
+| `active` -> `ended` | path 1: the fenced `NotifyMeetingEnded` (item 1), only when the meeting has no other row with `ended_at IS NULL` in any region; path 2: the orphan sweep | released |
+| `scheduled` -> `cancelled` | path 3: the unstarted sweep (terminal) | released |
+
+**Rejoin rule.** A join of an `ended` meeting is still a NEW incarnation (item 1), but it
+counts against the cap again. Otherwise letting meetings end, re-joining them and creating
+more would bypass the cap. Re-admission is therefore a member act: only an authenticated
+member of the meeting's own organization may re-admit an ended meeting. A guest (the public
+guest-token endpoint) or an external-org user gets the generic 404, so nobody outside the
+tenant can pin its cap or read its capacity state. `cancelled` is terminal for everyone.
+The assignment write never changes status. It requires the meeting to be `active`; otherwise
+it writes no row (the accepting MC holds a fenced orphan) and the join re-runs admission once.
+
+**Lock order**, for every writer that takes more than one row lock: **organizations ->
+meetings -> meeting_assignments**. The cap-gated writers (create, re-admission) lock the
+organization row (`FOR NO KEY UPDATE`) and count in a LATER statement, so concurrent cap
+writers for one org serialise. The assignment write and the notify lock the meeting row
+before the assignment row. The sweeps lock only meeting rows. Lock waits are bounded by
+`GC_MEETING_LOCK_TIMEOUT_MS` and surface as a retryable 503, never as a refusal.
+
+**Bounds** (every sweep excludes a meeting whose MC still heartbeats, `mc_is_live`):
+- **Path 1** (notify): on the notify.
+- **Path 2** (orphaned: no live-MC assignment, i.e. a dead MC or a failed assignment):
+  <= grace + interval after the later of the MC's last heartbeat and the meeting's last
+  write (admission, assignment, or host settings PATCH). Grace is
+  `GC_MEETING_ORPHAN_GRACE_SECONDS`, validated >= `MC_STALENESS_THRESHOLD_SECONDS`, so
+  staleness is not a separate term. Interval is `GC_CLEANUP_INTERVAL_SECONDS`.
+- **Path 3** (never activated): <= expiry + interval after
+  `LEAST(COALESCE(scheduled_start_time, created_at), created_at + horizon)`. Expiry is
+  `GC_MEETING_UNSTARTED_EXPIRY_SECONDS`. Horizon is `GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS`;
+  create also rejects a `scheduled_start_time` outside `[now - expiry, now + horizon]`.
+
+**Residual (partitioned MC).** Path 2 can release a meeting whose MC was partitioned rather
+than dead. If that MC returns, it hosts a meeting the cap no longer counts until its own
+fenced notify. Grace >= staleness bounds how soon this can happen.
+
 ### 4. GC-MC Communication Architecture
 
 **Connection Model**: Each MC maintains a persistent gRPC connection to a **GC service endpoint** (not individual GC instances).

@@ -108,6 +108,36 @@ spec:
             configMapKeyRef:
               name: gc-service-config
               key: GC_RETENTION_DAYS
+        - name: GC_MEETING_UNSTARTED_EXPIRY_SECONDS
+          valueFrom:
+            configMapKeyRef:
+              name: gc-service-config
+              key: GC_MEETING_UNSTARTED_EXPIRY_SECONDS
+        - name: GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS
+          valueFrom:
+            configMapKeyRef:
+              name: gc-service-config
+              key: GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS
+        - name: GC_MEETING_ORPHAN_GRACE_SECONDS
+          valueFrom:
+            configMapKeyRef:
+              name: gc-service-config
+              key: GC_MEETING_ORPHAN_GRACE_SECONDS
+        - name: GC_MEETING_SWEEP_BATCH_SIZE
+          valueFrom:
+            configMapKeyRef:
+              name: gc-service-config
+              key: GC_MEETING_SWEEP_BATCH_SIZE
+        - name: GC_MEETING_SWEEP_MAX_BATCHES_PER_TICK
+          valueFrom:
+            configMapKeyRef:
+              name: gc-service-config
+              key: GC_MEETING_SWEEP_MAX_BATCHES_PER_TICK
+        - name: GC_MEETING_LOCK_TIMEOUT_MS
+          valueFrom:
+            configMapKeyRef:
+              name: gc-service-config
+              key: GC_MEETING_LOCK_TIMEOUT_MS
         - name: GC_DRAIN_SECONDS
           valueFrom:
             configMapKeyRef:

@@ -183,6 +183,167 @@ impl AssignmentCleanupConfig {
 }
 
 // =============================================================================
+// Meeting release (ADR-0010 §3 meeting status lifecycle status lifecycle)
+//
+// All six keys are REQUIRED: `ConfigError::MissingEnvVar`, no Rust default.
+// Reference values live in `infra/services/gc-service/config.env`. One-line
+// `MissingEnvVar("...")` per key for `dt-guard env-config`.
+// =============================================================================
+
+/// Upper bound on `GC_MEETING_UNSTARTED_EXPIRY_SECONDS` (30 days).
+pub const MAX_MEETING_UNSTARTED_EXPIRY: Duration = Duration::from_secs(30 * 24 * 3600);
+/// Lower bound on `GC_MEETING_UNSTARTED_EXPIRY_SECONDS` (60 s).
+pub const MIN_MEETING_UNSTARTED_EXPIRY: Duration = Duration::from_secs(60);
+/// Hard ceiling on `GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS` (365 days): a
+/// misconfiguration cannot re-open the "schedule in year 9999 and hold the
+/// cap forever" hole (security S1).
+pub const MAX_MEETING_SCHEDULE_AHEAD: Duration = Duration::from_secs(365 * 24 * 3600);
+/// Upper bound on `GC_MEETING_ORPHAN_GRACE_SECONDS` (1 day).
+pub const MAX_MEETING_ORPHAN_GRACE: Duration = Duration::from_secs(24 * 3600);
+/// Upper bound on `GC_MEETING_SWEEP_BATCH_SIZE`.
+pub const MAX_MEETING_SWEEP_BATCH_SIZE: u32 = 10_000;
+/// Upper bound on `GC_MEETING_SWEEP_MAX_BATCHES_PER_TICK`.
+pub const MAX_MEETING_SWEEP_BATCHES_PER_TICK: u32 = 1_000;
+/// Upper bound on `GC_MEETING_LOCK_TIMEOUT_MS` (30 s).
+pub const MAX_MEETING_LOCK_TIMEOUT_MS: u64 = 30_000;
+
+/// Meeting-release bounds (every row the org cap counts reaches an uncounted
+/// state within a stated, config-driven bound). All six REQUIRED.
+///
+/// - `GC_MEETING_UNSTARTED_EXPIRY_SECONDS` ([60 s, 30 d]): a `scheduled`
+///   meeting nobody activated is `cancelled` once
+///   `LEAST(COALESCE(scheduled_start_time, created_at), created_at + horizon)`
+///   is this old. Also the lower edge of the create-time window for
+///   `scheduled_start_time`.
+/// - `GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS` ([0, 365 d]): the horizon. Create
+///   rejects a `scheduled_start_time` later than now + horizon, and the sweep
+///   clamps every row to `created_at + horizon`.
+/// - `GC_MEETING_ORPHAN_GRACE_SECONDS` ([`MC_STALENESS_THRESHOLD_SECONDS`,
+///   1 d]): an `active` meeting with no live-MC assignment is `ended` once its
+///   last sign of life is this old. Path-2 bound: <= grace + interval after the
+///   later of the MC's last heartbeat and the meeting's last write (admission,
+///   assignment, or host settings PATCH).
+/// - `GC_MEETING_SWEEP_BATCH_SIZE` ([1, 10000]) and
+///   `GC_MEETING_SWEEP_MAX_BATCHES_PER_TICK` ([1, 1000]): per-step batching.
+/// - `GC_MEETING_LOCK_TIMEOUT_MS` ([1, 30000]): `lock_timeout` for the
+///   meeting-lifecycle transactions (create, re-admission, end, sweep).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeetingReleaseConfig {
+    /// Never-activated expiry.
+    pub unstarted_expiry: Duration,
+    /// Maximum scheduling horizon.
+    pub max_schedule_ahead: Duration,
+    /// Orphan grace for `active` meetings with no live-MC assignment.
+    pub orphan_grace: Duration,
+    /// Rows per sweep batch.
+    pub sweep_batch_size: u32,
+    /// Batches per step per cleanup tick.
+    pub sweep_max_batches_per_tick: u32,
+    /// Lock wait bound for the lifecycle transactions.
+    pub lock_timeout: Duration,
+}
+
+impl MeetingReleaseConfig {
+    /// Parse the six REQUIRED keys; `mc_staleness` is the
+    /// `MC_STALENESS_THRESHOLD_SECONDS` the orphan grace must not undercut.
+    ///
+    /// # Errors
+    ///
+    /// `MissingEnvVar` for an absent key; `InvalidMeetingReleaseConfig` naming
+    /// the key for a value that does not parse or is out of range.
+    pub fn from_vars(
+        vars: &HashMap<String, String>,
+        mc_staleness: Duration,
+    ) -> Result<Self, ConfigError> {
+        let expiry_raw = vars
+            .get("GC_MEETING_UNSTARTED_EXPIRY_SECONDS")
+            .ok_or_else(|| {
+                ConfigError::MissingEnvVar("GC_MEETING_UNSTARTED_EXPIRY_SECONDS".to_string())
+            })?;
+        let ahead_raw = vars
+            .get("GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS")
+            .ok_or_else(|| {
+                ConfigError::MissingEnvVar("GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS".to_string())
+            })?;
+        let grace_raw = vars.get("GC_MEETING_ORPHAN_GRACE_SECONDS").ok_or_else(|| {
+            ConfigError::MissingEnvVar("GC_MEETING_ORPHAN_GRACE_SECONDS".to_string())
+        })?;
+        let batch_raw = vars
+            .get("GC_MEETING_SWEEP_BATCH_SIZE")
+            .ok_or_else(|| ConfigError::MissingEnvVar("GC_MEETING_SWEEP_BATCH_SIZE".to_string()))?;
+        let batches_raw = vars
+            .get("GC_MEETING_SWEEP_MAX_BATCHES_PER_TICK")
+            .ok_or_else(|| {
+                ConfigError::MissingEnvVar("GC_MEETING_SWEEP_MAX_BATCHES_PER_TICK".to_string())
+            })?;
+        let lock_raw = vars
+            .get("GC_MEETING_LOCK_TIMEOUT_MS")
+            .ok_or_else(|| ConfigError::MissingEnvVar("GC_MEETING_LOCK_TIMEOUT_MS".to_string()))?;
+
+        let err = ConfigError::InvalidMeetingReleaseConfig;
+        let unstarted_expiry = Duration::from_secs(parse_in_range(
+            "GC_MEETING_UNSTARTED_EXPIRY_SECONDS",
+            expiry_raw,
+            MIN_MEETING_UNSTARTED_EXPIRY.as_secs(),
+            MAX_MEETING_UNSTARTED_EXPIRY.as_secs(),
+            err,
+        )?);
+        let max_schedule_ahead = Duration::from_secs(parse_in_range(
+            "GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS",
+            ahead_raw,
+            0,
+            MAX_MEETING_SCHEDULE_AHEAD.as_secs(),
+            err,
+        )?);
+        let orphan_grace = Duration::from_secs(parse_in_range(
+            "GC_MEETING_ORPHAN_GRACE_SECONDS",
+            grace_raw,
+            1,
+            MAX_MEETING_ORPHAN_GRACE.as_secs(),
+            err,
+        )?);
+        // Cross-validation: the grace subsumes the staleness threshold, so the
+        // path-2 bound is grace + interval with no separate staleness term.
+        if orphan_grace < mc_staleness {
+            return Err(err(format!(
+                "GC_MEETING_ORPHAN_GRACE_SECONDS ({}) must be at least MC_STALENESS_THRESHOLD_SECONDS ({})",
+                orphan_grace.as_secs(),
+                mc_staleness.as_secs()
+            )));
+        }
+        let sweep_batch_size = parse_in_range(
+            "GC_MEETING_SWEEP_BATCH_SIZE",
+            batch_raw,
+            1,
+            MAX_MEETING_SWEEP_BATCH_SIZE,
+            err,
+        )?;
+        let sweep_max_batches_per_tick = parse_in_range(
+            "GC_MEETING_SWEEP_MAX_BATCHES_PER_TICK",
+            batches_raw,
+            1,
+            MAX_MEETING_SWEEP_BATCHES_PER_TICK,
+            err,
+        )?;
+        let lock_timeout = Duration::from_millis(parse_in_range(
+            "GC_MEETING_LOCK_TIMEOUT_MS",
+            lock_raw,
+            1,
+            MAX_MEETING_LOCK_TIMEOUT_MS,
+            err,
+        )?);
+        Ok(Self {
+            unstarted_expiry,
+            max_schedule_ahead,
+            orphan_grace,
+            sweep_batch_size,
+            sweep_max_batches_per_tick,
+            lock_timeout,
+        })
+    }
+}
+
+// =============================================================================
 // MH registry freshness and sizing (ADR-0039 §3, §10; R-23, R-24, R-26)
 //
 // All five keys are REQUIRED: `ConfigError::MissingEnvVar`, no Rust default.
@@ -329,29 +490,33 @@ impl MhRegistryConfig {
         initial_handlers_per_meeting: u64,
         max_exclude_handler_ids: u64,
     ) -> Result<Self, ConfigError> {
-        in_range(
+        check_range(
             "GC_MH_LOAD_REPORT_INTERVAL_MS",
             load_report_interval_ms,
             MIN_MH_LOAD_REPORT_INTERVAL_MS,
             MAX_MH_LOAD_REPORT_INTERVAL_MS,
+            ConfigError::InvalidMhRegistryConfig,
         )?;
-        in_range(
+        check_range(
             "GC_MH_STALENESS_MULTIPLIER",
             staleness_multiplier,
             MIN_MH_STALENESS_MULTIPLIER,
             MAX_MH_STALENESS_MULTIPLIER,
+            ConfigError::InvalidMhRegistryConfig,
         )?;
-        in_range(
+        check_range(
             "GC_MH_INITIAL_HANDLERS_PER_MEETING",
             initial_handlers_per_meeting,
             MIN_MH_INITIAL_HANDLERS_PER_MEETING,
             MAX_MH_INITIAL_HANDLERS_PER_MEETING,
+            ConfigError::InvalidMhRegistryConfig,
         )?;
-        in_range(
+        check_range(
             "GC_MH_MAX_EXCLUDE_HANDLER_IDS",
             max_exclude_handler_ids,
             MIN_MH_MAX_EXCLUDE_HANDLER_IDS,
             MAX_MH_MAX_EXCLUDE_HANDLER_IDS,
+            ConfigError::InvalidMhRegistryConfig,
         )?;
         // A meeting's exclude list holds at least its current set, so a cap
         // at or below the initial count would leave MC no replacement room.
@@ -422,37 +587,42 @@ impl MhRegistryConfig {
     pub fn from_vars(vars: &HashMap<String, String>) -> Result<Self, ConfigError> {
         // MH registry freshness (ADR-0039 §10). REQUIRED; one-line
         // `MissingEnvVar(` + literal per key for `dt-guard env-config`.
-        let mh_load_report_interval_ms = parse_u64(
+        let mh_load_report_interval_ms = parse_integer(
             "GC_MH_LOAD_REPORT_INTERVAL_MS",
             vars.get("GC_MH_LOAD_REPORT_INTERVAL_MS").ok_or_else(|| {
                 ConfigError::MissingEnvVar("GC_MH_LOAD_REPORT_INTERVAL_MS".to_string())
             })?,
+            ConfigError::InvalidMhRegistryConfig,
         )?;
-        let mh_staleness_multiplier = parse_u64(
+        let mh_staleness_multiplier = parse_integer(
             "GC_MH_STALENESS_MULTIPLIER",
             vars.get("GC_MH_STALENESS_MULTIPLIER").ok_or_else(|| {
                 ConfigError::MissingEnvVar("GC_MH_STALENESS_MULTIPLIER".to_string())
             })?,
+            ConfigError::InvalidMhRegistryConfig,
         )?;
-        let mh_registry_retention_seconds = parse_u64(
+        let mh_registry_retention_seconds = parse_integer(
             "GC_MH_REGISTRY_RETENTION_SECONDS",
             vars.get("GC_MH_REGISTRY_RETENTION_SECONDS")
                 .ok_or_else(|| {
                     ConfigError::MissingEnvVar("GC_MH_REGISTRY_RETENTION_SECONDS".to_string())
                 })?,
+            ConfigError::InvalidMhRegistryConfig,
         )?;
-        let mh_initial_handlers_per_meeting = parse_u64(
+        let mh_initial_handlers_per_meeting = parse_integer(
             "GC_MH_INITIAL_HANDLERS_PER_MEETING",
             vars.get("GC_MH_INITIAL_HANDLERS_PER_MEETING")
                 .ok_or_else(|| {
                     ConfigError::MissingEnvVar("GC_MH_INITIAL_HANDLERS_PER_MEETING".to_string())
                 })?,
+            ConfigError::InvalidMhRegistryConfig,
         )?;
-        let mh_max_exclude_handler_ids = parse_u64(
+        let mh_max_exclude_handler_ids = parse_integer(
             "GC_MH_MAX_EXCLUDE_HANDLER_IDS",
             vars.get("GC_MH_MAX_EXCLUDE_HANDLER_IDS").ok_or_else(|| {
                 ConfigError::MissingEnvVar("GC_MH_MAX_EXCLUDE_HANDLER_IDS".to_string())
             })?,
+            ConfigError::InvalidMhRegistryConfig,
         )?;
         Self::new(
             mh_load_report_interval_ms,
@@ -503,29 +673,6 @@ impl MhRegistryConfig {
     }
 }
 
-/// Range-check an already-parsed value, naming the key on failure.
-fn in_range(key: &str, value: u64, min: u64, max: u64) -> Result<(), ConfigError> {
-    if value < min || value > max {
-        return Err(ConfigError::InvalidMhRegistryConfig(format!(
-            "{} must be in [{}, {}], got {}",
-            key, min, max, value
-        )));
-    }
-    Ok(())
-}
-
-/// Parse an already-fetched REQUIRED value as `u64`, naming the key.
-///
-/// The presence check is deliberately at the call site (see the section note).
-fn parse_u64(key: &str, raw: &str) -> Result<u64, ConfigError> {
-    raw.trim().parse::<u64>().map_err(|e| {
-        ConfigError::InvalidMhRegistryConfig(format!(
-            "{} must be a non-negative integer, got '{}': {}",
-            key, raw, e
-        ))
-    })
-}
-
 /// Global Controller configuration.
 ///
 /// Loaded from environment variables with sensible defaults.
@@ -561,6 +708,9 @@ pub struct Config {
 
     /// Assignment cleanup job (backstop + retention).
     pub assignment_cleanup: AssignmentCleanupConfig,
+
+    /// Meeting release bounds (ADR-0010 §3 meeting release).
+    pub meeting_release: MeetingReleaseConfig,
 
     /// Graceful-shutdown drain after SIGTERM, before exit (`GC_DRAIN_SECONDS`,
     /// [0, [`MAX_DRAIN`]]; 0 skips the drain).
@@ -640,6 +790,7 @@ impl fmt::Debug for Config {
             .field("grpc_bind_address", &self.grpc_bind_address)
             .field("mc_assignment", &self.mc_assignment)
             .field("assignment_cleanup", &self.assignment_cleanup)
+            .field("meeting_release", &self.meeting_release)
             .field("drain", &self.drain)
             .field("gc_id", &self.gc_id)
             .field("gc_client_id", &self.gc_client_id)
@@ -701,6 +852,9 @@ pub enum ConfigError {
 
     #[error("Invalid drain configuration: {0}")]
     InvalidDrainConfig(String),
+
+    #[error("Invalid meeting release configuration: {0}")]
+    InvalidMeetingReleaseConfig(String),
 }
 
 /// Parse `CORS_ALLOWED_ORIGINS`: comma-separated, trimmed, empty segments
@@ -769,6 +923,53 @@ where
     if value <= T::default() {
         return Err(err(format!("{key} must be greater than 0")));
     }
+    Ok(value)
+}
+
+/// Parse a REQUIRED integer, naming the key on failure (the one parse
+/// helper; `err` picks the section's typed error).
+fn parse_integer<T>(key: &str, raw: &str, err: fn(String) -> ConfigError) -> Result<T, ConfigError>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    raw.trim()
+        .parse()
+        .map_err(|e| err(format!("{key} must be an integer, got '{raw}': {e}")))
+}
+
+/// Range-check an already-parsed value, naming the key and range on failure.
+fn check_range<T>(
+    key: &str,
+    value: T,
+    min: T,
+    max: T,
+    err: fn(String) -> ConfigError,
+) -> Result<(), ConfigError>
+where
+    T: PartialOrd + std::fmt::Display,
+{
+    if value < min || value > max {
+        return Err(err(format!("{key} must be in [{min}, {max}], got {value}")));
+    }
+    Ok(())
+}
+
+/// Parse a REQUIRED integer in `[min, max]` ([`parse_integer`] +
+/// [`check_range`]).
+fn parse_in_range<T>(
+    key: &str,
+    raw: &str,
+    min: T,
+    max: T,
+    err: fn(String) -> ConfigError,
+) -> Result<T, ConfigError>
+where
+    T: std::str::FromStr + PartialOrd + std::fmt::Display + Copy,
+    T::Err: std::fmt::Display,
+{
+    let value: T = parse_integer(key, raw, err)?;
+    check_range(key, value, min, max, err)?;
     Ok(value)
 }
 
@@ -847,6 +1048,7 @@ impl Config {
 
         let mc_assignment = McAssignmentConfig::from_vars(vars)?;
         let assignment_cleanup = AssignmentCleanupConfig::from_vars(vars)?;
+        let meeting_release = MeetingReleaseConfig::from_vars(vars, mc_assignment.mc_staleness())?;
         let drain = drain_from_vars(vars)?;
 
         // Generate GC instance ID (an identity derivation, not a substituted
@@ -975,6 +1177,7 @@ impl Config {
             grpc_bind_address,
             mc_assignment,
             assignment_cleanup,
+            meeting_release,
             drain,
             gc_id,
             gc_client_id,
@@ -1051,6 +1254,24 @@ mod tests {
             ),
             ("GC_INACTIVITY_HOURS".to_string(), "1".to_string()),
             ("GC_RETENTION_DAYS".to_string(), "7".to_string()),
+            (
+                "GC_MEETING_UNSTARTED_EXPIRY_SECONDS".to_string(),
+                "86400".to_string(),
+            ),
+            (
+                "GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS".to_string(),
+                "2592000".to_string(),
+            ),
+            (
+                "GC_MEETING_ORPHAN_GRACE_SECONDS".to_string(),
+                "600".to_string(),
+            ),
+            ("GC_MEETING_SWEEP_BATCH_SIZE".to_string(), "500".to_string()),
+            (
+                "GC_MEETING_SWEEP_MAX_BATCHES_PER_TICK".to_string(),
+                "20".to_string(),
+            ),
+            ("GC_MEETING_LOCK_TIMEOUT_MS".to_string(), "2000".to_string()),
             ("GC_DRAIN_SECONDS".to_string(), "30".to_string()),
             (
                 "OTEL_COLLECTOR_ENDPOINT".to_string(),
@@ -1339,6 +1560,12 @@ mod tests {
         "GC_CLEANUP_INTERVAL_SECONDS",
         "GC_INACTIVITY_HOURS",
         "GC_RETENTION_DAYS",
+        "GC_MEETING_UNSTARTED_EXPIRY_SECONDS",
+        "GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS",
+        "GC_MEETING_ORPHAN_GRACE_SECONDS",
+        "GC_MEETING_SWEEP_BATCH_SIZE",
+        "GC_MEETING_SWEEP_MAX_BATCHES_PER_TICK",
+        "GC_MEETING_LOCK_TIMEOUT_MS",
         "GC_DRAIN_SECONDS",
         "OTEL_COLLECTOR_ENDPOINT",
         "TELEMETRY_PROXY_MAX_BYTES",
@@ -1480,6 +1707,88 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_meeting_release_loads_and_rejects_out_of_range() {
+        let config = Config::from_vars(&base_vars()).expect("base vars must load");
+        assert_eq!(
+            config.meeting_release,
+            MeetingReleaseConfig {
+                unstarted_expiry: Duration::from_secs(86_400),
+                max_schedule_ahead: Duration::from_secs(2_592_000),
+                orphan_grace: Duration::from_secs(600),
+                sweep_batch_size: 500,
+                sweep_max_batches_per_tick: 20,
+                lock_timeout: Duration::from_millis(2000),
+            }
+        );
+        let cases: [(&str, &[&str], &[&str]); 6] = [
+            (
+                "GC_MEETING_UNSTARTED_EXPIRY_SECONDS",
+                &["59", "2592001", "", "x", "-1"],
+                &["60", "2592000"],
+            ),
+            (
+                "GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS",
+                &["31536001", "-1", "", "x"],
+                &["0", "31536000"],
+            ),
+            (
+                "GC_MEETING_ORPHAN_GRACE_SECONDS",
+                &["0", "86401", "", "x"],
+                &["30", "86400"],
+            ),
+            (
+                "GC_MEETING_SWEEP_BATCH_SIZE",
+                &["0", "10001", "", "x"],
+                &["1", "10000"],
+            ),
+            (
+                "GC_MEETING_SWEEP_MAX_BATCHES_PER_TICK",
+                &["0", "1001", "", "x"],
+                &["1", "1000"],
+            ),
+            (
+                "GC_MEETING_LOCK_TIMEOUT_MS",
+                &["0", "30001", "", "x"],
+                &["1", "30000"],
+            ),
+        ];
+        for (key, bad, good) in cases {
+            for value in bad {
+                let mut vars = base_vars();
+                vars.insert(key.to_string(), (*value).to_string());
+                let err = Config::from_vars(&vars).expect_err("out-of-range value must be refused");
+                assert!(
+                    matches!(&err, ConfigError::InvalidMeetingReleaseConfig(msg) if msg.contains(key)),
+                    "{key}={value:?}: expected InvalidMeetingReleaseConfig naming it, got {err:?}"
+                );
+            }
+            for value in good {
+                let mut vars = base_vars();
+                vars.insert(key.to_string(), (*value).to_string());
+                let loaded = Config::from_vars(&vars);
+                assert!(loaded.is_ok(), "{key}={value:?} is in range: {loaded:?}");
+            }
+        }
+    }
+
+    /// The orphan grace subsumes MC staleness (the path-2 bound has no
+    /// separate staleness term), so a grace below it is refused.
+    #[test]
+    fn test_orphan_grace_below_mc_staleness_is_refused() {
+        let mut vars = base_vars();
+        vars.insert(
+            "GC_MEETING_ORPHAN_GRACE_SECONDS".to_string(),
+            "29".to_string(),
+        );
+        let err = Config::from_vars(&vars).expect_err("grace < staleness must be refused");
+        assert!(
+            matches!(&err, ConfigError::InvalidMeetingReleaseConfig(msg)
+                if msg.contains("GC_MEETING_ORPHAN_GRACE_SECONDS") && msg.contains("MC_STALENESS_THRESHOLD_SECONDS")),
+            "expected the cross-validation error, got {err:?}"
+        );
     }
 
     #[test]

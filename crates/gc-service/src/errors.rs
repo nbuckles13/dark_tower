@@ -76,6 +76,29 @@ pub enum GcError {
     #[error("Service unavailable: {0}")]
     ServiceUnavailable(String),
 
+    /// A meeting-lifecycle transaction gave up waiting for a row lock
+    /// (`lock_timeout` 55P03) or lost a deadlock (40P01): a retryable 503
+    /// (security L3/R4). A statement timeout (57014) is NOT contention and
+    /// stays a generic `Database` 500. Its own `error_type`
+    /// (`lock_contention`, observability R5-2) so row-lock contention is
+    /// visible apart from other 503s. NEVER mapped to the org-limit refusal
+    /// or to a not-found that would read as "ended". Unit variant: no detail
+    /// reaches the wire.
+    #[error("Lock contention on a meeting-lifecycle transaction")]
+    LockContention,
+
+    /// The meeting was ended or cancelled while a join was assigning it (the
+    /// assignment write found it no longer `active`; no row was written). The
+    /// join service re-runs admission once on it and otherwise converts it to
+    /// the generic not-found, so on the join paths it never reaches the wire.
+    /// Should it ever escape elsewhere, its envelope is byte-identical to that
+    /// generic 404 (`NOT_FOUND`, "Meeting not found or has ended"; security):
+    /// a joiner, guest included, can never tell "just ended" from "never
+    /// existed". Only the internal `error_type` label (`meeting_closed`)
+    /// differs. Unit variant.
+    #[error("Meeting closed during assignment")]
+    MeetingClosed,
+
     #[error("Payload too large: {0}")]
     PayloadTooLarge(String),
 
@@ -95,13 +118,13 @@ impl GcError {
         match self {
             GcError::Database(_) | GcError::Internal(_) => 500,
             GcError::InvalidToken(_) => 401,
-            GcError::NotFound(_) => 404,
+            GcError::NotFound(_) | GcError::MeetingClosed => 404,
             GcError::Conflict(_) => 409,
             GcError::RateLimitExceeded => 429,
             GcError::Forbidden(_) | GcError::OrgMeetingLimitExceeded | GcError::OrgInactive => 403,
             GcError::OrgNotProvisioned => 500,
             GcError::BadRequest(_) => 400,
-            GcError::ServiceUnavailable(_) => 503,
+            GcError::ServiceUnavailable(_) | GcError::LockContention => 503,
             GcError::PayloadTooLarge(_) => 413,
             GcError::UnsupportedMediaType(_) => 415,
             GcError::BadGateway(_) => 502,
@@ -116,6 +139,7 @@ impl GcError {
             GcError::Database(_) => "database",
             GcError::InvalidToken(_) => "invalid_token",
             GcError::NotFound(_) => "not_found",
+            GcError::MeetingClosed => "meeting_closed",
             GcError::Conflict(_) => "conflict",
             GcError::RateLimitExceeded => "rate_limit",
             GcError::Forbidden(_) => "forbidden",
@@ -127,6 +151,7 @@ impl GcError {
             GcError::OrgNotProvisioned => "org_not_provisioned",
             GcError::BadRequest(_) => "bad_request",
             GcError::ServiceUnavailable(_) => "service_unavailable",
+            GcError::LockContention => LOCK_CONTENTION_LABEL,
             GcError::PayloadTooLarge(_) => "payload_too_large",
             GcError::UnsupportedMediaType(_) => "unsupported_media_type",
             GcError::BadGateway(_) => "bad_gateway",
@@ -162,6 +187,12 @@ impl IntoResponse for GcError {
                 (StatusCode::UNAUTHORIZED, "INVALID_TOKEN", reason.clone())
             }
             GcError::NotFound(resource) => (StatusCode::NOT_FOUND, "NOT_FOUND", resource.clone()),
+            // Deliberately the generic not-found envelope (see the variant).
+            GcError::MeetingClosed => (
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                NOT_JOINABLE_MESSAGE.to_string(),
+            ),
             GcError::Conflict(reason) => (StatusCode::CONFLICT, "CONFLICT", reason.clone()),
             GcError::RateLimitExceeded => (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -196,6 +227,16 @@ impl IntoResponse for GcError {
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
                     "SERVICE_UNAVAILABLE",
+                    "Service temporarily unavailable".to_string(),
+                )
+            }
+            GcError::LockContention => {
+                tracing::warn!(target: "gc.availability", "Lock contention on a meeting-lifecycle transaction");
+                // Distinct envelope code (every variant has one), generic
+                // message: a retryable 503 that names no org state.
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "RETRY_LATER",
                     "Service temporarily unavailable".to_string(),
                 )
             }
@@ -267,6 +308,47 @@ impl From<MeetingRefusal> for GcError {
             MeetingRefusal::OrganizationInactive => GcError::OrgInactive,
             MeetingRefusal::CapacityExhausted => GcError::OrgMeetingLimitExceeded,
         }
+    }
+}
+
+/// The generic "not found or has ended" message: the one wire text for a
+/// meeting a joiner may not (re)join, and for [`GcError::MeetingClosed`].
+pub const NOT_JOINABLE_MESSAGE: &str = "Meeting not found or has ended";
+
+/// The one spelling of the `lock_contention` `error_type` label (R5-2).
+pub const LOCK_CONTENTION_LABEL: &str = "lock_contention";
+
+/// SQLSTATEs that mean "gave up waiting for a lock": `lock_not_available`
+/// (55P03, raised by the `lock_timeout` these transactions set) and
+/// `deadlock_detected` (40P01). NOT `query_canceled` (57014): these
+/// transactions set no `statement_timeout`, so a 57014 here is a slow
+/// statement or a cancel, not contention (paired-database D4); it stays a
+/// generic 5xx (`GcError::Database`, `internal`), never a refusal and never
+/// a not-found (security R4).
+const LOCK_CONTENTION_SQLSTATES: [&str; 2] = ["55P03", "40P01"];
+
+/// Classify an error from a meeting-lifecycle transaction (create,
+/// re-admission, meeting end, sweep): lock contention becomes
+/// [`GcError::LockContention`] (retryable 503); anything else, including a
+/// statement timeout, is [`GcError::Database`] (generic 500).
+#[must_use]
+pub fn lifecycle_db_error(err: sqlx::Error) -> GcError {
+    let contended = err
+        .as_database_error()
+        .and_then(|d| d.code())
+        .is_some_and(|code| LOCK_CONTENTION_SQLSTATES.contains(&code.as_ref()));
+    if contended {
+        GcError::LockContention
+    } else {
+        GcError::Database(err.to_string())
+    }
+}
+
+/// Schema/enum drift on `meetings.status` is an internal error (500), the
+/// one mapping for every caller.
+impl From<crate::models::UnknownMeetingStatus> for GcError {
+    fn from(err: crate::models::UnknownMeetingStatus) -> Self {
+        GcError::Internal(err.to_string())
     }
 }
 
@@ -389,6 +471,8 @@ mod tests {
             GcError::UnsupportedMediaType("t".into()),
             GcError::BadGateway("t".into()),
             GcError::Internal("t".into()),
+            GcError::LockContention,
+            GcError::MeetingClosed,
         ];
 
         // Duplicate guard only; see the doc comment above for what this match
@@ -411,6 +495,8 @@ mod tests {
                 GcError::UnsupportedMediaType(_) => "UnsupportedMediaType",
                 GcError::BadGateway(_) => "BadGateway",
                 GcError::Internal(_) => "Internal",
+                GcError::LockContention => "LockContention",
+                GcError::MeetingClosed => "MeetingClosed",
             };
             assert!(
                 seen.insert(discriminant),
@@ -434,6 +520,12 @@ mod tests {
             std::collections::BTreeMap::new();
 
         for err in one_of_each_variant() {
+            // The ONE deliberate exception: `MeetingClosed` must share the
+            // generic not-found envelope (pinned by
+            // `meeting_closed_is_wire_identical_to_not_joinable` below).
+            if matches!(err, GcError::MeetingClosed) {
+                continue;
+            }
             let label = err.error_type_label();
             let response = err.into_response();
             let body_json = read_body_json(response.into_body()).await;
@@ -447,6 +539,20 @@ mod tests {
             );
             codes.insert(code, label);
         }
+    }
+
+    /// Security: a meeting closed under a join is indistinguishable on the
+    /// wire from one that never existed.
+    #[tokio::test]
+    async fn meeting_closed_is_wire_identical_to_not_joinable() {
+        let closed = GcError::MeetingClosed.into_response();
+        let generic = GcError::NotFound(NOT_JOINABLE_MESSAGE.to_string()).into_response();
+        assert_eq!(closed.status(), generic.status());
+        assert_eq!(
+            read_body_json(closed.into_body()).await,
+            read_body_json(generic.into_body()).await
+        );
+        assert_eq!(GcError::MeetingClosed.error_type_label(), "meeting_closed");
     }
 
     /// The three refusal causes are pairwise distinct at the (status, code)

@@ -27,6 +27,7 @@
    - [Scenario 13: Telemetry Proxy Unreachable / Rate-Limit Storm](#scenario-13-telemetry-proxy-unreachable--rate-limit-storm)
    - [Scenario 14: Two Live Media Handlers on One Address](#scenario-14-two-live-media-handlers-on-one-address)
    - [Scenario 15: GC Keeps Handing Out a Handler MCs Keep Replacing](#scenario-15-gc-keeps-handing-out-a-handler-mcs-keep-replacing)
+   - [Scenario 16: Meeting Release](#scenario-16-meeting-release)
 4. [Diagnostic Commands](#diagnostic-commands)
 5. [Recovery Procedures](#recovery-procedures)
 6. [Postmortem Template](#postmortem-template)
@@ -130,7 +131,7 @@ kubectl get pods -n dark-tower -l app=gc-service
 kubectl logs -n dark-tower -l app=gc-service --tail=100 | grep -i "database\|connection\|sqlx"
 
 # 4. Check database connectivity from pod
-kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c "SELECT 1"
+kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c "SELECT 1"
 
 # 5. Check connection pool metrics
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
@@ -395,7 +396,7 @@ sum by(rejection_reason) (increase(gc_mc_assignments_total{status!="success"}[5m
 kubectl get pods -n dark-tower -l app=mc-service
 
 # 4. Check MC registrations in database
-kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c \
+kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c \
   "SELECT id, region, capacity, current_sessions, last_heartbeat FROM meeting_controllers WHERE last_heartbeat > NOW() - INTERVAL '30 seconds' ORDER BY last_heartbeat DESC;"
 
 # 5. Check GC→MC gRPC connectivity
@@ -807,7 +808,7 @@ kubectl rollout undo deployment/gc-service -n dark-tower
 
 # Step 3: For 5xx errors - check dependency health
 # Database
-kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c "SELECT 1"
+kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c "SELECT 1"
 
 # AC Service
 curl http://ac-service.dark-tower.svc.cluster.local:8082/ready
@@ -1020,7 +1021,7 @@ kubectl rollout restart deployment/gc-service -n dark-tower
 # Expected recovery time: 2-3 minutes
 
 # Option 3: Verify AC client registration
-kubectl exec -it deployment/ac-service -n dark-tower -- psql $DATABASE_URL -c \
+kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c \
   "SELECT client_id, is_active FROM service_credentials WHERE client_id = 'global-controller';"
 
 # If not found or inactive, create/activate (requires admin access)
@@ -1126,7 +1127,7 @@ kubectl logs -n dark-tower -l app=gc-service --tail=200 \
   | grep "Meeting creation refused: organization is not active"
 
 # 4. Check active and scheduled meeting counts for the org
-kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c \
+kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c \
   "SELECT org_id, COUNT(*) AS active_meetings
    FROM meetings
    WHERE status IN ('scheduled', 'active')
@@ -1135,38 +1136,71 @@ kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c \
    LIMIT 20;"
 
 # 5. Check the org's concurrent meeting limit
-kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c \
+kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c \
   "SELECT org_id, display_name, max_concurrent_meetings
    FROM organizations
    WHERE org_id = '<ORG_ID>';"
 
-# 6. Check for orphaned meetings stuck in 'scheduled' status
-kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c \
-  "SELECT meeting_id, meeting_code, status, created_at, scheduled_start_time
-   FROM meetings
-   WHERE org_id = '<ORG_ID>'
-     AND status = 'scheduled'
-     AND created_at < NOW() - INTERVAL '24 hours'
-   ORDER BY created_at ASC;"
+# 6. Is the meeting-release sweep running, and what has it released?
+#    (Scenario 16.) Step age per replica must be < 3 x interval:
+#      max by(instance, step) (time() - gc_cleanup_step_last_success_timestamp_seconds)
+#      max(gc_cleanup_interval_seconds)
+#    Releases by path (notify | orphaned | unstarted_expired):
+#      sum by(path) (increase(gc_meeting_releases_total[1h]))
+#    The config bounds in effect:
+#      max(gc_meeting_orphan_grace_seconds), max(gc_meeting_unstarted_expiry_seconds),
+#      max(gc_meeting_max_schedule_ahead_seconds)
+
+# 7. Which of the org's counted meetings are really running? A counted
+#    meeting with a live-MC assignment is NOT stuck and no sweep releases it.
+# GC's image is distroless (no psql): query the cluster Postgres directly.
+kubectl exec -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c \
+  "SELECT m.meeting_id, m.status, m.created_at, m.scheduled_start_time, m.updated_at,
+          EXISTS (SELECT 1 FROM meeting_assignments ma
+                  JOIN meeting_controllers mc ON mc.controller_id = ma.meeting_controller_id
+                  WHERE ma.meeting_id = m.meeting_id::text AND ma.ended_at IS NULL
+                    AND mc.last_heartbeat_at >= NOW() - INTERVAL '30 seconds') AS live_mc
+   FROM meetings m
+   WHERE m.org_id = '<ORG_ID>' AND m.status IN ('scheduled', 'active')
+   ORDER BY m.created_at ASC;"
+#    (30 s = MC_STALENESS_THRESHOLD_SECONDS; use the deployed value.)
 ```
 
 **Common Root Causes**:
 
 1. **Org Hitting Concurrent Meeting Limit**: Count of scheduled + active meetings >= max_concurrent_meetings
-   - Check: Active meeting count vs org limit (queries above)
-   - Fix: Clean up completed/orphaned meetings or raise org limit
+   - Check: Active meeting count vs org limit (queries above). Meetings with `live_mc = true` are
+     running; the cap is genuinely full.
+   - Fix: raise org limit (business approval). Do NOT hand-cancel meetings.
 
-2. **Orphaned Meetings Stuck in 'scheduled' Status**: Meetings created but never started or cancelled, remaining in 'scheduled' status indefinitely
-   - Check: Query for old 'scheduled' meetings (>24h old)
-   - Fix: Transition orphaned meetings to 'cancelled' status
+2. **Counted meetings that should already have been released**: GC releases them automatically
+   (ADR-0010 §3 meeting release; Scenario 16). An `active` meeting with no live MC is `ended`
+   within `GC_MEETING_ORPHAN_GRACE_SECONDS` + interval. A never-joined `scheduled` meeting is
+   `cancelled` within `GC_MEETING_UNSTARTED_EXPIRY_SECONDS` + interval of its (clamped)
+   scheduled start or creation. A future `scheduled_start_time` legitimately counts until then,
+   up to `GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS`.
+   - Check: step 6 (is the sweep running? see [Cleanup stalled](#cleanup-stalled)); step 7 (rows
+     past their bound with `live_mc = false`).
+   - Fix: if the sweep is stalled, fix the sweep (Scenario 16). A row past its bound while the
+     sweep is healthy is a GC defect: escalate to GC Team. Do not cancel rows by hand.
 
 3. **Org Limit Misconfigured**: max_concurrent_meetings set too low for org usage
    - Check: Compare org limit to typical concurrent meeting volume
    - Fix: Adjust org limit after business approval
 
 4. **Intentional Resource Exhaustion**: A user or automated process repeatedly creating and abandoning meetings to consume the org's concurrent meeting slots, blocking legitimate users from creating meetings
-   - Check: Look for a single user creating many 'scheduled' meetings that are never started — query `created_by_user_id` on recent orphaned meetings
-   - Fix: Identify the offending user, clean up orphaned meetings, consider per-user meeting creation rate limits; escalate to Security Team if abuse is confirmed
+   - Check: a rising `gc_meeting_releases_total{path="unstarted_expired"}` share; a single
+     `created_by_user_id` on many never-joined `scheduled` meetings. Each slot frees itself
+     within the unstarted bound (worst case horizon + expiry + interval).
+   - Fix: identify the offending user; consider per-user meeting creation rate limits; escalate to Security Team if abuse is confirmed
+
+> **Lock contention, not a refusal.** Create, and a member's re-join of an `ended` meeting,
+> serialise on the organization row (`FOR NO KEY UPDATE`). A wait past
+> `GC_MEETING_LOCK_TIMEOUT_MS` (or a deadlock) is a retryable `503 RETRY_LATER`, counted as
+> `error_type="lock_contention"` on `gc_meeting_creation_failures_total` and
+> `gc_meeting_join_failures_total`. It is never `org_limit`. A sustained rate on one org means
+> that org is being hammered at its cap. That is intra-tenant only: it slows that org's own
+> members.
 
 Causes 1-4 above are all `error_type="org_limit"`. The two organization-state
 causes are different problems with different fixes:
@@ -1221,9 +1255,9 @@ causes are different problems with different fixes:
 **Remediation**:
 
 > **Check which cause fired before running anything below.** This scenario serves
-> three causes; the commands that follow remediate **only** `org_limit`. Both are
-> `psql` writes issued through `kubectl exec ... psql $DATABASE_URL`, and neither
-> can fix an organization row GC cannot see.
+> three causes; the command that follows remediates **only** `org_limit`. It is a
+> `psql` write issued against the cluster Postgres (`kubectl exec ... postgres-0 -- psql`), and it
+> cannot fix an organization row GC cannot see.
 >
 > - **`org_inactive`** — do **not** run these. Nothing about meetings or caps is
 >   involved. Establish whether the deactivation was intended; if it was not, the
@@ -1233,7 +1267,8 @@ causes are different problems with different fixes:
 >   database until you have confirmed which database `$DATABASE_URL` resolves to.**
 >   The second-ranked cause for this error *is* "GC and AC are pointed at different
 >   databases," so an operator working it is by definition uncertain of the target,
->   and Option 1 below is an unfiltered `UPDATE meetings`. The remedy lives in
+>   and the write below goes to the cluster Postgres, which may not be the database GC's
+>   `DATABASE_URL` names. The remedy lives in
 >   Diagnosis: reconcile the two `DATABASE_URL` values, or address the database
 >   reset/restore. Nothing here.
 >
@@ -1244,26 +1279,14 @@ causes are different problems with different fixes:
 
 **Remediation for `org_limit` (capacity exhaustion) only:**
 
+Stale meetings are released automatically. There is no manual "cancel orphaned meetings"
+step any more. First confirm the sweep is running and inside its bounds (Diagnosis step 6,
+Scenario 16). If it is stalled, fix that ([Cleanup stalled](#cleanup-stalled)) and the backlog
+clears in LIMIT-sized batches over the next ticks.
+
 ```bash
-# Option 1: Clean up orphaned meetings for the affected org
-kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c \
-  "UPDATE meetings
-   SET status = 'cancelled', updated_at = NOW()
-   WHERE org_id = '<ORG_ID>'
-     AND status = 'scheduled'
-     AND created_at < NOW() - INTERVAL '24 hours';"
-
-# Verify meetings freed up
-kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c \
-  "SELECT COUNT(*) AS active_meetings
-   FROM meetings
-   WHERE org_id = '<ORG_ID>'
-     AND status IN ('scheduled', 'active');"
-
-# Expected: Count should now be below max_concurrent_meetings
-
-# Option 2: Raise org concurrent meeting limit (requires business approval)
-kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c \
+# Raise org concurrent meeting limit (requires business approval)
+kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c \
   "UPDATE organizations
    SET max_concurrent_meetings = <NEW_LIMIT>, updated_at = NOW()
    WHERE org_id = '<ORG_ID>';"
@@ -1281,7 +1304,7 @@ kill %1
 
 **Escalation**:
 - If multiple orgs affected simultaneously, escalate to GC Team for systemic investigation
-- If orphaned meetings are recurring, escalate to GC Team for meeting lifecycle bug investigation
+- If counted meetings stay past their release bound while the sweep is healthy, escalate to GC Team (meeting lifecycle defect)
 - If limit changes require business approval, escalate to Product/Business team
 - If intentional resource exhaustion suspected (single user creating many abandoned meetings), escalate to Security Team
 
@@ -1316,7 +1339,7 @@ sum(increase(gc_meeting_creation_failures_total{error_type="code_collision"}[5m]
 kubectl logs -n dark-tower -l app=gc-service --tail=500 | grep -i "collision\|unique constraint"
 
 # 4. Check total meeting count (high volume increases collision probability)
-kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c \
+kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c \
   "SELECT COUNT(*) AS total_meetings FROM meetings;"
 
 # 5. Check meeting creation rate (is there an unusual spike?)
@@ -1324,13 +1347,13 @@ kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c \
 sum(increase(gc_meeting_creation_total[5m]))
 
 # 6. Verify database unique constraint is intact
-kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c \
+kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c \
   "SELECT indexname, indexdef
    FROM pg_indexes
    WHERE tablename = 'meetings' AND indexdef LIKE '%meeting_code%';"
 
 # 7. Check for duplicate meeting codes within an org (should be impossible if constraint is intact)
-kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c \
+kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c \
   "SELECT org_id, meeting_code, COUNT(*) AS cnt
    FROM meetings
    GROUP BY org_id, meeting_code
@@ -1367,7 +1390,7 @@ kubectl rollout status deployment/gc-service -n dark-tower
 
 # Option 2: Verify and recreate unique constraint (requires Database Team)
 # Check if constraint exists
-kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c \
+kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c \
   "SELECT conname, contype
    FROM pg_constraint
    WHERE conrelid = 'meetings'::regclass AND contype = 'u';"
@@ -1945,6 +1968,97 @@ reach), `infrastructure` for the network path, `global-controller` if GC keeps s
 
 ---
 
+### Scenario 16: Meeting Release
+
+**Alert**: `GCCleanupStepStalled`
+**Severity**: Warning
+**Runbook Section**: `#scenario-16-meeting-release` (the alert links `#cleanup-stalled`)
+
+**What it is** (ADR-0010 §3 meeting status lifecycle). The org cap counts meetings in
+`scheduled|active`. GC moves each one to an uncounted state within a stated, config-driven
+bound. Rows are marked, never deleted:
+
+| Path (`gc_meeting_releases_total{path}`) | Transition | Bound |
+|---|---|---|
+| `notify` | `active -> ended` when MC's fenced `NotifyMeetingEnded` ends the meeting's last live assignment | on the notify |
+| `orphaned` | `active -> ended`, no live-MC assignment (dead MC, or an admission whose assignment failed) | <= grace + interval after the later of the MC's last heartbeat and the meeting's last write (admission, assignment, or host settings PATCH) |
+| `unstarted_expired` | `scheduled -> cancelled` (terminal, join 404) | <= expiry + interval after `LEAST(COALESCE(scheduled_start_time, created_at), created_at + horizon)` |
+
+Grace = `GC_MEETING_ORPHAN_GRACE_SECONDS`, expiry = `GC_MEETING_UNSTARTED_EXPIRY_SECONDS`,
+horizon = `GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS`, interval = `GC_CLEANUP_INTERVAL_SECONDS`. All are
+readable from the pod as gauges. `orphaned` and `unstarted_expired` are steps of the
+cleanup task (`gc.task.assignment_cleanup`). No sweep ever touches a meeting whose MC still
+heartbeats. A same-org member's join of an `ended` meeting re-admits it (cap-gated,
+`gc_meeting_readmissions_total`). Guests and external users get 404.
+
+Each release logs one line: `target: gc.meeting.lifecycle`, message `Meeting released`,
+fields `meeting_id` and `path`.
+
+#### Cleanup stalled
+
+`GCCleanupStepStalled` fires when one GC replica's cleanup step (`step` label:
+`assignment_backstop`, `assignment_retention`, `meeting_orphaned`, `meeting_unstarted`) has not
+succeeded for more than 3 x `gc_cleanup_interval_seconds` (for 10m). The gauge is seeded to the
+task's start time, so a step that has never succeeded also fires.
+
+- It is **per replica**. Every GC replica runs the task, so the other replica keeps sweeping and
+  releases still happen. A replica-wide stall is a slow-burn cap leak, not an outage.
+- Check that replica's logs for target `gc.task.assignment_cleanup` errors (field `step`).
+- Check the DB-query errors for the step's operation:
+  `sum by(operation) (increase(gc_db_queries_total{status="error",operation=~"sweep_orphaned_meetings|sweep_unstarted_meetings|end_stale_assignments|cleanup_old_assignments"}[30m]))`,
+  and `gc_cleanup_step_errors_total{step=...}`.
+- If the database is healthy, restart that pod:
+  `kubectl delete pod -n dark-tower <gc-pod>` (the Deployment replaces it).
+- If the database is not healthy, go to [Scenario 1](#scenario-1-database-connection-failures).
+- A WARN `Meeting release step hit its per-tick batch cap` means a backlog larger than
+  `GC_MEETING_SWEEP_BATCH_SIZE` x `GC_MEETING_SWEEP_MAX_BATCHES_PER_TICK`. It clears over the next
+  ticks, but the stated bound is exceeded meanwhile. Expected once after the first deploy of
+  meeting release.
+
+#### Meetings released wrongly
+
+The safety property does not depend on configuration: a meeting with a live-MC assignment is
+never released by a sweep. If a sweep nonetheless appears to end meetings that are in use:
+
+1. **Lever (no image rollback)**: raise `GC_MEETING_ORPHAN_GRACE_SECONDS` and/or
+   `GC_MEETING_UNSTARTED_EXPIRY_SECONDS` (within their validated ranges) in
+   `infra/services/gc-service/config.env` (Kind: the overlay patch
+   `infra/kubernetes/overlays/kind/services/gc-service/configmap-meeting-release-patch.yaml`)
+   and re-apply. Do **not** edit the live `gc-service-config-<hash>` object: it is generated
+   (ADR-0038 §2), so an in-place edit is drift the next deploy silently reverts. The new content
+   hash rolls GC by itself; no `rollout restart` is needed. Procedure:
+   [gc-deployment.md §Kubernetes ConfigMap](gc-deployment.md#kubernetes-configmap).
+2. **Reverse specific rows only**, by `meeting_id` taken from the `gc.meeting.lifecycle`
+   `Meeting released` lines. **Never** run an unfiltered `UPDATE`. Scenario 8's warning about
+   confirming the target database applies:
+
+   ```bash
+   # cancelled -> scheduled (path unstarted_expired); scheduled_start_time = NOW()
+   # gives the row a fresh expiry window, or the next tick re-cancels it
+   kubectl exec -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c \
+     "UPDATE meetings SET status = 'scheduled', actual_end_time = NULL, scheduled_start_time = NOW()
+      WHERE meeting_id = '<MEETING_ID>' AND status = 'cancelled';"
+   # ended -> active (path notify | orphaned)
+   kubectl exec -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c \
+     "UPDATE meetings SET status = 'active', actual_end_time = NULL
+      WHERE meeting_id = '<MEETING_ID>' AND status = 'ended';"
+   ```
+
+   - **cancelled -> scheduled sticks only inside the clamp.** The unstarted sweep keys on
+     `LEAST(COALESCE(scheduled_start_time, created_at), created_at + horizon)`, not on
+     `updated_at`. A row whose `created_at + GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS` is already
+     older than `NOW() - GC_MEETING_UNSTARTED_EXPIRY_SECONDS` is still clamped and is re-cancelled
+     on the next tick (<= `GC_CLEANUP_INTERVAL_SECONDS`) despite the fresh start time: for such a
+     row, apply step 1's expiry lever FIRST.
+   - **ended -> active is temporary without a join.** The update bumps `updated_at` (trigger),
+     but with no live-MC assignment the orphan sweep re-ends the row after
+     `GC_MEETING_ORPHAN_GRACE_SECONDS` + `GC_CLEANUP_INTERVAL_SECONDS`. The durable path is that a
+     member simply re-joins the `ended` meeting (re-admitted if the cap has room, a new
+     incarnation on a live MC).
+3. Escalate to GC Team with the `meeting_id`s and the `path` values.
+
+---
+
 ## Diagnostic Commands
 
 ### Quick Health Check
@@ -1993,14 +2107,14 @@ kill %1
 
 ```bash
 # Connect to database from pod
-kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL
+kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower
 
 # Check healthy MC registrations
-kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c \
+kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c \
   "SELECT id, region, capacity, current_sessions, last_heartbeat FROM meeting_controllers WHERE last_heartbeat > NOW() - INTERVAL '30 seconds' ORDER BY last_heartbeat DESC;"
 
 # Check active meetings (if applicable)
-kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c \
+kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c \
   "SELECT COUNT(*) FROM meetings WHERE status = 'active';"
 
 # Check for slow queries (requires pg_stat_statements)
@@ -2065,7 +2179,7 @@ kubectl get endpoints -n dark-tower gc-service
 kubectl get networkpolicies -n dark-tower
 
 # Test database connectivity
-kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c "SELECT 1"
+kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c "SELECT 1"
 
 # Test AC connectivity
 kubectl exec -it deployment/gc-service -n dark-tower -- curl -i $AC_JWKS_URL
@@ -2121,7 +2235,7 @@ kubectl rollout undo deployment/gc-service -n dark-tower
 # Escalate to Database Team - they handle failover
 
 # 2. After Database Team completes failover, verify new connection
-kubectl exec -it deployment/gc-service -n dark-tower -- psql $DATABASE_URL -c "SELECT 1"
+kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c "SELECT 1"
 
 # 3. If pods have stale connections, restart them
 kubectl rollout restart deployment/gc-service -n dark-tower

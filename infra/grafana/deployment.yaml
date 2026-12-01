@@ -66,6 +66,8 @@ spec:
               - configMap:
                   name: grafana-dashboards-gc
               - configMap:
+                  name: grafana-dashboards-gc-meeting-release
+              - configMap:
                   name: grafana-dashboards-mc
               - configMap:
                   name: grafana-dashboards-mc-media

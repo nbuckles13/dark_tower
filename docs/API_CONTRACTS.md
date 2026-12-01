@@ -1005,6 +1005,33 @@ Note that `INTERNAL_ERROR` remains in use on this endpoint for meeting-code
 collision exhaustion and CSPRNG failure; `ORGANIZATION_NOT_PROVISIONED` is
 deliberately distinct from it so the two cannot be confused.
 
+`scheduled_start_time` must lie in `[now - GC_MEETING_UNSTARTED_EXPIRY_SECONDS,
+now + GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS]` (reference 24 h back, 30 days ahead).
+Outside that window, create returns `400 BAD_REQUEST` with a generic message that does
+not echo the value. A meeting nobody joins is cancelled once that start time, or its
+creation time if none was given, is older than the unstarted expiry.
+
+#### Meeting lifecycle on join (`GET /api/v1/meetings/{code}`, `POST /api/v1/meetings/{code}/guest-token`)
+
+The concurrent-meeting cap counts meetings that are `scheduled` or `active`
+(ADR-0010 §3 meeting status lifecycle). How a join is handled depends on the
+meeting's status and on who is joining:
+
+| Meeting status | Same-org member (authenticated) | Guest or external-org user |
+|---|---|---|
+| `scheduled` / `active` | joins (the meeting becomes `active`) | joins, if the meeting allows guests / external users |
+| `ended` | **re-admitted** as a new incarnation, counted against the cap again. At the cap: `403 ORGANIZATION_MEETING_LIMIT_EXCEEDED`; inactive org: `403 ORGANIZATION_INACTIVE` | `404 NOT_FOUND` ("Meeting not found or has ended") |
+| `cancelled` (never joined in time) | `404 NOT_FOUND` | `404 NOT_FOUND` |
+
+A meeting ends when MC reports its last participant gone, or when GC loses its MC for
+longer than the orphan grace. Ending is not terminal for members. Cancellation is terminal.
+
+#### Retryable lock contention (create and join)
+
+`503 RETRY_LATER` means GC gave up waiting for a lock: creating a meeting and a member's
+re-admission of an `ended` meeting serialise per organization. The message is generic. It
+is never a capacity refusal, so retry with backoff.
+
 ### WebTransport/Protobuf Errors
 
 ```protobuf

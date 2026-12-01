@@ -688,6 +688,25 @@ sum(increase(gc_mh_replacement_requests_total{outcome="no_capacity"}[15m])) > 0
 
 **Threshold Rationale**: Sustained (`for: 15m` on a 15m window): one burst after an MH death is not the signal. The runbook is MC's Scenario 25, where the capacity triage lives. If `gc_mh_available{state="healthy"}` > 0 AND those handlers have free slots (`mh.sh list --json`) while this fires, the exclude lists have consumed the region's handlers: look for a repeatedly migrating meeting (`mc_media_handler_migrations_total`, `MCMediaHandlerReplacementRateLimited`) rather than missing capacity.
 
+### Meeting Release (ADR-0010 §3 meeting release)
+
+**File**: `infra/docker/prometheus/rules/gc-alerts.yaml`. One warning. Release rates are workload-dependent and are dashboard only ("Meeting releases by path" on GC Meeting Release). The alert is on the sweep's liveness, because the path-2 and path-3 bounds hold only while the sweep runs.
+
+#### GCCleanupStepStalled
+
+**Severity**: Warning (ticket)
+**Condition**: One GC replica's cleanup step (`step`: `assignment_backstop`, `assignment_retention`, `meeting_orphaned`, `meeting_unstarted`) has not succeeded for more than 3 cleanup intervals, sustained for 10 minutes.
+**Impact**: Meetings that replica should release stay counted against their org's cap until another replica's sweep releases them. It is a slow-burn cap leak, not an outage: the other replica keeps sweeping.
+**Runbook**: [Scenario 16: Meeting Release, Cleanup stalled](../runbooks/gc-incident-response.md#cleanup-stalled)
+
+**PromQL**:
+```promql
+(time() - gc_cleanup_step_last_success_timestamp_seconds) > on(job, instance) group_left() (3 * gc_cleanup_interval_seconds)
+```
+`for: 10m`
+
+**Threshold Rationale**: The threshold is derived from the interval gauge (`gc_cleanup_interval_seconds`), not restated. The timestamp gauge is seeded to the task's start time, so a healthy boot never fires and a step that never succeeds fires after 3 intervals. `for: 10m` is at least one production interval (300 s) and keeps a rolling deploy from flapping it. The rule is evaluated per instance and per step: every replica sweeps, so one wedged replica is a defect even while another keeps releasing.
+
 ---
 
 ## Authentication Controller Alerts

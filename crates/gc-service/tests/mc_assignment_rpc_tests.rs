@@ -14,6 +14,12 @@ use gc_service::services::McAssignmentService;
 use sqlx::PgPool;
 use std::sync::Arc;
 
+/// The deterministic UUID meeting id for a readable test name (meetings are
+/// UUID-keyed; `atomic_assign` requires an `active` meetings row).
+fn mid(name: &str) -> String {
+    gc_test_utils::test_meeting_id(name)
+}
+
 /// Helper to set up test MCs.
 async fn setup_mcs(pool: &PgPool, count: usize, region: &str) {
     for i in 1..=count {
@@ -83,10 +89,11 @@ async fn test_assign_meeting_with_mh_success(pool: PgPool) {
     let mock_client = Arc::new(MockMcClient::accepting());
 
     // Assign meeting
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-001")).await;
     let result = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mock_client.clone(),
-        "meeting-001",
+        &mid("meeting-001"),
         "us-east-1",
         "gc-test",
         &gc_test_utils::reference_mh_registry(),
@@ -128,10 +135,11 @@ async fn test_assign_meeting_with_mh_retries_on_rejection(pool: PgPool) {
     ]));
 
     // Assign meeting
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-retry-001")).await;
     let result = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mock_client.clone(),
-        "meeting-retry-001",
+        &mid("meeting-retry-001"),
         "us-east-1",
         "gc-test",
         &gc_test_utils::reference_mh_registry(),
@@ -156,10 +164,11 @@ async fn test_assign_meeting_with_mh_fails_after_max_retries(pool: PgPool) {
     let mock_client = Arc::new(MockMcClient::rejecting(McRejectionReason::AtCapacity));
 
     // Assign meeting
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-fail-001")).await;
     let result = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mock_client.clone(),
-        "meeting-fail-001",
+        &mid("meeting-fail-001"),
         "us-east-1",
         "gc-test",
         &gc_test_utils::reference_mh_registry(),
@@ -220,10 +229,11 @@ async fn test_assign_meeting_with_mh_invalid_request_fails_fast(pool: PgPool) {
     // runtime, so the per-thread snapshot sees records made during the await.
     let snap = MetricAssertion::snapshot();
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-invalid-001")).await;
     let result = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mock_client.clone(),
-        "meeting-invalid-001",
+        &mid("meeting-invalid-001"),
         "us-east-1",
         "gc-test",
         &gc_test_utils::reference_mh_registry(),
@@ -271,7 +281,7 @@ async fn test_assign_meeting_with_mh_invalid_request_fails_fast(pool: PgPool) {
     // No assignment row was written — fail-fast returns before the DB write.
     let existing = McAssignmentService::get_assignment(
         &pool,
-        "meeting-invalid-001",
+        &mid("meeting-invalid-001"),
         "us-east-1",
         gc_test_utils::reference_mc_assignment().mc_staleness(),
     )
@@ -297,10 +307,11 @@ async fn test_invalid_request_claim_on_wellformed_request_preserves_failover(poo
 
     let snap = MetricAssertion::snapshot();
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-wellformed-001")).await;
     let result = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mock_client.clone(),
-        "meeting-wellformed-001",
+        &mid("meeting-wellformed-001"),
         "us-east-1",
         "gc-test",
         &gc_test_utils::reference_mh_registry(),
@@ -341,10 +352,11 @@ async fn test_assign_meeting_with_mh_no_mcs(pool: PgPool) {
 
     let mock_client = Arc::new(MockMcClient::accepting());
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-no-mc")).await;
     let result = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mock_client.clone(),
-        "meeting-no-mc",
+        &mid("meeting-no-mc"),
         "us-east-1",
         "gc-test",
         &gc_test_utils::reference_mh_registry(),
@@ -371,10 +383,11 @@ async fn test_assign_meeting_with_mh_no_mhs(pool: PgPool) {
 
     let mock_client = Arc::new(MockMcClient::accepting());
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-no-mh")).await;
     let result = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mock_client.clone(),
-        "meeting-no-mh",
+        &mid("meeting-no-mh"),
         "us-east-1",
         "gc-test",
         &gc_test_utils::reference_mh_registry(),
@@ -409,10 +422,11 @@ async fn test_assign_meeting_with_mh_returns_existing(pool: PgPool) {
     let mock_client = Arc::new(MockMcClient::accepting());
 
     // First assignment (new)
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-existing")).await;
     let assignment1 = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mock_client.clone(),
-        "meeting-existing",
+        &mid("meeting-existing"),
         "us-east-1",
         "gc-test",
         &gc_test_utils::reference_mh_registry(),
@@ -426,10 +440,11 @@ async fn test_assign_meeting_with_mh_returns_existing(pool: PgPool) {
     );
 
     // Second assignment for same meeting (reuse)
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-existing")).await;
     let assignment2 = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mock_client.clone(),
-        "meeting-existing",
+        &mid("meeting-existing"),
         "us-east-1",
         "gc-test",
         &gc_test_utils::reference_mh_registry(),
@@ -486,10 +501,11 @@ async fn test_reuse_path_skips_mh_selection_on_empty_pool(pool: PgPool) {
     let mock_client = Arc::new(MockMcClient::accepting());
 
     // New assignment while the MH pool is healthy.
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-sticky")).await;
     let first = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mock_client.clone(),
-        "meeting-sticky",
+        &mid("meeting-sticky"),
         "us-east-1",
         "gc-test",
         &gc_test_utils::reference_mh_registry(),
@@ -508,10 +524,11 @@ async fn test_reuse_path_skips_mh_selection_on_empty_pool(pool: PgPool) {
     // thread-local recorder sees everything emitted during the awaits below.
     let snap = MetricAssertion::snapshot();
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-sticky")).await;
     let reused = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mock_client.clone(),
-        "meeting-sticky",
+        &mid("meeting-sticky"),
         "us-east-1",
         "gc-test",
         &gc_test_utils::reference_mh_registry(),
@@ -541,10 +558,11 @@ async fn test_reuse_path_skips_mh_selection_on_empty_pool(pool: PgPool) {
     // Positive control: in the SAME empty-pool state a meeting with no assignment
     // still fails on MH selection, and no MC is called. This also proves the
     // recorder sees selection emits (the error arm fires here).
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-unassigned")).await;
     let err = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mock_client.clone(),
-        "meeting-unassigned",
+        &mid("meeting-unassigned"),
         "us-east-1",
         "gc-test",
         &gc_test_utils::reference_mh_registry(),
@@ -582,10 +600,11 @@ async fn test_assign_meeting_with_mh_retries_on_rpc_error(pool: PgPool) {
 
     // This test is a bit limited since our mock doesn't support mixed errors/success
     // But we can verify the happy path works
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-rpc-error")).await;
     let result = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mock_client,
-        "meeting-rpc-error",
+        &mid("meeting-rpc-error"),
         "us-east-1",
         "gc-test",
         &gc_test_utils::reference_mh_registry(),
@@ -613,10 +632,11 @@ async fn test_assign_meeting_with_mh_mixed_rejection_then_accept(pool: PgPool) {
     ]));
 
     // Assign meeting
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-mixed-001")).await;
     let result = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mock_client.clone(),
-        "meeting-mixed-001",
+        &mid("meeting-mixed-001"),
         "us-east-1",
         "gc-test",
         &gc_test_utils::reference_mh_registry(),
@@ -647,10 +667,11 @@ async fn test_mh_selection_includes_multiple_handlers(pool: PgPool) {
 
     let mock_client = Arc::new(MockMcClient::accepting());
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-with-multiple-mh")).await;
     let result = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mock_client,
-        "meeting-with-multiple-mh",
+        &mid("meeting-with-multiple-mh"),
         "us-east-1",
         "gc-test",
         // About selection SIZE, so N is test-local (not config.env's value);
@@ -700,10 +721,11 @@ async fn test_mh_selection_single_mh_one_handler(pool: PgPool) {
 
     let mock_client = Arc::new(MockMcClient::accepting());
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-single-mh")).await;
     let result = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mock_client,
-        "meeting-single-mh",
+        &mid("meeting-single-mh"),
         "us-east-1",
         "gc-test",
         &gc_test_utils::reference_mh_registry(),
@@ -752,6 +774,8 @@ async fn test_concurrent_assignment_same_meeting(pool: PgPool) {
     let barrier1 = barrier.clone();
     let barrier2 = barrier.clone();
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-concurrent")).await;
+
     // Spawn two concurrent assignment tasks
     let handle1 = tokio::spawn(async move {
         // Wait for both tasks to be ready
@@ -759,7 +783,7 @@ async fn test_concurrent_assignment_same_meeting(pool: PgPool) {
         McAssignmentService::assign_meeting_with_mh(
             &pool1,
             mock1_clone,
-            "meeting-concurrent",
+            &mid("meeting-concurrent"),
             "us-east-1",
             "gc-test",
             &gc_test_utils::reference_mh_registry(),
@@ -774,7 +798,7 @@ async fn test_concurrent_assignment_same_meeting(pool: PgPool) {
         McAssignmentService::assign_meeting_with_mh(
             &pool2,
             mock2_clone,
-            "meeting-concurrent",
+            &mid("meeting-concurrent"),
             "us-east-1",
             "gc-test",
             &gc_test_utils::reference_mh_registry(),

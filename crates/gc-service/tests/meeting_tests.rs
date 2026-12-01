@@ -690,15 +690,20 @@ async fn test_join_meeting_cancelled_returns_not_found(pool: PgPool) -> Result<(
     Ok(())
 }
 
-/// Test that ended meeting returns 404.
+/// An ENDED meeting is re-joinable by a same-org member: the join re-admits
+/// it (`ended -> active`, counted against the cap again) and starts a new
+/// incarnation (ADR-0010 §3 status lifecycle). Guests / external users get
+/// 404 on an ended meeting (covered in `meeting_release_tests.rs`).
 #[sqlx::test(migrations = "../../migrations")]
-async fn test_join_meeting_ended_returns_not_found(pool: PgPool) -> Result<()> {
+async fn test_join_meeting_ended_readmits_same_org_member(pool: PgPool) -> Result<()> {
     let server = TestMeetingServer::spawn(pool.clone()).await?;
     let client = reqwest::Client::new();
+    register_healthy_mc_for_region(&server.pool, "test-region").await;
+    register_healthy_mhs_for_region(&server.pool, "test-region").await;
 
     let org_id = create_test_org(&server.pool, "test-org", "Test Organization").await;
     let user_id = create_test_user(&server.pool, org_id, "user@test.com", "Test User").await;
-    let _meeting_id = create_test_meeting(
+    let meeting_id = create_test_meeting(
         &server.pool,
         org_id,
         user_id,
@@ -718,7 +723,18 @@ async fn test_join_meeting_ended_returns_not_found(pool: PgPool) -> Result<()> {
         .send()
         .await?;
 
-    assert_eq!(response.status(), 404, "Ended meeting should return 404");
+    assert_eq!(
+        response.status(),
+        200,
+        "A same-org member's join re-admits an ended meeting"
+    );
+    let (status, end_time): (String, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as("SELECT status, actual_end_time FROM meetings WHERE meeting_id = $1")
+            .bind(meeting_id)
+            .fetch_one(&server.pool)
+            .await?;
+    assert_eq!(status, "active", "re-admitted meeting is active again");
+    assert!(end_time.is_none(), "an active meeting carries no end time");
 
     Ok(())
 }

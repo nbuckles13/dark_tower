@@ -1241,3 +1241,60 @@ async fn client_post_camel(
         .send()
         .await?)
 }
+
+/// Security S1: `scheduled_start_time` is bounded to
+/// `[now - GC_MEETING_UNSTARTED_EXPIRY_SECONDS, now +
+/// GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS]` (shipped config). Year 9999 and a
+/// start older than the expiry get the generic 400, which never echoes the
+/// value, and create nothing; a start inside the window is accepted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_create_meeting_scheduled_start_time_window(pool: PgPool) -> Result<()> {
+    let server = TestCreateMeetingServer::spawn(pool.clone()).await?;
+    let org_id = create_test_org(&pool, "schedule-org").await;
+    let user_id = create_test_user(&pool, org_id, "user@schedule.com").await;
+    let token = server.create_user_token(user_id, org_id, vec!["user".to_string()]);
+    let vars = gc_test_utils::reference_config_vars();
+    let secs = |k: &str| vars[k].parse::<i64>().expect("shipped value");
+    let expiry = secs("GC_MEETING_UNSTARTED_EXPIRY_SECONDS");
+    let ahead = secs("GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS");
+    let client = reqwest::Client::new();
+
+    let refused = [
+        "9999-01-01T00:00:00Z".to_string(),
+        (Utc::now() + chrono::Duration::seconds(ahead + 3600)).to_rfc3339(),
+        (Utc::now() - chrono::Duration::seconds(expiry + 3600)).to_rfc3339(),
+    ];
+    for start in &refused {
+        let resp = client
+            .post(format!("{}/api/v1/meetings", server.url()))
+            .header("Authorization", format!("Bearer {}", token))
+            .json(&serde_json::json!({ "displayName": "S1", "scheduledStartTime": start }))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), 400, "{start} must be refused");
+        let body = resp.text().await?;
+        assert!(
+            !body.contains(start.as_str()),
+            "the 400 must not echo the value"
+        );
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM meetings WHERE org_id = $1")
+        .bind(org_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(count, 0, "a refused create writes nothing");
+
+    for start in [
+        (Utc::now() + chrono::Duration::seconds(ahead - 3600)).to_rfc3339(),
+        (Utc::now() - chrono::Duration::seconds(expiry - 3600)).to_rfc3339(),
+    ] {
+        let resp = client
+            .post(format!("{}/api/v1/meetings", server.url()))
+            .header("Authorization", format!("Bearer {}", token))
+            .json(&serde_json::json!({ "displayName": "S1", "scheduledStartTime": start }))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), 201, "{start} is inside the window");
+    }
+    Ok(())
+}

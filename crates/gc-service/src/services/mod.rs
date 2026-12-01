@@ -8,6 +8,7 @@
 //! - `ac_client` - HTTP client for Auth Controller internal endpoints
 //! - `mc_assignment` - Meeting Controller assignment with load balancing
 //! - `mc_client` - gRPC client for GC→MC communication
+//! - `meeting_lifecycle` - join admission (status lifecycle) and meeting-release reporting
 //! - `mh_selection` - Media Handler selection (initial allocation and replacement)
 //! - `mh_replacement` - `AcquireMediaHandler` (MC→GC replacement grant, ADR-0039 §3)
 //! - `weighted_pick` - the one weighted-random load-balancing kernel
@@ -15,6 +16,7 @@
 pub mod ac_client;
 pub mod mc_assignment;
 pub mod mc_client;
+pub mod meeting_lifecycle;
 pub mod mh_replacement;
 pub mod mh_selection;
 pub mod telemetry_filter;

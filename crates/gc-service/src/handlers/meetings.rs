@@ -16,11 +16,11 @@
 //! - Meeting codes and secrets generated using CSPRNG
 //! - Error messages are generic to prevent information leakage
 
-use crate::errors::GcError;
+use crate::errors::{GcError, LOCK_CONTENTION_LABEL};
 use crate::models::{
-    CreateMeetingRequest, CreateMeetingResponse, GuestJoinRequest, JoinMeetingResponse,
-    McAssignmentInfo, MeetingResponse, MeetingRow, UpdateMeetingSettingsRequest,
-    DEFAULT_MAX_PARTICIPANTS, MIN_PARTICIPANTS,
+    validate_scheduled_start_time, CreateMeetingRequest, CreateMeetingResponse, GuestJoinRequest,
+    JoinMeetingResponse, McAssignmentInfo, MeetingResponse, MeetingRow,
+    UpdateMeetingSettingsRequest, DEFAULT_MAX_PARTICIPANTS, MIN_PARTICIPANTS,
 };
 use crate::observability::metrics;
 use crate::repositories::{
@@ -31,7 +31,9 @@ use crate::services::ac_client::{
     AcClient, GuestTokenRequest, MeetingRole, MeetingTokenRequest, ParticipantType, TokenResponse,
 };
 use crate::services::mc_assignment::AssignmentWithMh;
-use crate::services::McAssignmentService;
+use crate::services::meeting_lifecycle::{
+    join_failure_label, JoinContext, MeetingLifecycleService,
+};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -190,6 +192,20 @@ pub async fn create_meeting(
     let allow_external_participants = request.allow_external_participants.unwrap_or(false);
     let waiting_room_enabled = request.waiting_room_enabled.unwrap_or(true);
 
+    // 4b. Bound scheduled_start_time to [now - expiry, now + horizon]
+    //     (security S1): an unbounded value would let a member hold the org's
+    //     cap until that time. Generic 400; the value is never echoed.
+    if let Err(msg) = validate_scheduled_start_time(
+        request.scheduled_start_time,
+        chrono::Utc::now(),
+        state.config.meeting_release.unstarted_expiry,
+        state.config.meeting_release.max_schedule_ahead,
+    ) {
+        let duration = start.elapsed();
+        metrics::record_meeting_creation("error", Some("bad_request"), duration);
+        return Err(GcError::BadRequest(msg.to_string()));
+    }
+
     // 5. Validate max_participants lower bound
     if max_participants < MIN_PARTICIPANTS {
         let duration = start.elapsed();
@@ -228,6 +244,7 @@ pub async fn create_meeting(
             allow_external_participants,
             waiting_room_enabled,
             request.scheduled_start_time,
+            state.config.meeting_release.lock_timeout,
         )
         .await
         {
@@ -291,7 +308,12 @@ pub async fn create_meeting(
             }
             Err(e) => {
                 let duration = start.elapsed();
-                metrics::record_meeting_creation("error", Some("db_error"), duration);
+                let label = if matches!(e, GcError::LockContention) {
+                    LOCK_CONTENTION_LABEL
+                } else {
+                    "db_error"
+                };
+                metrics::record_meeting_creation("error", Some(label), duration);
                 return Err(e);
             }
         }
@@ -336,6 +358,19 @@ pub async fn create_meeting(
 
     // 10. Return 201 Created (R-1, R-8)
     Ok((StatusCode::CREATED, Json(CreateMeetingResponse::from(row))))
+}
+
+/// The admission + assignment inputs a join takes from the app state.
+fn join_context(state: &AppState) -> JoinContext<'_> {
+    JoinContext {
+        pool: &state.pool,
+        mc_client: state.mc_client.clone(),
+        region: &state.config.region,
+        gc_id: &state.config.gc_id,
+        mh_registry: &state.config.mh_registry,
+        mc_assignment: &state.config.mc_assignment,
+        meeting_release: &state.config.meeting_release,
+    }
 }
 
 // ============================================================================
@@ -383,14 +418,9 @@ pub async fn join_meeting(
             metrics::record_meeting_join("user", "error", Some("not_found"), duration);
         })?;
 
-    // Check meeting status (allowlist: only active/scheduled meetings can be joined)
-    if meeting.status != "active" && meeting.status != "scheduled" {
-        let duration = start.elapsed();
-        metrics::record_meeting_join("user", "error", Some("bad_status"), duration);
-        return Err(GcError::NotFound(
-            "Meeting not found or has ended".to_string(),
-        ));
-    }
+    // Meeting status is decided by the lifecycle service at admission
+    // (`MeetingStatus::admission`, the one decision table): `cancelled`, and
+    // `ended` for a non-member, get the generic 404 (`bad_status`).
 
     // Parse user ID and org ID from user claims
     let user_id = parse_user_id(&user_claims.sub).inspect_err(|_| {
@@ -435,21 +465,20 @@ pub async fn join_meeting(
         MeetingRole::Participant
     };
 
-    // Assign meeting to MC with MH selection (ADR-0010 Section 4a)
-    let assignment_with_mh = McAssignmentService::assign_meeting_with_mh(
-        &state.pool,
-        state.mc_client.clone(),
-        &meeting.meeting_id.to_string(),
-        &state.config.region,
-        &state.config.gc_id,
-        &state.config.mh_registry,
-        &state.config.mc_assignment,
-    )
-    .await
-    .inspect_err(|_| {
-        let duration = start.elapsed();
-        metrics::record_meeting_join("user", "error", Some("mc_assignment"), duration);
-    })?;
+    // Admit (status lifecycle; a same-org member may re-admit an ended
+    // meeting, cap-gated) and assign to MC with MH selection (ADR-0010 §4a).
+    let assignment_with_mh =
+        MeetingLifecycleService::admit_and_assign(&join_context(&state), &meeting, is_same_org)
+            .await
+            .inspect_err(|e| {
+                let duration = start.elapsed();
+                metrics::record_meeting_join(
+                    "user",
+                    "error",
+                    Some(join_failure_label(e)),
+                    duration,
+                );
+            })?;
 
     // Create AC client and request meeting token
     let ac_client = create_ac_client(&state).inspect_err(|_| {
@@ -585,14 +614,10 @@ pub async fn get_guest_token(
             metrics::record_meeting_join("guest", "error", Some("not_found"), duration);
         })?;
 
-    // Check meeting status (allowlist: only active/scheduled meetings can be joined)
-    if meeting.status != "active" && meeting.status != "scheduled" {
-        let duration = start.elapsed();
-        metrics::record_meeting_join("guest", "error", Some("bad_status"), duration);
-        return Err(GcError::NotFound(
-            "Meeting not found or has ended".to_string(),
-        ));
-    }
+    // Meeting status is decided by the lifecycle service at admission: a
+    // guest is never a same-org member, so `ended` and `cancelled` get the
+    // generic 404 (`bad_status`) and a guest can never re-admit an ended
+    // meeting against the org's cap (security CHANGE 1).
 
     // Check if guests are allowed
     if !meeting.allow_guests {
@@ -622,21 +647,20 @@ pub async fn get_guest_token(
         metrics::record_meeting_join("guest", "error", Some("internal"), duration);
     })?;
 
-    // Assign meeting to MC with MH selection (ADR-0010 Section 4a)
-    let assignment_with_mh = McAssignmentService::assign_meeting_with_mh(
-        &state.pool,
-        state.mc_client.clone(),
-        &meeting.meeting_id.to_string(),
-        &state.config.region,
-        &state.config.gc_id,
-        &state.config.mh_registry,
-        &state.config.mc_assignment,
-    )
-    .await
-    .inspect_err(|_| {
-        let duration = start.elapsed();
-        metrics::record_meeting_join("guest", "error", Some("mc_assignment"), duration);
-    })?;
+    // Admit (a guest is never a same-org member) and assign to MC with MH
+    // selection (ADR-0010 Section 4a).
+    let assignment_with_mh =
+        MeetingLifecycleService::admit_and_assign(&join_context(&state), &meeting, false)
+            .await
+            .inspect_err(|e| {
+                let duration = start.elapsed();
+                metrics::record_meeting_join(
+                    "guest",
+                    "error",
+                    Some(join_failure_label(e)),
+                    duration,
+                );
+            })?;
 
     // Create AC client and request guest token.
     //

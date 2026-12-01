@@ -78,7 +78,7 @@ All GC service metrics follow ADR-0011 naming conventions with the `gc_` prefix.
        gc-incident-response.md legend, and alerts.md GCMCAssignmentFailures response. -->
   - `rejection_reason`: Reason for rejection — emitted values: `at_capacity`, `draining`,
     `unhealthy`, `unspecified`, `no_mcs_available`, `invalid_request`, `commit_budget_exceeded`,
-    `none` (success path).
+    `meeting_closed`, `none` (success path).
     Also `rpc_failed (declared/unemitted — see note)`.
     - `invalid_request` — GC sent a malformed `AssignMeetingWithMh` (empty MH selection, or an
       MH with an empty `grpc_endpoint`). A GC-side contract violation surfaced by MC; recorded with
@@ -88,6 +88,10 @@ All GC service metrics follow ADR-0011 naming conventions with the `gc_` prefix.
       assignment row within `GC_ASSIGN_COMMIT_BUDGET_MS` (ADR-0010 §3), so no row was written and
       the accepting MC holds a fenced orphan. `status="error"`: a GC→database latency problem, not
       an MC one.
+    - `meeting_closed` — the last attempt's MC accepted, but the meeting was no longer `active`
+      when the assignment row came to commit (a notify or release sweep ended it under the join;
+      ADR-0010 §3 meeting release). No row is written and the accepting MC holds a fenced orphan;
+      the join re-runs admission once. `status="error"`. Occasional is ordinary concurrency.
 
   > **Note**: `rpc_failed` is **declared but not currently emitted**. An all-RPC-failed assignment
   > exhaustion surfaces as `no_mcs_available` (the `Err` branch at `mc_assignment.rs` sets no
@@ -95,7 +99,7 @@ All GC service metrics follow ADR-0011 naming conventions with the `gc_` prefix.
   > `rpc_failed` — the runbook Scenario D and the two tests (`metrics.rs`,
   > `mc_assignment_metrics_integration.rs`) — with emission is tracked in `docs/TODO.md`
   > §Observability Debt (the `declared/unemitted` tag is provisional pending that reconciliation).
-- **Cardinality**: Low (~18 combinations)
+- **Cardinality**: Low (~19 combinations)
 - **Usage**: Track assignment success rate and failure patterns. `status="success"` fires on
   BOTH paths — a new assignment and the reuse of an existing live one (R-6; its MC still
   heartbeats, whatever its `health_status`) — so it counts
@@ -188,6 +192,10 @@ All GC service metrics follow ADR-0011 naming conventions with the `gc_` prefix.
   Validation failures (`INVALID_ARGUMENT`) and DB errors are in none of these (DB errors:
   `gc_db_queries_total{operation="end_assignment",status="error"}`). Both non-`ended` outcomes
   answer MC with `NOT_CURRENT`, a success: MC stops retrying.
+  `outcome="ended"` ends an ASSIGNMENT row; it releases the MEETING only when that was the
+  meeting's last live row in any region, so `gc_meeting_releases_total{path="notify"}` <=
+  `gc_meeting_end_notifications_total{outcome="ended"}`. The gap is meetings still live in another
+  region. It is not a defect.
 - **Cardinality**: 3 series. Zero-initialized.
 - **Semantics**: before the fence, every `fenced` increase here would have been a live meeting's
   row ended under it (a split meeting). Occasional `fenced` is expected at ordinary concurrency
@@ -211,9 +219,12 @@ All GC service metrics follow ADR-0011 naming conventions with the `gc_` prefix.
 - **Description**: Total database queries executed
 - **Labels**:
   - `operation`: Query operation — a CLOSED set of literals passed at the `record_db_query` call sites (the
-    26 in `GC_DB_QUERY_OPERATIONS`, `observability/metrics.rs`); never a runtime string.
+    30 in `GC_DB_QUERY_OPERATIONS`, `observability/metrics.rs`); never a runtime string. Meeting lifecycle
+    (ADR-0010 §3 meeting release): `admit_meeting`, `readmit_meeting`, `get_meeting_status`,
+    `sweep_orphaned_meetings`, `sweep_unstarted_meetings` (`activate_meeting` was removed; admission
+    replaces it).
   - `status`: Query outcome (`success`, `error`) — the binary `if is_ok()` result.
-- **Cardinality**: `operation × {success, error}` = 52 series. Every pair is real (each operation can succeed
+- **Cardinality**: `operation × {success, error}` = 60 series. Every pair is real (each operation can succeed
   or fail), so this is a full enumeration, not a sparse pair-set; a domain check may treat it as the product
   of the two closed lists. Zero-initialized (present-at-zero) — the rare error series (e.g. a failing
   `atomic_assign`) are low-volume and were previously masked. `GC_DB_QUERY_OPERATIONS` is the source of truth.
@@ -223,6 +234,10 @@ All GC service metrics follow ADR-0011 naming conventions with the `gc_` prefix.
   database failure OR a registry-invariant breach observed under the lock (short supersede DELETE, upsert not
   affecting one row: a GC bug). This is the ONLY signal for a registration that failed internally (it records
   no `gc_mh_registrations_total` outcome); the GC error log line distinguishes the two causes.
+- **`create_meeting` / `readmit_meeting` / `end_assignment` / `sweep_*_meetings`**: each sample covers its
+  whole meeting-lifecycle transaction (org-row lock where cap-gated, then the statement). `error` includes
+  a lock wait past `GC_MEETING_LOCK_TIMEOUT_MS` or a deadlock, which the HTTP paths surface as the
+  retryable 503 `RETRY_LATER` (`error_type="lock_contention"`).
 - **`get_active_assignment_region`** (story 4 GC-3): the `AcquireMediaHandler` ownership check. `error` also
   covers a controller found active in more than one region for one meeting (a broken invariant; GC error log).
 - **Usage**: Track database query rates and failures by operation
@@ -327,8 +342,14 @@ All GC service metrics follow ADR-0011 naming conventions with the `gc_` prefix.
 - **Type**: Counter
 - **Description**: Meeting creation failures by error type
 - **Labels**:
-  - `error_type`: Type of failure. Nine values:
+  - `error_type`: Type of failure. Ten values:
     - `bad_request`, `unauthorized`, `internal`, `db_error`, `code_collision`
+      (`bad_request` also covers a `scheduled_start_time` outside
+      `[now - GC_MEETING_UNSTARTED_EXPIRY_SECONDS, now + GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS]`)
+    - `lock_contention` — the org-row lock wait exceeded `GC_MEETING_LOCK_TIMEOUT_MS` (or a
+      deadlock): retryable `503 RETRY_LATER`, never a refusal. A sustained rate means create /
+      re-admission is contending on some org's row lock (an org at or near its cap under
+      concurrent load). The metric carries no org label by design.
     - `forbidden` — **role denial only**. Before story R-6 (2026-08-14) this
       value also carried organization-cap exhaustion; it no longer does.
     - `org_limit` — the organization is at `max_concurrent_meetings`. A routine
@@ -337,9 +358,9 @@ All GC service metrics follow ADR-0011 naming conventions with the `gc_` prefix.
       (`403 ORGANIZATION_INACTIVE`). Expected to read a permanent zero (present-at-zero); see below.
     - `org_not_provisioned` — a valid token names an organization with no row
       (`500 ORGANIZATION_NOT_PROVISIONED`). Expected to read a permanent zero (present-at-zero); see below.
-- **Cardinality**: Low (9 error types — note ADR-0011 bounds `error_type` at ~10,
-  so this metric is near its budget; adding a tenth value warrants a look at
-  whether the axis is still bounded by error *variants* rather than by causes.)
+- **Cardinality**: Low (10 error types — ADR-0011 bounds `error_type` at ~10, so this
+  metric is AT its budget; an eleventh value warrants a look at whether the axis is
+  still bounded by error *variants* rather than by causes.)
 - **Alert**: `GCMeetingCreationOrgStateInvalid` (org_inactive / org_not_provisioned).
   A high `org_limit` rate indicates genuine capacity pressure, not a fault, and is
   deliberately excluded from that rule.
@@ -421,15 +442,23 @@ All GC service metrics follow ADR-0011 naming conventions with the `gc_` prefix.
   - `participant`: `user` or `guest`. ADR-0032 Step 5.
   - `error_type`: Type of failure (bounded set):
     - `not_found` — meeting doesn't exist (both)
-    - `bad_status` — meeting cancelled/ended (both)
+    - `bad_status` — meeting `cancelled` (both), or `ended` joined by a guest or an external
+      user (only a same-org member may re-admit an ended meeting); also a meeting closed under
+      the join twice (both)
+    - `org_limit` / `org_inactive` / `org_not_provisioned` — a same-org member's re-admission of
+      an `ended` meeting was refused by the org cap gate (`user` only; labels from
+      `MeetingRefusal::metric_label()`, same values as `gc_meeting_creation_failures_total`)
+    - `lock_contention` — org/meeting row lock wait past `GC_MEETING_LOCK_TIMEOUT_MS` or a
+      deadlock: retryable `503 RETRY_LATER` (both)
     - `forbidden` — cross-org denied (`user` only) or `allow_guests=false` is reported as `guests_disabled` (`guest` only — distinct value)
     - `unauthorized` — JWT parse fails (`user` only — guest path is public)
     - `guests_disabled` — `meeting.allow_guests=false` (`guest` only). ADR-0032 Step 5.
     - `bad_request` — body validation fails (`guest` only — user path has no body)
-    - `mc_assignment` — MC assignment service failed (both)
+    - `mc_assignment` — the MC assignment itself failed: no MC/MH available, or every MC rejected (both). Admission (meeting status) failures are never reported here
     - `ac_request` — AC token request failed (both)
-    - `internal` — RNG/AC client construction failure (both)
-- **Cardinality**: Low (~2 participants × ~9 error types ≈ 18 series; bounded under ADR-0011 cap-10-per-label)
+    - `internal` — RNG/AC client construction failure, or a database/internal error during admission or assignment (both)
+- **Cardinality**: Low (2 participants × 10 error types + 3 user-only re-admission refusals = 23 series;
+  `error_type` is at the ADR-0011 cap-10-per-label budget per participant)
 - **Alert**: High rate may indicate MC capacity issues or AC connectivity problems; `participant=guest, error_type=guests_disabled` spikes mean meeting hosts are receiving guest-join attempts on guest-disabled meetings
 - **Usage**: Diagnose meeting join failures, distinguishing user vs guest paths for triage
 - **Dashboard**: "Meeting Join Failures by Type" panel in `gc-overview.json`
@@ -437,6 +466,128 @@ All GC service metrics follow ADR-0011 naming conventions with the `gc_` prefix.
   ```promql
   sum(rate(gc_meeting_join_failures_total[5m])) by (participant, error_type)
   ```
+
+---
+
+## Meeting Release Metrics (ADR-0010 §3 meeting status lifecycle)
+
+The org's `max_concurrent_meetings` cap counts meetings in `scheduled|active`. Every counted
+meeting reaches `ended|cancelled` within a stated, config-driven bound, on three paths (the
+`path` label):
+
+- **`notify`** (path 1): MC's fenced `NotifyMeetingEnded` ended the meeting's last live assignment.
+  This happens on the notify.
+- **`orphaned`** (path 2): an `active` meeting with no live-MC assignment (a dead MC, or an
+  admission whose MC assignment failed). Bound: <= grace + interval after the later of the MC's
+  last heartbeat and the meeting's last write (admission, assignment, or host settings PATCH).
+- **`unstarted_expired`** (path 3): a `scheduled` meeting never activated. Bound: <= expiry +
+  interval after `LEAST(COALESCE(scheduled_start_time, created_at), created_at + horizon)`.
+
+Paths 2 and 3 are steps of the cleanup task, so their bounds hold only while that task runs. See
+`gc_cleanup_step_last_success_timestamp_seconds` and the `GCCleanupStepStalled` alert.
+
+### `gc_meeting_releases_total`
+- **Type**: Counter
+- **Description**: Meetings released from the cap-counted set, by path. Increments by the number
+  of rows transitioned (a sweep batch is one increment). Recorded by
+  `services/mc_assignment.rs` (notify) and `tasks/meeting_release.rs` (sweeps).
+- **Labels**:
+  - `path`: `notify` | `orphaned` | `unstarted_expired` (`MeetingReleasePath::label()`, the same
+    vocabulary as the `path` field of the `gc.meeting.lifecycle` "Meeting released" log line).
+- **Cardinality**: 3 series. Zero-initialized.
+- **Semantics**: `path="notify"` <= `gc_meeting_end_notifications_total{outcome="ended"}`. A notify that
+  ends one region's row of a meeting still live in another region ends an assignment but releases
+  no meeting. A rising `orphaned` share means MCs are dying with meetings, or joins are failing
+  after admission. A rising `unstarted_expired` share means meetings are being created and never
+  joined (the cap-exhaustion abuse signal). Expect a one-time burst after the first deploy of this
+  change (legacy rows).
+- **Example**:
+  ```promql
+  sum by(path) (increase(gc_meeting_releases_total[$__rate_interval]))
+  ```
+
+### `gc_meeting_readmissions_total`
+- **Type**: Counter
+- **Description**: A same-org member's join of an `ended` meeting: `ended -> active`, a new
+  incarnation counted against the cap again (gated by the org lock and cap, like create).
+  Releases alone cannot explain cap occupancy. Re-admissions add back to it.
+- **Labels**:
+  - `outcome`: `admitted` (the cap had room) | `refused` (cap exhausted, org inactive or not
+    provisioned; the join failure carries the cause in `gc_meeting_join_failures_total{error_type}`).
+- **Cardinality**: 2 series. Zero-initialized.
+- **Example**:
+  ```promql
+  sum by(outcome) (increase(gc_meeting_readmissions_total[$__rate_interval]))
+  ```
+
+### `gc_cleanup_step_errors_total`
+- **Expected-empty**: yes — every series is a failed cleanup step
+- **Type**: Counter
+- **Description**: Failed iterations of one cleanup-task step. The step logs the failure
+  (`gc.task.assignment_cleanup`, field `step`) and the task continues with the next step. The
+  first two steps already existed and are now instrumented too.
+- **Labels**:
+  - `step`: `assignment_backstop` (`end_stale_assignments`) | `assignment_retention`
+    (`cleanup_old_assignments`) | `meeting_orphaned` (path 2) | `meeting_unstarted` (path 3)
+    (`CleanupStep::label()`).
+- **Cardinality**: 4 series. Zero-initialized.
+- **Example**:
+  ```promql
+  sum by(step) (increase(gc_cleanup_step_errors_total[1h]))
+  ```
+
+### `gc_cleanup_step_last_success_timestamp_seconds`
+- **Type**: Gauge (state)
+- **Description**: Unix time of the step's last successful run on this replica, **or the task's
+  start time if it has not succeeded yet**. Every step is seeded to the task start when the task
+  starts, never 0 and never unset. That way a healthy start never alerts, and a step that never
+  succeeds still alerts after 3 intervals. Every GC replica runs the task, so the series is per
+  instance.
+- **Labels**:
+  - `step`: as `gc_cleanup_step_errors_total`.
+- **Cardinality**: 4 per instance.
+- **Alert**: `GCCleanupStepStalled` (warning): `time() - x > 3 * gc_cleanup_interval_seconds` for 10m.
+- **Example**:
+  ```promql
+  max by(instance, step) (time() - gc_cleanup_step_last_success_timestamp_seconds)
+  ```
+
+### `gc_cleanup_interval_seconds`
+- **Type**: Gauge (config; set once at startup)
+- **Description**: `GC_CLEANUP_INTERVAL_SECONDS`, the tick of the cleanup task (all four steps).
+  It is the `interval` term of the path-2 and path-3 bounds and the unit of the stalled-step alert.
+- **Labels**: none. **Cardinality**: 1 per instance.
+- **Example**: `max(gc_cleanup_interval_seconds)`
+
+### `gc_meeting_orphan_grace_seconds`
+- **Type**: Gauge (config; set once at startup)
+- **Description**: `GC_MEETING_ORPHAN_GRACE_SECONDS`, the path-2 grace (>= `MC_STALENESS_THRESHOLD_SECONDS`,
+  validated at startup, so staleness is not a separate term of the bound).
+- **Labels**: none. **Cardinality**: 1 per instance.
+- **Example**: `max(gc_meeting_orphan_grace_seconds)`
+
+### `gc_meeting_unstarted_expiry_seconds`
+- **Type**: Gauge (config; set once at startup)
+- **Description**: `GC_MEETING_UNSTARTED_EXPIRY_SECONDS`, the path-3 expiry. It is also the earliest
+  `scheduled_start_time` create accepts (now - expiry).
+- **Labels**: none. **Cardinality**: 1 per instance.
+- **Example**: `max(gc_meeting_unstarted_expiry_seconds)`
+
+### `gc_meeting_max_schedule_ahead_seconds`
+- **Type**: Gauge (config; set once at startup)
+- **Description**: `GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS`, the scheduling horizon. Create rejects a
+  later `scheduled_start_time`, and the path-3 sweep clamps every row to `created_at + horizon`.
+  Worst-case cap hold for a never-joined meeting = horizon + expiry + interval.
+- **Labels**: none. **Cardinality**: 1 per instance.
+- **Example**: `max(gc_meeting_max_schedule_ahead_seconds)`
+
+### `gc_meeting_lock_timeout_ms`
+- **Type**: Gauge (config; set once at startup)
+- **Description**: `GC_MEETING_LOCK_TIMEOUT_MS`, the `lock_timeout` of the meeting-lifecycle
+  transactions (create, re-admission, meeting end, sweep). A timeout surfaces as
+  `error_type="lock_contention"` (503 `RETRY_LATER`).
+- **Labels**: none. **Cardinality**: 1 per instance.
+- **Example**: `max(gc_meeting_lock_timeout_ms)`
 
 ---
 

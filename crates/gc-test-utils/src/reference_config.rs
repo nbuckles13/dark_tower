@@ -7,7 +7,7 @@
 //! ABOUT freshness or config validation set their own values.
 
 pub use gc_service::config::MH_REGISTRY_KEYS;
-use gc_service::config::{McAssignmentConfig, MhRegistryConfig};
+use gc_service::config::{McAssignmentConfig, MeetingReleaseConfig, MhRegistryConfig};
 use std::collections::HashMap;
 
 /// The shipped GC ConfigMap source, compiled in.
@@ -104,6 +104,20 @@ pub fn reference_mh_registry() -> MhRegistryConfig {
 pub fn reference_mc_assignment() -> McAssignmentConfig {
     McAssignmentConfig::from_vars(&reference_config_vars())
         .unwrap_or_else(|e| panic!("shipped MC assignment config is invalid: {e}"))
+}
+
+/// The shipped meeting-release bounds (`GC_MEETING_*`), parsed by GC's own
+/// parser against the shipped MC staleness. Tests ABOUT a bound override one
+/// field: `MeetingReleaseConfig { orphan_grace: X, ..reference_meeting_release() }`.
+///
+/// # Panics
+///
+/// If the shipped values are invalid.
+#[must_use]
+pub fn reference_meeting_release() -> MeetingReleaseConfig {
+    let vars = reference_config_vars();
+    MeetingReleaseConfig::from_vars(&vars, reference_mc_assignment().mc_staleness())
+        .unwrap_or_else(|e| panic!("shipped meeting-release config is invalid: {e}"))
 }
 
 #[cfg(test)]
