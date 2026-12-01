@@ -28,7 +28,7 @@
 
 use crate::config::{McAssignmentConfig, MhRegistryConfig};
 use crate::errors::GcError;
-use crate::observability::metrics;
+use crate::observability::metrics::{self, MeetingReleasePath};
 use crate::repositories::{
     AssignmentId, AtomicAssignOutcome, EndAssignmentOutcome, McAssignment,
     MeetingAssignmentsRepository,
@@ -130,6 +130,11 @@ impl McAssignmentService {
     /// * `region` - Region the notify names
     /// * `controller_id` - The notifying MC (self-asserted; a narrowing match)
     /// * `assignment_id` - The incarnation MC is ending
+    /// * `lock_timeout` - `GC_MEETING_LOCK_TIMEOUT_MS`
+    ///
+    /// When the ended row was the meeting's last live row in any region, the
+    /// same transaction also released the meeting (`active -> ended`, path 1
+    /// of ADR-0010 §3's meeting release); that is reported here.
     #[instrument(skip_all, fields(meeting_id = %meeting_id, region = %region))]
     pub async fn end_assignment(
         pool: &PgPool,
@@ -137,15 +142,18 @@ impl McAssignmentService {
         region: &str,
         controller_id: &str,
         assignment_id: AssignmentId,
+        lock_timeout: Duration,
     ) -> Result<EndAssignmentOutcome, GcError> {
-        let outcome = MeetingAssignmentsRepository::end_assignment(
+        let ended = MeetingAssignmentsRepository::end_assignment(
             pool,
             meeting_id,
             region,
             controller_id,
             assignment_id,
+            lock_timeout,
         )
         .await?;
+        let outcome = ended.outcome;
 
         if outcome == EndAssignmentOutcome::Ended {
             tracing::info!(
@@ -156,6 +164,14 @@ impl McAssignmentService {
                 assignment_id = %assignment_id,
                 "Ended meeting assignment(s)"
             );
+        }
+
+        if ended.meeting_released {
+            crate::services::meeting_lifecycle::report_released(
+                meeting_id,
+                MeetingReleasePath::Notify,
+            );
+            metrics::record_meeting_releases(MeetingReleasePath::Notify, 1);
         }
 
         Ok(outcome)
@@ -428,6 +444,28 @@ impl McAssignmentService {
 
                     let assignment = match outcome {
                         AtomicAssignOutcome::Assigned { assignment, .. } => assignment,
+                        AtomicAssignOutcome::MeetingClosed => {
+                            // The meeting was ended or cancelled under this
+                            // join (a notify or sweep won its meetings-row
+                            // lock): no row written, so no MC can make it
+                            // count again. The accepting MC holds a fenced
+                            // orphan (like a budget miss). Not retried on
+                            // another MC: the meeting, not the MC, refused.
+                            // The join service re-runs admission once.
+                            tracing::info!(
+                                target: "gc.service.assignment",
+                                meeting_id = %meeting_id,
+                                mc_id = %mc_id,
+                                assignment_id = %assignment_id,
+                                "Assignment not written: meeting no longer active (the accepting MC holds a fenced orphan)"
+                            );
+                            metrics::record_mc_assignment(
+                                "error",
+                                Some(GcError::MeetingClosed.error_type_label()),
+                                start.elapsed(),
+                            );
+                            return Err(GcError::MeetingClosed);
+                        }
                         AtomicAssignOutcome::BudgetExceeded => {
                             // No row written; the accepting MC holds a fenced
                             // orphan that ends at its join window. Try the next

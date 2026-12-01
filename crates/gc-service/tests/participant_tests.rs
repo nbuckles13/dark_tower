@@ -9,7 +9,7 @@
 //! - Capacity check against max_participants
 //! - Guest participant support (NULL user_id)
 //!
-//! Tests the MeetingsRepository::activate_meeting functionality including:
+//! Tests the MeetingsRepository::admit_meeting functionality including:
 //! - Scheduled → active transition with actual_start_time
 //! - Idempotent no-op when already active
 //! - No-op for ended and cancelled meetings
@@ -499,16 +499,12 @@ async fn test_activate_meeting_scheduled_to_active(pool: PgPool) -> Result<(), a
     let (_org_id, _user_id, meeting_id) =
         create_test_fixtures_with_status(&pool, "scheduled").await;
 
-    // Activate the meeting
-    let result = MeetingsRepository::activate_meeting(&pool, meeting_id).await?;
+    // Admit (activate) the meeting
+    let admitted = MeetingsRepository::admit_meeting(&pool, meeting_id).await?;
     assert!(
-        result.is_some(),
-        "Should return Some when transitioning from scheduled to active"
+        admitted,
+        "Should return true when transitioning from scheduled to active"
     );
-
-    let (returned_meeting_id, returned_org_id) = result.unwrap();
-    assert_eq!(returned_meeting_id, meeting_id);
-    assert_eq!(returned_org_id, _org_id);
 
     // Verify the meeting is now active with actual_start_time set
     let row: (String, Option<chrono::DateTime<chrono::Utc>>) =
@@ -531,16 +527,31 @@ async fn test_activate_meeting_already_active_noop(pool: PgPool) -> Result<(), a
     let (_org_id, _user_id, meeting_id) =
         create_test_fixtures_with_status(&pool, "scheduled").await;
 
-    // First activation succeeds
-    let result = MeetingsRepository::activate_meeting(&pool, meeting_id).await?;
-    assert!(result.is_some(), "First activation should succeed");
-
-    // Second activation is a no-op (meeting is now 'active', not 'scheduled')
-    let result = MeetingsRepository::activate_meeting(&pool, meeting_id).await?;
+    // First admission activates
     assert!(
-        result.is_none(),
-        "Second activation should be a no-op (already active)"
+        MeetingsRepository::admit_meeting(&pool, meeting_id).await?,
+        "First admission should activate"
     );
+    let (first_start,): (Option<chrono::DateTime<chrono::Utc>>,) =
+        sqlx::query_as("SELECT actual_start_time FROM meetings WHERE meeting_id = $1")
+            .bind(meeting_id)
+            .fetch_one(&pool)
+            .await?;
+
+    // A second admission of an active meeting succeeds (a re-join is
+    // admitted) and keeps the FIRST start time (COALESCE).
+    assert!(
+        MeetingsRepository::admit_meeting(&pool, meeting_id).await?,
+        "Admitting an already-active meeting should succeed"
+    );
+    let (status, second_start): (String, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as("SELECT status, actual_start_time FROM meetings WHERE meeting_id = $1")
+            .bind(meeting_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(status, "active");
+    assert!(first_start.is_some());
+    assert_eq!(second_start, first_start, "actual_start_time is set once");
 
     Ok(())
 }
@@ -557,8 +568,8 @@ async fn test_activate_meeting_ended_noop(pool: PgPool) -> Result<(), anyhow::Er
         .await?;
 
     // Activation should be a no-op
-    let result = MeetingsRepository::activate_meeting(&pool, meeting_id).await?;
-    assert!(result.is_none(), "Should not activate an ended meeting");
+    let admitted = MeetingsRepository::admit_meeting(&pool, meeting_id).await?;
+    assert!(!admitted, "Should not activate an ended meeting");
 
     // Verify status unchanged
     let (status,): (String,) = sqlx::query_as("SELECT status FROM meetings WHERE meeting_id = $1")
@@ -582,8 +593,8 @@ async fn test_activate_meeting_cancelled_noop(pool: PgPool) -> Result<(), anyhow
         .await?;
 
     // Activation should be a no-op
-    let result = MeetingsRepository::activate_meeting(&pool, meeting_id).await?;
-    assert!(result.is_none(), "Should not activate a cancelled meeting");
+    let admitted = MeetingsRepository::admit_meeting(&pool, meeting_id).await?;
+    assert!(!admitted, "Should not activate a cancelled meeting");
 
     // Verify status unchanged
     let (status,): (String,) = sqlx::query_as("SELECT status FROM meetings WHERE meeting_id = $1")
@@ -600,8 +611,7 @@ async fn test_activate_meeting_audit_log(pool: PgPool) -> Result<(), anyhow::Err
     let (org_id, user_id, meeting_id) = create_test_fixtures_with_status(&pool, "scheduled").await;
 
     // Activate the meeting
-    let result = MeetingsRepository::activate_meeting(&pool, meeting_id).await?;
-    assert!(result.is_some());
+    assert!(MeetingsRepository::admit_meeting(&pool, meeting_id).await?);
 
     // Log the audit event (fire-and-forget in production, but we verify here)
     MeetingsRepository::log_audit_event(

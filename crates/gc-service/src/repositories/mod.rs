@@ -16,7 +16,7 @@ pub use media_handlers::{
     NewMhRegistration, LOAD_BALANCING_CANDIDATE_COUNT, MH_REGISTRY_LOCK_KEY,
 };
 pub use meeting_assignments::{
-    AssignmentId, AtomicAssignOutcome, EndAssignmentOutcome, McAssignment,
+    AssignmentId, AtomicAssignOutcome, EndAssignment, EndAssignmentOutcome, McAssignment,
     MeetingAssignmentsRepository,
 };
 // McCandidate and MeetingAssignment are used in tests

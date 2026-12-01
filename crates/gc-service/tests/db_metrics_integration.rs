@@ -19,7 +19,7 @@
 //! | `remove_participant`        | wrapper-Cat-C (orphan recording site) | `record_db_query` direct call |
 //! | `create_meeting`            | driven error | unique-collision: insert duplicate meeting_code |
 //! | `log_audit_event`           | driven error | FK violation: insert against non-existent org_id |
-//! | `activate_meeting`          | wrapper-Cat-C error (no business-error branch) | UPDATE no-match returns Ok(None) |
+//! | `admit_meeting`             | wrapper-Cat-C error (no business-error branch) | UPDATE no-match returns Ok(false) |
 //! | `register_mh_txn`           | wrapper-Cat-C error (rule rejects are `success`, not a DB error) | one advisory-locked transaction; reject arms commit nothing and record success |
 //! | `update_load_report`        | wrapper-Cat-C error (no business-error branch) | UPDATE no-match returns Ok(rows_affected=0) |
 //! | `mark_stale_mh_unhealthy`   | wrapper-Cat-C error (no business-error branch) | UPDATE no-match returns Ok(rows_affected=0) |
@@ -27,7 +27,7 @@
 //! | `count_available_mh`        | wrapper-Cat-C error (no business-error branch) | aggregate over empty table returns Ok([]) |
 //!
 //! Two wrapper-Cat-C variants in this file:
-//!   1. **No-business-error-branch** (4 ops: `activate_meeting`, `register_mh_txn`,
+//!   1. **No-business-error-branch** (4 ops: `admit_meeting`, `register_mh_txn`,
 //!      `update_load_report`, `mark_stale_mh_unhealthy`): error path only
 //!      reachable via `?`-propagated sqlx errors against in-process Postgres;
 //!      not drivable without a fault-injection harness. Standard canonical
@@ -141,6 +141,7 @@ async fn db_query_create_meeting_success_emits_operation_create_meeting(pool: Pg
         false,
         true,
         None,
+        std::time::Duration::from_millis(2000),
     )
     .await
     .unwrap();
@@ -180,10 +181,10 @@ async fn db_query_log_audit_event_success_emits_operation_log_audit_event(pool: 
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn db_query_activate_meeting_success_emits_operation_activate_meeting(pool: PgPool) {
+async fn db_query_admit_meeting_success_emits_operation_admit_meeting(pool: PgPool) {
     let org_id = insert_test_org(&pool).await;
     let user_id = insert_test_user(&pool, org_id).await;
-    // Insert a `scheduled` meeting so activate_meeting performs the transition.
+    // Insert a `scheduled` meeting so admit_meeting performs the transition.
     let meeting_id = Uuid::new_v4();
     sqlx::query(
         r#"
@@ -200,19 +201,19 @@ async fn db_query_activate_meeting_success_emits_operation_activate_meeting(pool
     .unwrap();
 
     let snap = MetricAssertion::snapshot();
-    let _ = MeetingsRepository::activate_meeting(&pool, meeting_id)
+    let _ = MeetingsRepository::admit_meeting(&pool, meeting_id)
         .await
         .unwrap();
 
     snap.histogram("gc_db_query_duration_seconds")
-        .with_labels(&[("operation", "activate_meeting")])
+        .with_labels(&[("operation", "admit_meeting")])
         .assert_observation_count_at_least(1);
     snap.counter("gc_db_queries_total")
-        .with_labels(&[("operation", "activate_meeting"), ("status", "success")])
+        .with_labels(&[("operation", "admit_meeting"), ("status", "success")])
         .assert_delta(1);
     // Adjacency: error sibling silent on this drive.
     snap.counter("gc_db_queries_total")
-        .with_labels(&[("operation", "activate_meeting"), ("status", "error")])
+        .with_labels(&[("operation", "admit_meeting"), ("status", "error")])
         .assert_delta(0);
 }
 
@@ -435,6 +436,7 @@ async fn db_query_create_meeting_unique_collision_emits_status_error(pool: PgPoo
         false,
         true,
         None,
+        std::time::Duration::from_millis(2000),
     )
     .await
     .unwrap();
@@ -456,6 +458,7 @@ async fn db_query_create_meeting_unique_collision_emits_status_error(pool: PgPoo
         false,
         true,
         None,
+        std::time::Duration::from_millis(2000),
     )
     .await;
 
@@ -551,11 +554,11 @@ fn db_query_remove_participant_error_wrapper_cat_c() {
 // real fault — that requires the fault-injection harness in TODO §Observability
 // Debt.
 #[test]
-fn db_query_activate_meeting_error_wrapper_cat_c() {
+fn db_query_admit_meeting_error_wrapper_cat_c() {
     let snap = MetricAssertion::snapshot();
-    record_db_query("activate_meeting", "error", Duration::from_millis(7));
+    record_db_query("admit_meeting", "error", Duration::from_millis(7));
     snap.counter("gc_db_queries_total")
-        .with_labels(&[("operation", "activate_meeting"), ("status", "error")])
+        .with_labels(&[("operation", "admit_meeting"), ("status", "error")])
         .assert_delta(1);
 }
 

@@ -26,6 +26,33 @@ fn mc_cfg() -> McAssignmentConfig {
     gc_test_utils::reference_mc_assignment()
 }
 
+/// The deterministic UUID meeting id for a readable test name (meetings are
+/// UUID-keyed; `atomic_assign` requires an `active` meetings row).
+fn mid(name: &str) -> String {
+    gc_test_utils::test_meeting_id(name)
+}
+
+/// The fenced end (`NotifyMeetingEnded`'s repository call) with the shipped
+/// lock timeout; returns the assignment outcome only.
+async fn end_assignment(
+    pool: &PgPool,
+    meeting_id: &str,
+    region: &str,
+    controller_id: &str,
+    assignment_id: AssignmentId,
+) -> Result<EndAssignmentOutcome, gc_service::errors::GcError> {
+    MeetingAssignmentsRepository::end_assignment(
+        pool,
+        meeting_id,
+        region,
+        controller_id,
+        assignment_id,
+        Duration::from_millis(2000),
+    )
+    .await
+    .map(|e| e.outcome)
+}
+
 /// A deadline comfortably in the future (the budget is not under test).
 fn far_deadline() -> Instant {
     Instant::now() + Duration::from_secs(5)
@@ -41,6 +68,7 @@ async fn assign(
     gc_id: &str,
 ) -> Result<(McAssignment, bool, AssignmentId), anyhow::Error> {
     let id = AssignmentId::new_v4();
+    gc_test_utils::ensure_active_meeting(pool, meeting_id).await;
     match MeetingAssignmentsRepository::atomic_assign(
         pool,
         meeting_id,
@@ -59,6 +87,9 @@ async fn assign(
         } => Ok((assignment, written, id)),
         AtomicAssignOutcome::BudgetExceeded => {
             anyhow::bail!("unexpected BudgetExceeded with a 5 s deadline")
+        }
+        AtomicAssignOutcome::MeetingClosed => {
+            anyhow::bail!("unexpected MeetingClosed for a seeded active meeting")
         }
     }
 }
@@ -186,7 +217,7 @@ async fn register_healthy_mhs_for_region(pool: &PgPool, region: &str) -> Result<
 async fn test_get_live_assignment_none_when_empty(pool: PgPool) -> Result<(), anyhow::Error> {
     let result = MeetingAssignmentsRepository::get_live_assignment(
         &pool,
-        "meeting-1",
+        &mid("meeting-1"),
         "us-east-1",
         STALENESS,
     )
@@ -308,8 +339,14 @@ async fn test_atomic_assign_creates_assignment(pool: PgPool) -> Result<(), anyho
         load_ratio: 0.1,
     };
 
-    let (assignment, written, id) =
-        assign(&pool, "meeting-123", "us-east-1", &candidate, "gc-test-001").await?;
+    let (assignment, written, id) = assign(
+        &pool,
+        &mid("meeting-123"),
+        "us-east-1",
+        &candidate,
+        "gc-test-001",
+    )
+    .await?;
 
     assert!(written);
     assert_eq!(assignment.mc_id, "mc-1");
@@ -319,7 +356,7 @@ async fn test_atomic_assign_creates_assignment(pool: PgPool) -> Result<(), anyho
         Some("https://mc-1.example.com:443".to_string())
     );
     assert_eq!(
-        row_fence(&pool, "meeting-123", "us-east-1").await?,
+        row_fence(&pool, &mid("meeting-123"), "us-east-1").await?,
         ("mc-1".to_string(), id.as_uuid()),
         "the row carries the id the MC accepted"
     );
@@ -336,7 +373,7 @@ async fn test_atomic_assign_lost_race_keeps_the_winners_row_and_id(
 
     let (first, _, first_id) = assign(
         &pool,
-        "meeting-123",
+        &mid("meeting-123"),
         "us-east-1",
         &candidate("mc-1"),
         "gc-1",
@@ -346,7 +383,7 @@ async fn test_atomic_assign_lost_race_keeps_the_winners_row_and_id(
 
     let (second, written, _) = assign(
         &pool,
-        "meeting-123",
+        &mid("meeting-123"),
         "us-east-1",
         &candidate("mc-2"),
         "gc-2",
@@ -356,7 +393,7 @@ async fn test_atomic_assign_lost_race_keeps_the_winners_row_and_id(
     assert!(!written, "the loser writes nothing");
     assert_eq!(second.mc_id, "mc-1", "Should return existing assignment");
     assert_eq!(
-        row_fence(&pool, "meeting-123", "us-east-1").await?,
+        row_fence(&pool, &mid("meeting-123"), "us-east-1").await?,
         ("mc-1".to_string(), first_id.as_uuid()),
         "the winner's incarnation id is untouched"
     );
@@ -372,7 +409,7 @@ async fn test_end_assignment_by_region(pool: PgPool) -> Result<(), anyhow::Error
 
     let (_, _, us_id) = assign(
         &pool,
-        "meeting-123",
+        &mid("meeting-123"),
         "us-east-1",
         &candidate("mc-1"),
         "gc-1",
@@ -380,26 +417,19 @@ async fn test_end_assignment_by_region(pool: PgPool) -> Result<(), anyhow::Error
     .await?;
     assign(
         &pool,
-        "meeting-123",
+        &mid("meeting-123"),
         "eu-west-1",
         &candidate("mc-2"),
         "gc-1",
     )
     .await?;
 
-    let outcome = MeetingAssignmentsRepository::end_assignment(
-        &pool,
-        "meeting-123",
-        "us-east-1",
-        "mc-1",
-        us_id,
-    )
-    .await?;
+    let outcome = end_assignment(&pool, &mid("meeting-123"), "us-east-1", "mc-1", us_id).await?;
     assert_eq!(outcome, EndAssignmentOutcome::Ended);
 
     assert!(MeetingAssignmentsRepository::get_live_assignment(
         &pool,
-        "meeting-123",
+        &mid("meeting-123"),
         "us-east-1",
         STALENESS
     )
@@ -407,7 +437,7 @@ async fn test_end_assignment_by_region(pool: PgPool) -> Result<(), anyhow::Error
     .is_none());
     assert!(MeetingAssignmentsRepository::get_live_assignment(
         &pool,
-        "meeting-123",
+        &mid("meeting-123"),
         "eu-west-1",
         STALENESS
     )
@@ -426,36 +456,39 @@ async fn test_end_assignment_is_fenced_by_controller_and_assignment_id(
 ) -> Result<(), anyhow::Error> {
     register_healthy_mc(&pool, "mc-1", "us-east-1", 10, 100).await?;
     register_healthy_mc(&pool, "mc-2", "us-east-1", 10, 100).await?;
-    let (_, _, id) = assign(&pool, "m-fence", "us-east-1", &candidate("mc-1"), "gc-1").await?;
+    let (_, _, id) = assign(
+        &pool,
+        &mid("m-fence"),
+        "us-east-1",
+        &candidate("mc-1"),
+        "gc-1",
+    )
+    .await?;
 
     // Wrong id (another incarnation's, or an orphan's): nothing ended.
     let other = AssignmentId::new_v4();
     assert_eq!(
-        MeetingAssignmentsRepository::end_assignment(&pool, "m-fence", "us-east-1", "mc-1", other)
-            .await?,
+        end_assignment(&pool, &mid("m-fence"), "us-east-1", "mc-1", other).await?,
         EndAssignmentOutcome::Fenced
     );
     // Right id, wrong controller (a misrouted / foreign MC): nothing ended.
     assert_eq!(
-        MeetingAssignmentsRepository::end_assignment(&pool, "m-fence", "us-east-1", "mc-2", id)
-            .await?,
+        end_assignment(&pool, &mid("m-fence"), "us-east-1", "mc-2", id).await?,
         EndAssignmentOutcome::Fenced
     );
     assert!(
-        ended_at_is_null(&pool, "m-fence", "us-east-1").await?,
+        ended_at_is_null(&pool, &mid("m-fence"), "us-east-1").await?,
         "row still live"
     );
 
     // The matching notify ends it; a re-send is harmless.
     assert_eq!(
-        MeetingAssignmentsRepository::end_assignment(&pool, "m-fence", "us-east-1", "mc-1", id)
-            .await?,
+        end_assignment(&pool, &mid("m-fence"), "us-east-1", "mc-1", id).await?,
         EndAssignmentOutcome::Ended
     );
-    assert!(!ended_at_is_null(&pool, "m-fence", "us-east-1").await?);
+    assert!(!ended_at_is_null(&pool, &mid("m-fence"), "us-east-1").await?);
     assert_eq!(
-        MeetingAssignmentsRepository::end_assignment(&pool, "m-fence", "us-east-1", "mc-1", id)
-            .await?,
+        end_assignment(&pool, &mid("m-fence"), "us-east-1", "mc-1", id).await?,
         EndAssignmentOutcome::AlreadyEnded
     );
     Ok(())
@@ -468,22 +501,33 @@ async fn test_late_notify_of_a_previous_incarnation_cannot_end_the_revived_row(
     pool: PgPool,
 ) -> Result<(), anyhow::Error> {
     register_healthy_mc(&pool, "mc-1", "us-east-1", 10, 100).await?;
-    let (_, _, old_id) = assign(&pool, "m-late", "us-east-1", &candidate("mc-1"), "gc-1").await?;
-    MeetingAssignmentsRepository::end_assignment(&pool, "m-late", "us-east-1", "mc-1", old_id)
-        .await?;
-    let (_, written, new_id) =
-        assign(&pool, "m-late", "us-east-1", &candidate("mc-1"), "gc-2").await?;
+    let (_, _, old_id) = assign(
+        &pool,
+        &mid("m-late"),
+        "us-east-1",
+        &candidate("mc-1"),
+        "gc-1",
+    )
+    .await?;
+    end_assignment(&pool, &mid("m-late"), "us-east-1", "mc-1", old_id).await?;
+    let (_, written, new_id) = assign(
+        &pool,
+        &mid("m-late"),
+        "us-east-1",
+        &candidate("mc-1"),
+        "gc-2",
+    )
+    .await?;
     assert!(written, "the ended row is revived");
     assert_ne!(old_id, new_id);
 
     assert_eq!(
-        MeetingAssignmentsRepository::end_assignment(&pool, "m-late", "us-east-1", "mc-1", old_id)
-            .await?,
+        end_assignment(&pool, &mid("m-late"), "us-east-1", "mc-1", old_id).await?,
         EndAssignmentOutcome::Fenced,
         "the old incarnation's notify is fenced"
     );
     assert!(
-        ended_at_is_null(&pool, "m-late", "us-east-1").await?,
+        ended_at_is_null(&pool, &mid("m-late"), "us-east-1").await?,
         "the revived incarnation stays live"
     );
     Ok(())
@@ -498,24 +542,36 @@ async fn test_failed_over_mcs_notify_cannot_end_the_new_mcs_row(
 ) -> Result<(), anyhow::Error> {
     register_healthy_mc(&pool, "mc-a", "us-east-1", 10, 100).await?;
     register_healthy_mc(&pool, "mc-b", "us-east-1", 10, 100).await?;
-    let (_, _, a_id) = assign(&pool, "m-split", "us-east-1", &candidate("mc-a"), "gc-1").await?;
+    let (_, _, a_id) = assign(
+        &pool,
+        &mid("m-split"),
+        "us-east-1",
+        &candidate("mc-a"),
+        "gc-1",
+    )
+    .await?;
     make_stale(&pool, "mc-a").await?;
-    let (failed_over, written, b_id) =
-        assign(&pool, "m-split", "us-east-1", &candidate("mc-b"), "gc-2").await?;
+    let (failed_over, written, b_id) = assign(
+        &pool,
+        &mid("m-split"),
+        "us-east-1",
+        &candidate("mc-b"),
+        "gc-2",
+    )
+    .await?;
     assert!(written);
     assert_eq!(failed_over.mc_id, "mc-b");
     assert_eq!(
-        row_fence(&pool, "m-split", "us-east-1").await?,
+        row_fence(&pool, &mid("m-split"), "us-east-1").await?,
         ("mc-b".to_string(), b_id.as_uuid()),
         "re-point writes the new MC's id"
     );
 
     assert_eq!(
-        MeetingAssignmentsRepository::end_assignment(&pool, "m-split", "us-east-1", "mc-a", a_id)
-            .await?,
+        end_assignment(&pool, &mid("m-split"), "us-east-1", "mc-a", a_id).await?,
         EndAssignmentOutcome::Fenced
     );
-    assert!(ended_at_is_null(&pool, "m-split", "us-east-1").await?);
+    assert!(ended_at_is_null(&pool, &mid("m-split"), "us-east-1").await?);
     Ok(())
 }
 
@@ -525,19 +581,18 @@ async fn test_cleanup_old_assignments(pool: PgPool) -> Result<(), anyhow::Error>
 
     let (_, _, id) = assign(
         &pool,
-        "meeting-old",
+        &mid("meeting-old"),
         "us-east-1",
         &candidate("mc-1"),
         "gc-1",
     )
     .await?;
-    MeetingAssignmentsRepository::end_assignment(&pool, "meeting-old", "us-east-1", "mc-1", id)
-        .await?;
+    end_assignment(&pool, &mid("meeting-old"), "us-east-1", "mc-1", id).await?;
 
     sqlx::query(
         "UPDATE meeting_assignments SET ended_at = NOW() - INTERVAL '10 days' WHERE meeting_id = $1"
     )
-    .bind("meeting-old")
+    .bind(mid("meeting-old"))
     .execute(&pool)
     .await?;
 
@@ -563,7 +618,7 @@ async fn test_reuse_and_failover_key_on_liveness_not_status(
     for status in ["healthy", "degraded", "draining", "pending", "unhealthy"] {
         for stale in [false, true] {
             let mc = format!("mc-{status}-{}", if stale { "stale" } else { "fresh" });
-            let meeting = format!("m-{mc}");
+            let meeting = mid(&format!("m-{mc}"));
             register_healthy_mc(&pool, &mc, "us-east-1", 10, 100).await?;
             let (_, _, first_id) =
                 assign(&pool, &meeting, "us-east-1", &candidate(&mc), "gc-1").await?;
@@ -617,9 +672,10 @@ async fn test_reuse_and_failover_key_on_liveness_not_status(
 #[sqlx::test(migrations = "../../migrations")]
 async fn test_atomic_assign_spent_budget_writes_no_row(pool: PgPool) -> Result<(), anyhow::Error> {
     register_healthy_mc(&pool, "mc-1", "us-east-1", 10, 100).await?;
+    gc_test_utils::ensure_active_meeting(&pool, &mid("m-budget")).await;
     let outcome = MeetingAssignmentsRepository::atomic_assign(
         &pool,
-        "m-budget",
+        &mid("m-budget"),
         "us-east-1",
         &candidate("mc-1"),
         "gc-1",
@@ -631,7 +687,7 @@ async fn test_atomic_assign_spent_budget_writes_no_row(pool: PgPool) -> Result<(
     assert!(matches!(outcome, AtomicAssignOutcome::BudgetExceeded));
     let (rows,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM meeting_assignments WHERE meeting_id = $1")
-            .bind("m-budget")
+            .bind(mid("m-budget"))
             .fetch_one(&pool)
             .await?;
     assert_eq!(rows, 0, "no row is written past the budget");
@@ -648,20 +704,27 @@ async fn test_atomic_assign_statement_timeout_writes_no_row(
 ) -> Result<(), anyhow::Error> {
     register_healthy_mc(&pool, "mc-1", "us-east-1", 10, 100).await?;
     register_healthy_mc(&pool, "mc-2", "us-east-1", 10, 100).await?;
-    let (_, _, old_id) = assign(&pool, "m-lock", "us-east-1", &candidate("mc-1"), "gc-1").await?;
-    MeetingAssignmentsRepository::end_assignment(&pool, "m-lock", "us-east-1", "mc-1", old_id)
-        .await?;
+    let (_, _, old_id) = assign(
+        &pool,
+        &mid("m-lock"),
+        "us-east-1",
+        &candidate("mc-1"),
+        "gc-1",
+    )
+    .await?;
+    end_assignment(&pool, &mid("m-lock"), "us-east-1", "mc-1", old_id).await?;
 
     // Hold the (ended) row's lock so the revive's upsert must wait.
     let mut blocker = pool.begin().await?;
     sqlx::query("SELECT 1 FROM meeting_assignments WHERE meeting_id = $1 FOR UPDATE")
-        .bind("m-lock")
+        .bind(mid("m-lock"))
         .execute(&mut *blocker)
         .await?;
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("m-lock")).await;
     let outcome = MeetingAssignmentsRepository::atomic_assign(
         &pool,
-        "m-lock",
+        &mid("m-lock"),
         "us-east-1",
         &candidate("mc-2"),
         "gc-2",
@@ -676,13 +739,19 @@ async fn test_atomic_assign_statement_timeout_writes_no_row(
     );
     blocker.rollback().await?;
     assert!(
-        !ended_at_is_null(&pool, "m-lock", "us-east-1").await?,
+        !ended_at_is_null(&pool, &mid("m-lock"), "us-east-1").await?,
         "the cancelled revive wrote nothing"
     );
 
     // Positive control: unblocked, the same revive commits.
-    let (revived, written, _) =
-        assign(&pool, "m-lock", "us-east-1", &candidate("mc-2"), "gc-2").await?;
+    let (revived, written, _) = assign(
+        &pool,
+        &mid("m-lock"),
+        "us-east-1",
+        &candidate("mc-2"),
+        "gc-2",
+    )
+    .await?;
     assert!(written);
     assert_eq!(revived.mc_id, "mc-2");
     Ok(())
@@ -729,34 +798,46 @@ async fn ended_at_is_null(
 async fn test_atomic_assign_revives_an_ended_assignment(pool: PgPool) -> Result<(), anyhow::Error> {
     register_healthy_mc(&pool, "mc-1", "us-east-1", 10, 100).await?;
     register_healthy_mc(&pool, "mc-2", "us-east-1", 10, 100).await?;
-    let (_, _, id) = assign(&pool, "m-revive", "us-east-1", &candidate("mc-1"), "gc-1").await?;
-    MeetingAssignmentsRepository::end_assignment(&pool, "m-revive", "us-east-1", "mc-1", id)
-        .await?;
+    let (_, _, id) = assign(
+        &pool,
+        &mid("m-revive"),
+        "us-east-1",
+        &candidate("mc-1"),
+        "gc-1",
+    )
+    .await?;
+    end_assignment(&pool, &mid("m-revive"), "us-east-1", "mc-1", id).await?;
     assert!(
-        !ended_at_is_null(&pool, "m-revive", "us-east-1").await?,
+        !ended_at_is_null(&pool, &mid("m-revive"), "us-east-1").await?,
         "precondition: ended"
     );
 
-    let (revived, written, new_id) =
-        assign(&pool, "m-revive", "us-east-1", &candidate("mc-2"), "gc-2").await?;
+    let (revived, written, new_id) = assign(
+        &pool,
+        &mid("m-revive"),
+        "us-east-1",
+        &candidate("mc-2"),
+        "gc-2",
+    )
+    .await?;
     assert!(written);
     assert_eq!(
         revived.mc_id, "mc-2",
         "the new incarnation's MC wins the revive"
     );
     assert_eq!(
-        row_fence(&pool, "m-revive", "us-east-1").await?,
+        row_fence(&pool, &mid("m-revive"), "us-east-1").await?,
         ("mc-2".to_string(), new_id.as_uuid()),
         "revive writes the new incarnation's id"
     );
     assert!(
-        ended_at_is_null(&pool, "m-revive", "us-east-1").await?,
+        ended_at_is_null(&pool, &mid("m-revive"), "us-east-1").await?,
         "the row is live again"
     );
     assert!(
         MeetingAssignmentsRepository::get_live_assignment(
             &pool,
-            "m-revive",
+            &mid("m-revive"),
             "us-east-1",
             STALENESS
         )
@@ -776,14 +857,28 @@ async fn test_atomic_assign_failover_of_an_ended_row_clears_ended_at(
 ) -> Result<(), anyhow::Error> {
     register_healthy_mc(&pool, "mc-1", "us-east-1", 10, 100).await?;
     register_healthy_mc(&pool, "mc-2", "us-east-1", 10, 100).await?;
-    let (_, _, id) = assign(&pool, "m-fail", "us-east-1", &candidate("mc-1"), "gc-1").await?;
-    MeetingAssignmentsRepository::end_assignment(&pool, "m-fail", "us-east-1", "mc-1", id).await?;
+    let (_, _, id) = assign(
+        &pool,
+        &mid("m-fail"),
+        "us-east-1",
+        &candidate("mc-1"),
+        "gc-1",
+    )
+    .await?;
+    end_assignment(&pool, &mid("m-fail"), "us-east-1", "mc-1", id).await?;
     make_stale(&pool, "mc-1").await?;
 
-    let (revived, _, _) = assign(&pool, "m-fail", "us-east-1", &candidate("mc-2"), "gc-2").await?;
+    let (revived, _, _) = assign(
+        &pool,
+        &mid("m-fail"),
+        "us-east-1",
+        &candidate("mc-2"),
+        "gc-2",
+    )
+    .await?;
     assert_eq!(revived.mc_id, "mc-2");
     assert!(
-        ended_at_is_null(&pool, "m-fail", "us-east-1").await?,
+        ended_at_is_null(&pool, &mid("m-fail"), "us-east-1").await?,
         "a failover of an ended row must also clear ended_at, or lookups keep returning nothing"
     );
     Ok(())
@@ -797,12 +892,32 @@ async fn test_a_revived_assignment_is_not_stolen(pool: PgPool) -> Result<(), any
     register_healthy_mc(&pool, "mc-1", "us-east-1", 10, 100).await?;
     register_healthy_mc(&pool, "mc-2", "us-east-1", 10, 100).await?;
     register_healthy_mc(&pool, "mc-3", "us-east-1", 10, 100).await?;
-    let (_, _, id) = assign(&pool, "m-steal", "us-east-1", &candidate("mc-1"), "gc-1").await?;
-    MeetingAssignmentsRepository::end_assignment(&pool, "m-steal", "us-east-1", "mc-1", id).await?;
-    assign(&pool, "m-steal", "us-east-1", &candidate("mc-2"), "gc-2").await?;
+    let (_, _, id) = assign(
+        &pool,
+        &mid("m-steal"),
+        "us-east-1",
+        &candidate("mc-1"),
+        "gc-1",
+    )
+    .await?;
+    end_assignment(&pool, &mid("m-steal"), "us-east-1", "mc-1", id).await?;
+    assign(
+        &pool,
+        &mid("m-steal"),
+        "us-east-1",
+        &candidate("mc-2"),
+        "gc-2",
+    )
+    .await?;
 
-    let (loser, written, _) =
-        assign(&pool, "m-steal", "us-east-1", &candidate("mc-3"), "gc-3").await?;
+    let (loser, written, _) = assign(
+        &pool,
+        &mid("m-steal"),
+        "us-east-1",
+        &candidate("mc-3"),
+        "gc-3",
+    )
+    .await?;
     assert!(!written);
     assert_eq!(loser.mc_id, "mc-2", "the live revived assignment is kept");
     Ok(())
@@ -816,21 +931,21 @@ async fn test_cleanup_never_deletes_a_live_row_in_another_region(
 ) -> Result<(), anyhow::Error> {
     register_healthy_mc(&pool, "mc-a", "us-east-1", 10, 100).await?;
     register_healthy_mc(&pool, "mc-b", "eu-west-1", 10, 100).await?;
-    let (_, _, id) = assign(&pool, "m-2r", "us-east-1", &candidate("mc-a"), "gc-1").await?;
-    assign(&pool, "m-2r", "eu-west-1", &candidate("mc-b"), "gc-1").await?;
-    MeetingAssignmentsRepository::end_assignment(&pool, "m-2r", "us-east-1", "mc-a", id).await?;
+    let (_, _, id) = assign(&pool, &mid("m-2r"), "us-east-1", &candidate("mc-a"), "gc-1").await?;
+    assign(&pool, &mid("m-2r"), "eu-west-1", &candidate("mc-b"), "gc-1").await?;
+    end_assignment(&pool, &mid("m-2r"), "us-east-1", "mc-a", id).await?;
     sqlx::query(
         "UPDATE meeting_assignments SET ended_at = NOW() - INTERVAL '10 days' \
          WHERE meeting_id = $1 AND region = 'us-east-1'",
     )
-    .bind("m-2r")
+    .bind(mid("m-2r"))
     .execute(&pool)
     .await?;
 
     let cleaned = MeetingAssignmentsRepository::cleanup_old_assignments(&pool, 7, None).await?;
     assert_eq!(cleaned, 1, "only the old ended row");
     assert!(
-        ended_at_is_null(&pool, "m-2r", "eu-west-1").await?,
+        ended_at_is_null(&pool, &mid("m-2r"), "eu-west-1").await?,
         "the live row in the other region survives"
     );
     Ok(())
@@ -845,12 +960,26 @@ async fn test_end_stale_never_ends_a_live_row_in_another_region(
 ) -> Result<(), anyhow::Error> {
     register_healthy_mc(&pool, "mc-a", "us-east-1", 10, 100).await?;
     register_healthy_mc(&pool, "mc-b", "eu-west-1", 10, 100).await?;
-    assign(&pool, "m-stale", "us-east-1", &candidate("mc-a"), "gc-1").await?;
-    assign(&pool, "m-stale", "eu-west-1", &candidate("mc-b"), "gc-1").await?;
+    assign(
+        &pool,
+        &mid("m-stale"),
+        "us-east-1",
+        &candidate("mc-a"),
+        "gc-1",
+    )
+    .await?;
+    assign(
+        &pool,
+        &mid("m-stale"),
+        "eu-west-1",
+        &candidate("mc-b"),
+        "gc-1",
+    )
+    .await?;
     sqlx::query(
         "UPDATE meeting_assignments SET assigned_at = NOW() - INTERVAL '48 hours' WHERE meeting_id = $1",
     )
-    .bind("m-stale")
+    .bind(mid("m-stale"))
     .execute(&pool)
     .await?;
     make_stale(&pool, "mc-a").await?;
@@ -858,9 +987,9 @@ async fn test_end_stale_never_ends_a_live_row_in_another_region(
     let ended =
         MeetingAssignmentsRepository::end_stale_assignments(&pool, 24, STALENESS, None).await?;
     assert_eq!(ended, 1, "only the old row whose MC is dead");
-    assert!(!ended_at_is_null(&pool, "m-stale", "us-east-1").await?);
+    assert!(!ended_at_is_null(&pool, &mid("m-stale"), "us-east-1").await?);
     assert!(
-        ended_at_is_null(&pool, "m-stale", "eu-west-1").await?,
+        ended_at_is_null(&pool, &mid("m-stale"), "eu-west-1").await?,
         "the live row in the other region is untouched"
     );
     Ok(())
@@ -877,10 +1006,11 @@ async fn test_service_reassigns_an_ended_meeting_as_a_new_incarnation(
     register_healthy_mhs_for_region(&pool, "us-east-1").await?;
     let mc_client = Arc::new(MockMcClient::accepting());
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("m-incarnation")).await;
     let first = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mc_client.clone(),
-        "m-incarnation",
+        &mid("m-incarnation"),
         "us-east-1",
         "gc-1",
         &gc_test_utils::reference_mh_registry(),
@@ -890,15 +1020,23 @@ async fn test_service_reassigns_an_ended_meeting_as_a_new_incarnation(
     assert!(first.mh_selection.is_some());
     let first_id = mc_client.received_assignment_ids()[0];
     assert_eq!(
-        McAssignmentService::end_assignment(&pool, "m-incarnation", "us-east-1", "mc-1", first_id)
-            .await?,
+        McAssignmentService::end_assignment(
+            &pool,
+            &mid("m-incarnation"),
+            "us-east-1",
+            "mc-1",
+            first_id,
+            Duration::from_millis(2000)
+        )
+        .await?,
         EndAssignmentOutcome::Ended
     );
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("m-incarnation")).await;
     let second = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mc_client.clone(),
-        "m-incarnation",
+        &mid("m-incarnation"),
         "us-east-1",
         "gc-1",
         &gc_test_utils::reference_mh_registry(),
@@ -913,14 +1051,15 @@ async fn test_service_reassigns_an_ended_meeting_as_a_new_incarnation(
     assert_eq!(ids.len(), 2, "and a second assign_meeting to MC");
     assert_ne!(ids[0], ids[1], "as a new incarnation id");
     assert_eq!(
-        row_fence(&pool, "m-incarnation", "us-east-1").await?,
+        row_fence(&pool, &mid("m-incarnation"), "us-east-1").await?,
         ("mc-1".to_string(), ids[1].as_uuid())
     );
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("m-incarnation")).await;
     let third = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mc_client.clone(),
-        "m-incarnation",
+        &mid("m-incarnation"),
         "us-east-1",
         "gc-1",
         &gc_test_utils::reference_mh_registry(),
@@ -946,10 +1085,11 @@ async fn test_service_assign_meeting_with_mh_no_healthy_mcs(
     register_healthy_mhs_for_region(&pool, "us-east-1").await?;
 
     let mc_client = Arc::new(MockMcClient::accepting());
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-1")).await;
     let result = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mc_client,
-        "meeting-1",
+        &mid("meeting-1"),
         "us-east-1",
         "gc-1",
         &gc_test_utils::reference_mh_registry(),
@@ -967,10 +1107,11 @@ async fn test_service_assign_meeting_with_mh_success(pool: PgPool) -> Result<(),
     register_healthy_mhs_for_region(&pool, "us-east-1").await?;
 
     let mc_client = Arc::new(MockMcClient::accepting());
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-1")).await;
     let assignment = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mc_client,
-        "meeting-1",
+        &mid("meeting-1"),
         "us-east-1",
         "gc-1",
         &gc_test_utils::reference_mh_registry(),
@@ -1003,10 +1144,11 @@ async fn test_service_mints_a_fresh_assignment_id_per_mc_attempt(
         McAssignmentResult::Accepted,
     ]));
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("m-attempts")).await;
     let assignment = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mc_client.clone(),
-        "m-attempts",
+        &mid("m-attempts"),
         "us-east-1",
         "gc-1",
         &gc_test_utils::reference_mh_registry(),
@@ -1018,7 +1160,7 @@ async fn test_service_mints_a_fresh_assignment_id_per_mc_attempt(
     assert_eq!(ids.len(), 2);
     assert_ne!(ids[0], ids[1], "a fresh id per MC attempt");
     assert_eq!(
-        row_fence(&pool, "m-attempts", "us-east-1").await?,
+        row_fence(&pool, &mid("m-attempts"), "us-east-1").await?,
         (assignment.mc_assignment.mc_id, ids[1].as_uuid()),
         "the row carries the accepted attempt's id"
     );
@@ -1038,10 +1180,11 @@ async fn test_service_budget_exceeded_writes_no_row_and_tries_next_mc(
     let mc_client = Arc::new(MockMcClient::accepting().with_delay(Duration::from_millis(150)));
     let cfg = McAssignmentConfig::new(STALENESS, Duration::from_millis(50))?;
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("m-slow")).await;
     let result = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mc_client.clone(),
-        "m-slow",
+        &mid("m-slow"),
         "us-east-1",
         "gc-1",
         &gc_test_utils::reference_mh_registry(),
@@ -1053,7 +1196,7 @@ async fn test_service_budget_exceeded_writes_no_row_and_tries_next_mc(
     assert_eq!(mc_client.call_count(), 2, "both MCs were tried");
     let (rows,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM meeting_assignments WHERE meeting_id = $1")
-            .bind("m-slow")
+            .bind(mid("m-slow"))
             .fetch_one(&pool)
             .await?;
     assert_eq!(rows, 0, "no row past the budget");
@@ -1070,10 +1213,11 @@ async fn test_service_assign_meeting_with_mh_reuses_live(
 
     let mc_client = Arc::new(MockMcClient::accepting());
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-1")).await;
     let first = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mc_client.clone(),
-        "meeting-1",
+        &mid("meeting-1"),
         "us-east-1",
         "gc-1",
         &gc_test_utils::reference_mh_registry(),
@@ -1082,10 +1226,11 @@ async fn test_service_assign_meeting_with_mh_reuses_live(
     .await?;
     let first_mc = first.mc_assignment.mc_id.clone();
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-1")).await;
     let second = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mc_client,
-        "meeting-1",
+        &mid("meeting-1"),
         "us-east-1",
         "gc-2",
         &gc_test_utils::reference_mh_registry(),
@@ -1111,10 +1256,11 @@ async fn test_service_end_assignment(pool: PgPool) -> Result<(), anyhow::Error> 
     register_healthy_mhs_for_region(&pool, "us-east-1").await?;
 
     let mc_client = Arc::new(MockMcClient::accepting());
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-1")).await;
     McAssignmentService::assign_meeting_with_mh(
         &pool,
         mc_client.clone(),
-        "meeting-1",
+        &mid("meeting-1"),
         "us-east-1",
         "gc-1",
         &gc_test_utils::reference_mh_registry(),
@@ -1123,12 +1269,20 @@ async fn test_service_end_assignment(pool: PgPool) -> Result<(), anyhow::Error> 
     .await?;
     let id = mc_client.received_assignment_ids()[0];
 
-    let outcome =
-        McAssignmentService::end_assignment(&pool, "meeting-1", "us-east-1", "mc-1", id).await?;
+    let outcome = McAssignmentService::end_assignment(
+        &pool,
+        &mid("meeting-1"),
+        "us-east-1",
+        "mc-1",
+        id,
+        Duration::from_millis(2000),
+    )
+    .await?;
     assert_eq!(outcome, EndAssignmentOutcome::Ended);
 
     let assignment =
-        McAssignmentService::get_assignment(&pool, "meeting-1", "us-east-1", STALENESS).await?;
+        McAssignmentService::get_assignment(&pool, &mid("meeting-1"), "us-east-1", STALENESS)
+            .await?;
     assert!(assignment.is_none());
     Ok(())
 }
@@ -1139,14 +1293,16 @@ async fn test_service_get_assignment(pool: PgPool) -> Result<(), anyhow::Error> 
     register_healthy_mhs_for_region(&pool, "us-east-1").await?;
 
     let none =
-        McAssignmentService::get_assignment(&pool, "meeting-1", "us-east-1", STALENESS).await?;
+        McAssignmentService::get_assignment(&pool, &mid("meeting-1"), "us-east-1", STALENESS)
+            .await?;
     assert!(none.is_none());
 
     let mc_client = Arc::new(MockMcClient::accepting());
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-1")).await;
     McAssignmentService::assign_meeting_with_mh(
         &pool,
         mc_client,
-        "meeting-1",
+        &mid("meeting-1"),
         "us-east-1",
         "gc-1",
         &gc_test_utils::reference_mh_registry(),
@@ -1155,7 +1311,8 @@ async fn test_service_get_assignment(pool: PgPool) -> Result<(), anyhow::Error> 
     .await?;
 
     let some =
-        McAssignmentService::get_assignment(&pool, "meeting-1", "us-east-1", STALENESS).await?;
+        McAssignmentService::get_assignment(&pool, &mid("meeting-1"), "us-east-1", STALENESS)
+            .await?;
     assert_eq!(some.as_ref().map(|a| a.mc_id.as_str()), Some("mc-1"));
     Ok(())
 }
@@ -1175,6 +1332,9 @@ async fn test_concurrent_assignment_race_condition(pool: PgPool) -> Result<(), a
     register_healthy_mc(&pool, "mc-3", "us-east-1", 30, 100).await?;
     register_healthy_mhs_for_region(&pool, "us-east-1").await?;
 
+    // Seed the meeting ONCE, before the race: the assignment write is what
+    // races here, not the fixture.
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-concurrent-test")).await;
     let pool = Arc::new(pool);
     let num_concurrent = 10;
     let barrier = Arc::new(Barrier::new(num_concurrent));
@@ -1189,7 +1349,7 @@ async fn test_concurrent_assignment_race_condition(pool: PgPool) -> Result<(), a
                 McAssignmentService::assign_meeting_with_mh(
                     &pool,
                     mc_client,
-                    "meeting-concurrent-test",
+                    &mid("meeting-concurrent-test"),
                     "us-east-1",
                     &format!("gc-{}", i),
                     &gc_test_utils::reference_mh_registry(),
@@ -1228,7 +1388,7 @@ async fn test_concurrent_assignment_race_condition(pool: PgPool) -> Result<(), a
     let count: (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM meeting_assignments WHERE meeting_id = $1 AND ended_at IS NULL",
     )
-    .bind("meeting-concurrent-test")
+    .bind(mid("meeting-concurrent-test"))
     .fetch_one(pool.as_ref())
     .await?;
     assert_eq!(
@@ -1247,10 +1407,11 @@ async fn test_dead_mc_fails_over_on_next_join(pool: PgPool) -> Result<(), anyhow
     register_healthy_mhs_for_region(&pool, "us-east-1").await?;
 
     let mc_client = Arc::new(MockMcClient::accepting());
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-health-test")).await;
     let first = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mc_client.clone(),
-        "meeting-health-test",
+        &mid("meeting-health-test"),
         "us-east-1",
         "gc-1",
         &gc_test_utils::reference_mh_registry(),
@@ -1260,10 +1421,11 @@ async fn test_dead_mc_fails_over_on_next_join(pool: PgPool) -> Result<(), anyhow
     let first_mc = first.mc_assignment.mc_id.clone();
     make_stale(&pool, &first_mc).await?;
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("meeting-health-test")).await;
     let second = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mc_client,
-        "meeting-health-test",
+        &mid("meeting-health-test"),
         "us-east-1",
         "gc-2",
         &gc_test_utils::reference_mh_registry(),
@@ -1277,7 +1439,7 @@ async fn test_dead_mc_fails_over_on_next_join(pool: PgPool) -> Result<(), anyhow
 
     let total_count: (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM meeting_assignments WHERE meeting_id = $1")
-            .bind("meeting-health-test")
+            .bind(mid("meeting-health-test"))
             .fetch_one(&pool)
             .await?;
     assert_eq!(total_count.0, 1, "re-pointed in place: one row total");
@@ -1294,10 +1456,11 @@ async fn test_draining_live_mc_keeps_its_meeting_on_join(
     register_healthy_mhs_for_region(&pool, "us-east-1").await?;
     let mc_client = Arc::new(MockMcClient::accepting());
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("m-drain")).await;
     McAssignmentService::assign_meeting_with_mh(
         &pool,
         mc_client.clone(),
-        "m-drain",
+        &mid("m-drain"),
         "us-east-1",
         "gc-1",
         &gc_test_utils::reference_mh_registry(),
@@ -1307,10 +1470,11 @@ async fn test_draining_live_mc_keeps_its_meeting_on_join(
     register_healthy_mc(&pool, "mc-2", "us-east-1", 0, 100).await?;
     set_status(&pool, "mc-1", "draining").await?;
 
+    gc_test_utils::ensure_active_meeting(&pool, &mid("m-drain")).await;
     let joined = McAssignmentService::assign_meeting_with_mh(
         &pool,
         mc_client.clone(),
-        "m-drain",
+        &mid("m-drain"),
         "us-east-1",
         "gc-2",
         &gc_test_utils::reference_mh_registry(),
@@ -1339,9 +1503,9 @@ async fn test_end_assignment_already_ended_is_exact(pool: PgPool) -> Result<(), 
 
     // No row at all for (meeting, region).
     assert_eq!(
-        MeetingAssignmentsRepository::end_assignment(
+        end_assignment(
             &pool,
-            "m-none",
+            &mid("m-none"),
             "us-east-1",
             "mc-1",
             AssignmentId::new_v4()
@@ -1351,13 +1515,20 @@ async fn test_end_assignment_already_ended_is_exact(pool: PgPool) -> Result<(), 
         "an orphan's notify (no row) is fenced"
     );
 
-    let (_, _, id) = assign(&pool, "m-exact", "us-east-1", &candidate("mc-1"), "gc-1").await?;
-    MeetingAssignmentsRepository::end_assignment(&pool, "m-exact", "us-east-1", "mc-1", id).await?;
+    let (_, _, id) = assign(
+        &pool,
+        &mid("m-exact"),
+        "us-east-1",
+        &candidate("mc-1"),
+        "gc-1",
+    )
+    .await?;
+    end_assignment(&pool, &mid("m-exact"), "us-east-1", "mc-1", id).await?;
     // Another incarnation's id against an ENDED row.
     assert_eq!(
-        MeetingAssignmentsRepository::end_assignment(
+        end_assignment(
             &pool,
-            "m-exact",
+            &mid("m-exact"),
             "us-east-1",
             "mc-1",
             AssignmentId::new_v4()
@@ -1368,8 +1539,7 @@ async fn test_end_assignment_already_ended_is_exact(pool: PgPool) -> Result<(), 
     );
     // Our own, already ended.
     assert_eq!(
-        MeetingAssignmentsRepository::end_assignment(&pool, "m-exact", "us-east-1", "mc-1", id)
-            .await?,
+        end_assignment(&pool, &mid("m-exact"), "us-east-1", "mc-1", id).await?,
         EndAssignmentOutcome::AlreadyEnded
     );
     Ok(())
@@ -1428,7 +1598,7 @@ async fn test_liveness_follows_the_configured_threshold(pool: PgPool) -> Result<
     for (i, &(threshold, age, alive)) in cases.iter().enumerate() {
         let staleness = Duration::from_secs(threshold);
         let mc = format!("mc-t{i}");
-        let meeting = format!("m-t{i}");
+        let meeting = mid(&format!("m-t{i}"));
         register_healthy_mc(&pool, &mc, "us-east-1", 10, 100).await?;
         assign(&pool, &meeting, "us-east-1", &candidate(&mc), "gc-1").await?;
         set_heartbeat_age(&pool, &mc, age).await?;
@@ -1457,7 +1627,7 @@ async fn test_liveness_follows_the_configured_threshold(pool: PgPool) -> Result<
 
         // Failover arm: only reachable for a still-live row, so re-run on a
         // fresh meeting in the same state.
-        let fo_meeting = format!("m-fo{i}");
+        let fo_meeting = mid(&format!("m-fo{i}"));
         sqlx::query(
             "INSERT INTO meeting_assignments \
              (meeting_id, meeting_controller_id, region, assigned_by_gc_id, assignment_id) \
@@ -1467,6 +1637,7 @@ async fn test_liveness_follows_the_configured_threshold(pool: PgPool) -> Result<
         .bind(&mc)
         .execute(&pool)
         .await?;
+        gc_test_utils::ensure_active_meeting(&pool, &fo_meeting).await;
         let outcome = MeetingAssignmentsRepository::atomic_assign(
             &pool,
             &fo_meeting,

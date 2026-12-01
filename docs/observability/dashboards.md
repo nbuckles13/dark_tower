@@ -91,6 +91,23 @@ All dashboard JSON files are stored in `infra/grafana/dashboards/` and auto-load
 
 ---
 
+### GC Meeting Release
+
+**File**: `infra/grafana/dashboards/gc-meeting-release.json`
+**UID**: `gc-meeting-release`
+**Tags**: `gc-service`
+**ConfigMap**: `grafana-dashboards-gc-meeting-release` (its own)
+
+**Purpose**: GC's meeting status lifecycle (ADR-0010 §3): org-cap releases by path (notify,
+orphaned, unstarted-expired), same-org re-admissions of ended meetings, the age and errors of
+each cleanup step (`GCCleanupStepStalled`), and the configured release bounds.
+
+**Why it is a separate file.** Its rows took the GC group's ConfigMap past `dt-guard
+kustomize`'s 80% annotation headroom, so it got its own ConfigMap, as MC's media boards did.
+
+**When to Use**: an org refused for its meeting cap with no meetings visibly live, or a
+`GCCleanupStepStalled` alert.
+
 ### GC SLOs
 
 **File**: `infra/grafana/dashboards/gc-slos.json`
@@ -519,12 +536,12 @@ Dashboards are **content-addressed ConfigMaps mounted into the Grafana pod** (AD
 
 **How it works:**
 1. `infra/grafana/kustomization.yaml` holds a **static** `configMapGenerator` list
-   (`grafana-dashboards-ac`, `-gc`, `-mc`, `-mc-media`, `-mc-media-handlers`, `-mh`, `-mh-media`, `-client`, `-errors`).
+   (`grafana-dashboards-ac`, `-gc`, `-gc-meeting-release`, `-mc`, `-mc-media`, `-mc-media-handlers`, `-mh`, `-mh-media`, `-client`, `-errors`).
    Nothing is auto-discovered. **Grouping is size-bounded, not prefix-bound**: dashboards
    are grouped by service prefix only while the group's ConfigMap fits the annotation cap
    (see the comment above the groups in `kustomization.yaml`); `-mc-media` is MC's media
    path split out of `-mc` for that reason, and `-mc-media-handlers` its story-4 handler rows
-   split out of `-mc-media` (story 4 MC-F).
+   split out of `-mc-media` (story 4 MC-F); `-gc-meeting-release` likewise left `-gc`.
 2. Each generated ConfigMap carries a **content hash in its name**. Kustomize rewrites the
    Grafana Deployment's references, so editing any dashboard changes the pod template:
    **applying the environment root rolls Grafana, with no manual restart step.**

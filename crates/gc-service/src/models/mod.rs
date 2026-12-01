@@ -27,6 +27,15 @@ pub enum MeetingStatus {
 }
 
 impl MeetingStatus {
+    /// Every status (the schema's `valid_status` CHECK set; pinned by
+    /// `repositories::meetings` tests).
+    pub const ALL: [MeetingStatus; 4] = [
+        MeetingStatus::Scheduled,
+        MeetingStatus::Active,
+        MeetingStatus::Ended,
+        MeetingStatus::Cancelled,
+    ];
+
     /// Returns the string representation of the status.
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -36,6 +45,108 @@ impl MeetingStatus {
             MeetingStatus::Cancelled => "cancelled",
         }
     }
+
+    /// Whether the organization's `max_concurrent_meetings` cap counts a
+    /// meeting in this status. THE definition of the counted set (ADR-0010 §3
+    /// meeting status lifecycle: every counted row must reach an uncounted state
+    /// within a stated bound). Exhaustive on purpose: a new status must be
+    /// classified here. `repositories::meetings::counted_statuses!` is the
+    /// SQL spelling, pinned to this by a unit test.
+    #[must_use]
+    pub fn counts_against_cap(self) -> bool {
+        match self {
+            MeetingStatus::Scheduled | MeetingStatus::Active => true,
+            MeetingStatus::Ended | MeetingStatus::Cancelled => false,
+        }
+    }
+
+    /// What a join does with a meeting in this status (ADR-0010 §3 status
+    /// lifecycle). `is_same_org` is whether the joiner is an authenticated
+    /// member of the meeting's own organization.
+    ///
+    /// - `scheduled` / `active`: anyone allowed in may join; activation is
+    ///   count-neutral.
+    /// - `ended`: a NEW incarnation, counted against the cap again, so only
+    ///   a same-org member may re-admit it. A guest (public guest-token
+    ///   endpoint) or external user could otherwise pin the org's cap from
+    ///   outside the tenant and read its capacity state from the refusal
+    ///   (security CHANGE 1); they get the generic not-found.
+    /// - `cancelled`: terminal.
+    #[must_use]
+    pub fn admission(self, is_same_org: bool) -> Admission {
+        match self {
+            MeetingStatus::Scheduled | MeetingStatus::Active => Admission::Activate,
+            MeetingStatus::Ended if is_same_org => Admission::Readmit,
+            MeetingStatus::Ended | MeetingStatus::Cancelled => Admission::NotJoinable,
+        }
+    }
+}
+
+/// A `meetings.status` value this enum does not know: schema/enum drift.
+/// Converted to `GcError::Internal` by its one `From` impl (`errors.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownMeetingStatus(pub String);
+
+impl fmt::Display for UnknownMeetingStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unknown meeting status {:?}", self.0)
+    }
+}
+
+/// Parse the database value. An unknown value is an error, never a silent
+/// refusal: it means the schema and this enum disagree.
+impl std::str::FromStr for MeetingStatus {
+    type Err = UnknownMeetingStatus;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|s| s.as_str() == value)
+            .ok_or_else(|| UnknownMeetingStatus(value.to_string()))
+    }
+}
+
+/// The join-time decision for a meeting's status ([`MeetingStatus::admission`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    /// `scheduled|active` → `active`, count-neutral.
+    Activate,
+    /// `ended` → `active`, gated on the org cap (same-org member only).
+    Readmit,
+    /// Refused with the generic "not found or has ended".
+    NotJoinable,
+}
+
+/// Validate a create request's `scheduled_start_time` against the window
+/// `[now - unstarted_expiry, now + max_schedule_ahead]` (security S1).
+///
+/// A value past the horizon would hold an org's cap slot until then; a value
+/// earlier than the expiry would be cancelled on the next sweep. Inside the
+/// window a PAST value is allowed: it can only shorten the hold. Checked
+/// arithmetic throughout, so an out-of-range bound is a refusal, never a
+/// panic or a wrap. The error is generic and never echoes the value.
+///
+/// # Errors
+///
+/// A generic message for the 400.
+pub fn validate_scheduled_start_time(
+    scheduled: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    unstarted_expiry: std::time::Duration,
+    max_schedule_ahead: std::time::Duration,
+) -> Result<(), &'static str> {
+    const ERR: &str = "Scheduled start time is outside the allowed window";
+    let Some(scheduled) = scheduled else {
+        return Ok(());
+    };
+    let expiry = chrono::Duration::from_std(unstarted_expiry).map_err(|_| ERR)?;
+    let ahead = chrono::Duration::from_std(max_schedule_ahead).map_err(|_| ERR)?;
+    let earliest = now.checked_sub_signed(expiry).ok_or(ERR)?;
+    let latest = now.checked_add_signed(ahead).ok_or(ERR)?;
+    if scheduled < earliest || scheduled > latest {
+        return Err(ERR);
+    }
+    Ok(())
 }
 
 /// Health check response.
@@ -544,6 +655,64 @@ impl From<MeetingRow> for MeetingResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meeting_status_parse_round_trips_and_refuses_unknown() {
+        for status in MeetingStatus::ALL {
+            assert_eq!(status.as_str().parse::<MeetingStatus>(), Ok(status));
+        }
+        assert_eq!(
+            "archived".parse::<MeetingStatus>(),
+            Err(UnknownMeetingStatus("archived".to_string()))
+        );
+        assert!("".parse::<MeetingStatus>().is_err());
+    }
+
+    /// The join decision table (ADR-0010 §3; security CHANGE 1): only a
+    /// same-org member re-admits an ended meeting; cancelled is terminal.
+    #[test]
+    fn meeting_status_admission_table() {
+        use Admission::*;
+        use MeetingStatus::*;
+        let table = [
+            (Scheduled, true, Activate),
+            (Scheduled, false, Activate),
+            (Active, true, Activate),
+            (Active, false, Activate),
+            (Ended, true, Readmit),
+            (Ended, false, NotJoinable),
+            (Cancelled, true, NotJoinable),
+            (Cancelled, false, NotJoinable),
+        ];
+        for (status, same_org, want) in table {
+            assert_eq!(
+                status.admission(same_org),
+                want,
+                "{status:?} same_org={same_org}"
+            );
+        }
+    }
+
+    #[test]
+    fn scheduled_start_time_window_is_inclusive_and_checked() {
+        let now = Utc::now();
+        let expiry = std::time::Duration::from_secs(86_400);
+        let ahead = std::time::Duration::from_secs(30 * 86_400);
+        let ok = |t| validate_scheduled_start_time(Some(t), now, expiry, ahead);
+        assert!(validate_scheduled_start_time(None, now, expiry, ahead).is_ok());
+        assert!(ok(now).is_ok());
+        assert!(ok(now - chrono::Duration::seconds(86_400)).is_ok());
+        assert!(ok(now - chrono::Duration::seconds(86_401)).is_err());
+        assert!(ok(now + chrono::Duration::seconds(30 * 86_400)).is_ok());
+        assert!(ok(now + chrono::Duration::seconds(30 * 86_400 + 1)).is_err());
+        // Year 9999 (the S1 abuse value) and chrono's extremes never panic.
+        assert!(ok(DateTime::<Utc>::MAX_UTC).is_err());
+        assert!(ok(DateTime::<Utc>::MIN_UTC).is_err());
+        // An absurd bound is a refusal, not a panic or a wrap.
+        assert!(
+            validate_scheduled_start_time(Some(now), now, std::time::Duration::MAX, ahead).is_err()
+        );
+    }
 
     /// `MeetingRow`'s `Debug` must never render `join_token_secret`.
     ///

@@ -632,6 +632,18 @@ column — `ALTER TABLE meeting_assignments ALTER COLUMN assignment_id SET DEFAU
 image back. Re-rolling forward to the fence: drop that default again in a further migration, so a
 writer that forgets the id fails loudly instead of minting one no MC knows.
 
+**Meeting release rollout note (ADR-0010 §3 meeting release; no migration).** Before this change GC
+never wrote `active`, so every legacy meeting is still `scheduled`. After the first deploy, legacy
+`scheduled` rows whose `COALESCE(scheduled_start_time, created_at)` is older than
+`GC_MEETING_UNSTARTED_EXPIRY_SECONDS` and that have no live-MC assignment are **cancelled**. Cancelled
+is terminal (join 404), so those old meeting links stop working rather than becoming re-joinable.
+The same applies to a meeting joined and ended through an old replica during the roll. This is
+accepted: there is no production data. In Kind, the `init.sql` seed `dev-test-123` (status
+`active`, no assignment) is swept to `ended` and stays re-joinable by a member. Expect a one-time
+burst of `gc_meeting_releases_total{path=orphaned|unstarted_expired}` and `gc.meeting.lifecycle`
+"Meeting released" lines, in `GC_MEETING_SWEEP_BATCH_SIZE`-sized batches over several ticks, and
+possibly the "hit its per-tick batch cap" WARN. This is expected, not a bug.
+
 ---
 
 ## Configuration Reference
@@ -652,10 +664,16 @@ writer that forgets the id fails loudly instead of minting one no MC knows.
 | `RATE_LIMIT_RPM` | **Yes** | Per-client HTTP API rate limit, requests/minute; > 0 | Reference `100` | `100` |
 | `MC_STALENESS_THRESHOLD_SECONDS` | **Yes** | THE MC liveness threshold: the health checker marks MCs stale with it, and join reuse, join failover and the assignment-cleanup backstop all treat an MC whose heartbeat is younger as ALIVE, whatever its `health_status` (ADR-0010 §3). Must exceed the 10 s fast-heartbeat interval GC pushes to MCs, else startup fails. Raising it delays failover of a dead MC's meetings; lowering it toward the heartbeat interval risks failing over meetings of a live MC (a split meeting). | Reference `30` | `30` |
 | `GC_ASSIGN_COMMIT_BUDGET_MS` | **Yes** | Accept->commit budget: how long after GC sends `AssignMeetingWithMh` the assignment row may still commit; past it no row is written and the next MC is tried. Range [1, 2500] (half of MC's shortest join window, `common::meeting_lifecycle::MIN_MEETING_JOIN_WINDOW`). A breach the budget cannot stop shows as `gc_meeting_end_notifications_total{outcome="fenced"}` (`gc-incident-response.md`, Scenario 3). | Reference `2000` | `2000` |
-| `GC_CLEANUP_INTERVAL_SECONDS` | **Yes** | Assignment cleanup job interval; >= 1 | Reference `3600` | `3600` |
+| `GC_CLEANUP_INTERVAL_SECONDS` | **Yes** | Cleanup task interval; >= 1. One tick runs four steps: the assignment backstop, assignment retention, and the two meeting-release sweeps (ADR-0010 §3). It is the `interval` term of the meeting-release bounds and the unit of `GCCleanupStepStalled`. Lowered from 3600 to 300 with meeting release: the steps are LIMIT-bounded and idempotent across replicas | Reference `300` (Kind overlay `10`) | `300` |
 | `GC_DRAIN_SECONDS` | **Yes** | Seconds GC keeps serving in-flight requests after SIGTERM; `0..=30`, must stay below `terminationGracePeriodSeconds` (35; a gc-test-utils test pins both). Missing, unparseable or out of range refuses boot (it used to be read with `unwrap_or(30)` and supplied by no manifest) | Reference `30` | `30` |
 | `GC_INACTIVITY_HOURS` | **Yes** | Backstop age floor: a row is ended only when its MC is no longer alive AND the row is older than this; >= 1 | Reference `1` | `1` |
 | `GC_RETENTION_DAYS` | **Yes** | Ended assignment rows are hard-deleted after this; >= 1 | Reference `7` | `7` |
+| `GC_MEETING_UNSTARTED_EXPIRY_SECONDS` | **Yes** | Path 3 of meeting release: a `scheduled` meeting never activated is `cancelled` (terminal) <= expiry + interval after `LEAST(COALESCE(scheduled_start_time, created_at), created_at + horizon)`. Also the earliest `scheduled_start_time` create accepts (now - expiry). Range [60, 2592000]. Kind keeps the reference value, so other suites' and demos' meetings are never cancelled between create and join | Reference `86400` | `86400` |
+| `GC_MEETING_MAX_SCHEDULE_AHEAD_SECONDS` | **Yes** | Scheduling horizon: create rejects a later `scheduled_start_time` (400), and the path-3 sweep clamps every row to `created_at + horizon`. Worst-case cap hold for a never-joined meeting = horizon + expiry + interval. Range [0, 31536000] (hard ceiling) | Reference `2592000` | `2592000` |
+| `GC_MEETING_ORPHAN_GRACE_SECONDS` | **Yes** | Path 2 of meeting release: an `active` meeting with no live-MC assignment is `ended` <= grace + interval after the later of the MC's last heartbeat and the meeting's last write (admission, assignment, or host settings PATCH). Range [`MC_STALENESS_THRESHOLD_SECONDS`, 86400], cross-validated at startup | Reference `600` (Kind overlay `45`) | `600` |
+| `GC_MEETING_SWEEP_BATCH_SIZE` | **Yes** | Rows per meeting-release sweep batch; [1, 10000] | Reference `500` | `500` |
+| `GC_MEETING_SWEEP_MAX_BATCHES_PER_TICK` | **Yes** | Batches per meeting-release step per tick; [1, 1000]. Exiting at the cap with a full last batch logs a WARN (backlog carried over, bound at risk) | Reference `20` | `20` |
+| `GC_MEETING_LOCK_TIMEOUT_MS` | **Yes** | `lock_timeout` for the meeting-lifecycle transactions (create, member re-admission, meeting end, sweep); [1, 30000]. A timeout is a retryable 503 `RETRY_LATER` (`error_type="lock_contention"`), never an org-limit refusal | Reference `2000` | `2000` |
 | `OTEL_COLLECTOR_ENDPOINT` | **Yes** | Telemetry-proxy forward base (bare `scheme://host:port`); an explicitly EMPTY value disables the proxy (503) | Reference `http://otel-collector.dark-tower:4318` | |
 | `TELEMETRY_PROXY_MAX_BYTES` | **Yes** | Telemetry proxy payload cap, bytes; > 0. env-test 31 reads the deployed value | Reference `262144` | `262144` |
 | `TELEMETRY_PROXY_RATE_LIMIT_PER_MINUTE` | **Yes** | Per-user (per pod) telemetry limit; > 0. env-test 31 reads the deployed value | Reference `60` | `60` |
