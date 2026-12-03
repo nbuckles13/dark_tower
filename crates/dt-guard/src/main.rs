@@ -36,6 +36,7 @@ use dt_guard::metric_coverage;
 use dt_guard::metric_labels;
 use dt_guard::mh_slot_model;
 use dt_guard::no_insecure_browser_flags;
+use dt_guard::plaintext_links;
 use dt_guard::proto_no_any;
 use dt_guard::proto_per_kind_fields;
 use dt_guard::release_build_profile;
@@ -298,6 +299,19 @@ enum Command {
         /// Emit single-line `EXPLAIN:` records per finding (ADR §7).
         #[arg(long)]
         explain: bool,
+    },
+    /// ADR-0041 §7 plaintext guard: no plaintext scheme or TLS-off setting on an
+    /// internal link, beyond the shrinking allow list.
+    PlaintextLinks {
+        /// Repository root for path resolution.
+        #[arg(long)]
+        root: PathBuf,
+        /// Emit single-line `EXPLAIN:` records per finding (ADR §7).
+        #[arg(long)]
+        explain: bool,
+        /// Print the tree's current matches (file, rule, count) and exit.
+        #[arg(long)]
+        list: bool,
     },
     /// Grafana datasources: UID-dedup + Loki-label consistency.
     GrafanaDatasources {
@@ -664,6 +678,17 @@ fn run(cli: Cli) -> Result<()> {
         Command::ApplicationMetrics { root, explain } => application_metrics::run(&root, explain),
         Command::InfrastructureMetrics { root, explain } => {
             infrastructure_metrics::run(&root, explain)
+        }
+        Command::PlaintextLinks {
+            root,
+            explain,
+            list,
+        } => {
+            if list {
+                plaintext_links::list(&root)
+            } else {
+                plaintext_links::run(&root, explain)
+            }
         }
         Command::GrafanaDatasources { root, explain } => grafana_datasources::run(&root, explain),
         Command::ClientMetricsExport { root, explain } => {
