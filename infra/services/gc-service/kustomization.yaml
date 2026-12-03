@@ -10,6 +10,10 @@ resources:
   - certificate.yaml
   # service-monitor.yaml NOT listed — requires Prometheus Operator CRD
 
+# The internal certificate policy (ADR-0041 §1), applied to this base's Certificate(s).
+components:
+  - ../../kubernetes/components/internal-tls
+
 # Content-addressed configuration (ADR-0038 §2). Generated, NOT a plain
 # ConfigMap resource: kustomize appends a hash of the rendered data to the name
 # and rewrites every configMapKeyRef to it, so a config change changes the pod
@@ -18,9 +22,6 @@ resources:
 # Env-file format: KEY=VALUE taken literally, so an empty value is `KEY=` and
 # values are never quoted (a quoted value keeps its quotes; `dt-guard` rejects it).
 
-# The internal certificate policy (ADR-0041 §1), applied to this base's Certificate(s).
-components:
-  - ../../kubernetes/components/internal-tls
 configMapGenerator:
   - name: gc-service-config
     namespace: dark-tower
