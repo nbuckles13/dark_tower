@@ -452,7 +452,7 @@ check_port() {
     local name="$1" port="$2"
     # A refused connection => cluster/NodePort down.
     # A TCP connect, not an HTTP request: it answers "is the listener up" for a
-    # plain listener (GC) and a TLS one (AC) alike, with nothing to verify.
+    # listener whether or not it speaks TLS (AC and GC do), with nothing to verify.
     if timeout 3 bash -c ": < /dev/tcp/127.0.0.1/${port}" 2>/dev/null; then
         pass "${name} reachable on 127.0.0.1:${port}"
     else
@@ -462,8 +462,8 @@ check_port() {
 check_port "AC" "$AC_PORT"
 check_port "GC" "$GC_PORT"
 
-# ─── Internal CA bundle (HARD FAIL — AC serves TLS only, ADR-0041) ──────────
-# The Vite dev proxy verifies AC's certificate for the AC service against this
+# ─── Internal CA bundle (HARD FAIL — AC and GC serve TLS only, ADR-0041) ────
+# The Vite dev proxy verifies AC's and GC's certificates for those services against this
 # bundle (packages/web-app/vite/internalTls.ts). Read from the cluster on every
 # run (a rebuilt cluster has a new CA); a public certificate list, not a secret.
 # In a PRIVATE directory (mktemp -d, mode 0700): this file is the trust anchor of
@@ -478,7 +478,7 @@ if kubectl get configmap internal-ca-bundle -n dark-tower -o 'jsonpath={.data.ca
     export DT_INTERNAL_CA_BUNDLE
     pass "internal CA bundle read from the cluster (${DT_INTERNAL_CA_BUNDLE})"
 else
-    fail "could not read the internal CA bundle (kubectl get configmap internal-ca-bundle -n dark-tower) — sign-in would fail at the dev proxy. Is the cluster up and deployed? (./infra/kind/scripts/setup.sh)"
+    fail "could not read the internal CA bundle (kubectl get configmap internal-ca-bundle -n dark-tower) — sign-in and every meeting call would fail at the dev proxy. Is the cluster up and deployed? (./infra/kind/scripts/setup.sh)"
 fi
 
 # ─── Cert fingerprints (HARD FAIL — the demonstrated audio path needs these) ──

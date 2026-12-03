@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -35,9 +36,23 @@ pub async fn connect_tls(
     port: u16,
     sni: ServerName<'static>,
 ) -> io::Result<TlsStream<TcpStream>> {
+    connect_tls_phased(config, host, port, sni, &AtomicBool::new(false)).await
+}
+
+/// [`connect_tls`], setting `handshaking` once the TCP connection is up — so a
+/// caller can tell a server that is not there (no handshake ever started) from
+/// a handshake that failed.
+async fn connect_tls_phased(
+    config: Arc<ClientConfig>,
+    host: &str,
+    port: u16,
+    sni: ServerName<'static>,
+    handshaking: &AtomicBool,
+) -> io::Result<TlsStream<TcpStream>> {
     let connect = async {
         let tcp = TcpStream::connect((host, port)).await?;
         tcp.set_nodelay(true)?;
+        handshaking.store(true, Ordering::Relaxed);
         TlsConnector::from(config).connect(sni, tcp).await
     };
     tokio::time::timeout(super::HANDSHAKE_TIMEOUT, connect)
@@ -128,10 +143,17 @@ impl tower::Service<Uri> for GrpcTlsConnector {
                 None => ServerName::try_from(host.clone())
                     .map_err(|_| invalid("endpoint host is not a valid server name"))?,
             };
-            connect_tls(config, &host, port, sni)
+            // A peer that is not there (connection refused, a pod restarting) is a
+            // connect failure, not a handshake failure: nothing is counted until
+            // the TCP connection is up.
+            let handshaking = AtomicBool::new(false);
+            connect_tls_phased(config, &host, port, sni, &handshaking)
                 .await
                 .map(TokioIo::new)
                 .inspect_err(|error| {
+                    if !handshaking.load(Ordering::Relaxed) {
+                        return;
+                    }
                     if let Some(reason) = unreported_failure(error) {
                         events.emit(TlsEvent::HandshakeFailed {
                             side: Side::Client,

@@ -129,6 +129,10 @@ pub struct Config {
     pub internal_tls_cert_path: String,
     /// Its private key (`tls.key`). REQUIRED.
     pub internal_tls_key_path: String,
+
+    /// How often the mounted internal TLS files are checked for a renewal
+    /// (ADR-0041 §2). REQUIRED.
+    pub internal_tls_reload_interval: std::time::Duration,
     /// AES-256 master key for encrypting private keys at rest.
     /// Must be exactly 32 bytes. Use `.expose_secret()` to access.
     pub master_key: SecretBox<Vec<u8>>,
@@ -196,6 +200,7 @@ impl Clone for Config {
             bind_address: self.bind_address.clone(),
             internal_tls_cert_path: self.internal_tls_cert_path.clone(),
             internal_tls_key_path: self.internal_tls_key_path.clone(),
+            internal_tls_reload_interval: self.internal_tls_reload_interval,
             master_key: SecretBox::new(Box::new(self.master_key.expose_secret().clone())),
             hash_secret: SecretBox::new(Box::new(self.hash_secret.expose_secret().clone())),
             otel_enabled: self.otel_enabled,
@@ -228,6 +233,10 @@ impl fmt::Debug for Config {
             .field("bind_address", &self.bind_address)
             .field("internal_tls_cert_path", &self.internal_tls_cert_path)
             .field("internal_tls_key_path", &self.internal_tls_key_path)
+            .field(
+                "internal_tls_reload_interval",
+                &self.internal_tls_reload_interval,
+            )
             .field("master_key", &"[REDACTED]")
             .field("hash_secret", &"[REDACTED]")
             .field("otel_enabled", &self.otel_enabled)
@@ -257,6 +266,9 @@ impl fmt::Debug for Config {
 pub enum ConfigError {
     #[error("Missing required environment variable: {0}")]
     MissingEnvVar(String),
+
+    #[error("Invalid internal TLS configuration: {0}")]
+    InvalidTlsConfig(String),
 
     #[error("Invalid master key format: {0}")]
     InvalidMasterKey(String),
@@ -320,6 +332,17 @@ impl Config {
             .get("INTERNAL_TLS_KEY_PATH")
             .ok_or_else(|| ConfigError::MissingEnvVar("INTERNAL_TLS_KEY_PATH".to_string()))?
             .clone();
+
+        // REQUIRED (ADR-0041 §2): how often the mounted TLS files are checked
+        // for a renewal.
+        let internal_tls_reload_interval = common::tls::parse_reload_interval(
+            "INTERNAL_TLS_RELOAD_INTERVAL_SECONDS",
+            vars.get("INTERNAL_TLS_RELOAD_INTERVAL_SECONDS")
+                .ok_or_else(|| {
+                    ConfigError::MissingEnvVar("INTERNAL_TLS_RELOAD_INTERVAL_SECONDS".to_string())
+                })?,
+        )
+        .map_err(ConfigError::InvalidTlsConfig)?;
 
         let master_key_base64 = vars
             .get("AC_MASTER_KEY")
@@ -614,6 +637,7 @@ impl Config {
             bind_address,
             internal_tls_cert_path,
             internal_tls_key_path,
+            internal_tls_reload_interval,
             master_key: SecretBox::new(Box::new(master_key)),
             hash_secret: SecretBox::new(Box::new(hash_secret)),
             otel_enabled,
@@ -785,6 +809,7 @@ pub(crate) mod test_support {
             ("BIND_ADDRESS", "0.0.0.0:8082"),
             ("INTERNAL_TLS_CERT_PATH", "/etc/internal-tls/tls.crt"),
             ("INTERNAL_TLS_KEY_PATH", "/etc/internal-tls/tls.key"),
+            ("INTERNAL_TLS_RELOAD_INTERVAL_SECONDS", "30"),
             (
                 "AC_HASH_SECRET",
                 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",

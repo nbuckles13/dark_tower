@@ -100,19 +100,28 @@ echo "Phase 3: Service Connectivity Check"
 echo "===================================="
 echo ""
 
+# GC serves TLS only (ADR-0041): the port-forward is dialled and GC's certificate
+# is verified for the GC service (infra/kind/scripts/lib/internal-tls.sh).
+# shellcheck source=../infra/kind/scripts/lib/internal-tls.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../infra/kind/scripts/lib/internal-tls.sh"
+GC_FORWARD="https://localhost:8080"
+internal_tls_expect "${GC_FORWARD}" "${GC_TLS_NAME}"
+
 info "3.1 Checking if port-forward is needed..."
-if ! curl -s http://localhost:8080/health > /dev/null 2>&1; then
+# A TCP connect first: "no port-forward" and "GC answered wrongly" are different
+# findings, and only the first is a reason to skip.
+if ! timeout 3 bash -c ': < /dev/tcp/localhost/8080' 2>/dev/null; then
     info "GC not accessible on localhost:8080"
     info "To test API, run: kubectl port-forward -n dark-tower svc/gc-service 8080:8080"
 else
     pass "GC accessible on localhost:8080"
 
     info "3.2 Testing GC health endpoint..."
-    HEALTH_RESPONSE=$(curl -s http://localhost:8080/health)
-    if echo "$HEALTH_RESPONSE" | grep -q "ok\|healthy"; then
+    if HEALTH_RESPONSE=$(internal_tls_curl "${GC_FORWARD}/health" -sS --max-time 5) \
+        && echo "$HEALTH_RESPONSE" | grep -q "ok\|healthy\|OK"; then
         pass "GC health check passed"
     else
-        fail "GC health check unexpected response: $HEALTH_RESPONSE"
+        fail "GC health check failed (verified https to localhost:8080 as ${GC_TLS_NAME}): ${HEALTH_RESPONSE:-no response}"
     fi
 fi
 echo ""
@@ -127,7 +136,9 @@ echo "  cargo test -p env-tests --features smoke,flows,resilience"
 echo ""
 echo "To test meeting creation (requires port-forward):"
 echo "  kubectl port-forward -n dark-tower svc/gc-service 8080:8080"
-echo "  curl -X POST http://localhost:8080/api/v1/meetings \\"
+echo "  kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\\.pem}' > /tmp/dt-ca.pem"
+echo "  curl --cacert /tmp/dt-ca.pem --connect-to ${GC_TLS_NAME}:8080:localhost:8080 \\"
+echo "    -X POST https://${GC_TLS_NAME}:8080/api/v1/meetings \\"
 echo "    -H 'Content-Type: application/json' \\"
 echo "    -d '{\"meeting_id\": \"test-oauth-meeting-001\"}'"
 echo ""

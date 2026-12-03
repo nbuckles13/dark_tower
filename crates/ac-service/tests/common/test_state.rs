@@ -42,6 +42,7 @@ pub fn make_app_state(pool: PgPool) -> Arc<AppState> {
         bind_address: "127.0.0.1:0".to_string(),
         internal_tls_cert_path: String::new(),
         internal_tls_key_path: String::new(),
+        internal_tls_reload_interval: common::tls::DEFAULT_RELOAD_INTERVAL,
         master_key: SecretBox::new(Box::new(master_key.clone())),
         hash_secret: SecretBox::new(Box::new(master_key)),
         otel_enabled: false,

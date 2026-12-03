@@ -177,6 +177,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind_address = config.bind_address.clone();
     let internal_tls_cert_path = config.internal_tls_cert_path.clone();
     let internal_tls_key_path = config.internal_tls_key_path.clone();
+    let tls_reload_interval = config.internal_tls_reload_interval;
     let drain_seconds = config.drain_seconds;
 
     // Create application state
@@ -208,7 +209,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let identity = common::tls::ServerIdentity::load(
         &internal_tls_cert_path,
         &internal_tls_key_path,
-        common::tls::DEFAULT_RELOAD_INTERVAL,
+        tls_reload_interval,
         Some(Arc::clone(&on_tls_event)),
     )
     .map_err(|e| {

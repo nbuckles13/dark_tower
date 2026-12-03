@@ -2702,7 +2702,7 @@ host_url_of() {  # <service dir> <kind config>
   printf '%s://%s:%s' "$scheme" "$la" "$hp"
 }
 D8C_AC="$(host_url_of ac-service "$STATIC_KIND_CONFIG")"; D8C_GC="$(host_url_of gc-service "$STATIC_KIND_CONFIG")"
-assert_rc "mh-removed-fixture-urls-extracted" 0 "$([[ "$D8C_AC" =~ ^https://127\.0\.0\.1:[0-9]+$ && "$D8C_GC" =~ ^http://127\.0\.0\.1:[0-9]+$ && "$D8C_AC" != "$D8C_GC" ]] && echo 0 || echo "1 (ac='${D8C_AC}' gc='${D8C_GC}')")"
+assert_rc "mh-removed-fixture-urls-extracted" 0 "$([[ "$D8C_AC" =~ ^https://127\.0\.0\.1:[0-9]+$ && "$D8C_GC" =~ ^https://127\.0\.0\.1:[0-9]+$ && "$D8C_AC" != "$D8C_GC" ]] && echo 0 || echo "1 (ac='${D8C_AC}' gc='${D8C_GC}')")"
 # One poll on the fake clock: B = 1s (deadline = first clock read + 1), bounded like every dstep.
 D8C_ONE_POLL=(STUB_GC_INTERVAL_MS=1000 STUB_GC_MULTIPLIER=1 "D4_PATH=${FAKE_CLOCK_PATH}" DSTEP_TIMEOUT=10)
 D8C_TOKEN_LINE="DEPLOY_FAILED REASON=mh-removed-still-selectable MH_TOKEN=- SLOT=- WORKLOADS=deployment/gc-service"
@@ -2723,19 +2723,20 @@ assert_status "mh-removed-shrink-revocation-logged" "Revoked the temporary AC cl
 # create, narrow, the client's token, ONE GC read, revoke.
 settle
 assert_rc "mh-removed-first-read-rc" 0 "$rc"
-# AC is https (ADR-0041): curl is given the SERVICE name in the URL (what the certificate is
-# verified for), the forwarded address in --connect-to, and the CA bundle. GC is still plain.
+# AC and GC are https (ADR-0041): curl is given the SERVICE name in the URL (what the
+# certificate is verified for), the forwarded address in --connect-to, and the CA bundle.
 D8C_AC_TLS="https://ac-service.dark-tower.svc.cluster.local:${D8C_AC##*:}"
+D8C_GC_TLS="https://gc-service.dark-tower.svc.cluster.local:${D8C_GC##*:}"
 want_calls="POST ${D8C_AC_TLS}/api/v1/auth/service/token
 POST ${D8C_AC_TLS}/api/v1/admin/clients
 PUT ${D8C_AC_TLS}/api/v1/admin/clients/${D4_CLIENT_UUID}
 POST ${D8C_AC_TLS}/api/v1/auth/service/token
-GET ${D8C_GC}/api/v1/media-handlers/selectable
+GET ${D8C_GC_TLS}/api/v1/media-handlers/selectable
 DELETE ${D8C_AC_TLS}/api/v1/admin/clients/${D4_CLIENT_UUID}"
 assert_rc "mh-removed-first-read-exact-exchange" 0 "$([[ "$(cat "${MARK}/curl.calls" 2>/dev/null)" == "$want_calls" ]] && echo 0 || echo "1 ($(tr '\n' ';' < "${MARK}/curl.calls" 2>/dev/null))")"
 # Every AC call is verified: the bundle, and the address the service name is dialled at.
 assert_rc "mh-removed-ac-calls-verified-for-the-service" 5 "$(grep -c -- "--cacert /dev/fd/[0-9]* --connect-to ac-service.dark-tower.svc.cluster.local:${D8C_AC##*:}:${D8C_AC#https://} ${D8C_AC_TLS}/" "${MARK}/curl.argv" 2>/dev/null)"
-assert_absent "mh-removed-gc-call-not-rewritten" "--connect-to gc" "$(cat "${MARK}/curl.argv" 2>/dev/null)"
+assert_rc "mh-removed-gc-call-verified-for-the-service" 1 "$(grep -c -- "--cacert /dev/fd/[0-9]* --connect-to gc-service.dark-tower.svc.cluster.local:${D8C_GC##*:}:${D8C_GC#https://} ${D8C_GC_TLS}/" "${MARK}/curl.argv" 2>/dev/null)"
 # The client is an EPHEMERAL media-handler narrowed to exactly GC's fleet-read scope (the stub
 # refuses any other create/narrow body with a 400, which would fail the wait).
 assert_status "mh-removed-client-type" 'POST {"service_type":"media-handler","ephemeral":true}' "$(cat "${MARK}/curl.bodies" 2>/dev/null)"
@@ -2923,6 +2924,15 @@ ac_tls_names="$(
 assert_rc "ac-tls-name-four-copies-found" 4 "$(grep -c . <<< "$ac_tls_names")"
 assert_rc "ac-tls-name-copies-agree" 1 "$(sort -u <<< "$ac_tls_names" | grep -c .)"
 assert_rc "ac-tls-name-is-on-the-certificate" 0 "$(grep -qxF "    - $(head -n1 <<< "$ac_tls_names")" "${REPO_ROOT}/infra/services/ac-service/certificate.yaml" && echo 0 || echo 1)"
+gc_tls_names="$(
+  sed -nE 's/^GC_TLS_NAME="([^"]+)"$/\1/p' "${REPO_ROOT}/infra/kind/scripts/lib/internal-tls.sh"
+  sed -nE 's/^pub const GC_TLS_NAME: &str = "([^"]+)";$/\1/p' "${REPO_ROOT}/crates/env-tests/src/cluster.rs"
+  sed -nE "s/^export const GC_TLS_NAME = '([^']+)';\$/\1/p" "${REPO_ROOT}/packages/web-app/vite/internalTls.ts"
+  awk "/job_name: 'gc-service'/ {j = 1} j && /server_name:/ {print \$2; exit}" "${REPO_ROOT}/infra/kubernetes/observability/prometheus.yml"
+)"
+assert_rc "gc-tls-name-four-copies-found" 4 "$(grep -c . <<< "$gc_tls_names")"
+assert_rc "gc-tls-name-copies-agree" 1 "$(sort -u <<< "$gc_tls_names" | grep -c .)"
+assert_rc "gc-tls-name-is-on-the-certificate" 0 "$(grep -qxF "    - $(head -n1 <<< "$gc_tls_names")" "${REPO_ROOT}/infra/services/gc-service/certificate.yaml" && echo 0 || echo 1)"
 
 # service_host_url DERIVES the address (render nodePort -> kind-config host mapping): a devloop
 # cluster's config moves it to the gateway, and a config that does not publish the node port is

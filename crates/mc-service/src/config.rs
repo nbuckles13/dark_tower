@@ -338,6 +338,10 @@ pub struct Config {
     /// REQUIRED.
     pub internal_ca_bundle_path: String,
 
+    /// How often the mounted internal TLS files are checked for a renewal
+    /// (ADR-0041 §2). REQUIRED.
+    pub internal_tls_reload_interval: std::time::Duration,
+
     /// Path to TLS certificate file (PEM) for WebTransport server.
     /// Required environment variable: `MC_TLS_CERT_PATH`.
     pub tls_cert_path: String,
@@ -537,6 +541,10 @@ impl fmt::Debug for Config {
             .field("client_secret", &"[REDACTED]")
             .field("ac_jwks_url", &self.ac_jwks_url)
             .field("internal_ca_bundle_path", &self.internal_ca_bundle_path)
+            .field(
+                "internal_tls_reload_interval",
+                &self.internal_tls_reload_interval,
+            )
             .field("tls_cert_path", &self.tls_cert_path)
             .field("tls_key_path", &self.tls_key_path)
             .field("grpc_advertise_address", &self.grpc_advertise_address)
@@ -611,6 +619,7 @@ impl Config {
         for (key, url) in [
             ("AC_ENDPOINT", &self.ac_endpoint),
             ("AC_JWKS_URL", &self.ac_jwks_url),
+            ("GC_GRPC_URL", &self.gc_grpc_url),
         ] {
             common::tls::require_https(key, url).map_err(ConfigError::PlaintextInternalUrl)?;
         }
@@ -662,6 +671,17 @@ impl Config {
             .get("INTERNAL_CA_BUNDLE_PATH")
             .ok_or_else(|| ConfigError::MissingEnvVar("INTERNAL_CA_BUNDLE_PATH".to_string()))?
             .clone();
+
+        // REQUIRED (ADR-0041 §2): how often the mounted TLS files are checked
+        // for a renewal.
+        let internal_tls_reload_interval = common::tls::parse_reload_interval(
+            "INTERNAL_TLS_RELOAD_INTERVAL_SECONDS",
+            vars.get("INTERNAL_TLS_RELOAD_INTERVAL_SECONDS")
+                .ok_or_else(|| {
+                    ConfigError::MissingEnvVar("INTERNAL_TLS_RELOAD_INTERVAL_SECONDS".to_string())
+                })?,
+        )
+        .map_err(ConfigError::InvalidValue)?;
 
         // Basic validation: JWKS URL must use http:// or https://
         if !ac_jwks_url.starts_with("http://") && !ac_jwks_url.starts_with("https://") {
@@ -1195,6 +1215,7 @@ impl Config {
             client_secret,
             ac_jwks_url,
             internal_ca_bundle_path,
+            internal_tls_reload_interval,
             tls_cert_path,
             tls_key_path,
             grpc_advertise_address,
@@ -1362,10 +1383,14 @@ mod tests {
             "AC_JWKS_URL".to_string(),
             "https://ac-service.dark-tower:8082/x".to_string(),
         );
+        vars.insert(
+            "GC_GRPC_URL".to_string(),
+            "https://gc-service.dark-tower:50051".to_string(),
+        );
         let config = Config::from_vars(&vars).expect("config");
         config.require_tls_internal_urls().expect("https passes");
 
-        for key in ["AC_ENDPOINT", "AC_JWKS_URL"] {
+        for key in ["AC_ENDPOINT", "AC_JWKS_URL", "GC_GRPC_URL"] {
             let mut vars = vars.clone();
             vars.insert(
                 key.to_string(),
@@ -1408,6 +1433,10 @@ mod tests {
             (
                 "INTERNAL_CA_BUNDLE_PATH".to_string(),
                 "/etc/internal-ca/ca-bundle.pem".to_string(),
+            ),
+            (
+                "INTERNAL_TLS_RELOAD_INTERVAL_SECONDS".to_string(),
+                "30".to_string(),
             ),
             ("MC_TLS_CERT_PATH".to_string(), "/dev/null".to_string()),
             ("MC_TLS_KEY_PATH".to_string(), "/dev/null".to_string()),

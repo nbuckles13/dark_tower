@@ -1728,6 +1728,10 @@ pub struct Config {
     /// REQUIRED.
     pub internal_ca_bundle_path: String,
 
+    /// How often the mounted internal TLS files are checked for a renewal
+    /// (ADR-0041 §2). REQUIRED.
+    pub internal_tls_reload_interval: std::time::Duration,
+
     /// `media_dial` `exp`/`iat` clock-skew tolerance (env
     /// `MH_MEDIA_DIAL_CLOCK_SKEW_SECONDS`, REQUIRED, 0..=60; ADR-0039 §5).
     pub media_dial_clock_skew_seconds: u64,
@@ -1882,6 +1886,10 @@ impl fmt::Debug for Config {
             )
             .field("ac_jwks_url", &self.ac_jwks_url)
             .field("internal_ca_bundle_path", &self.internal_ca_bundle_path)
+            .field(
+                "internal_tls_reload_interval",
+                &self.internal_tls_reload_interval,
+            )
             .field(
                 "media_dial_clock_skew_seconds",
                 &self.media_dial_clock_skew_seconds,
@@ -2246,6 +2254,7 @@ impl Config {
         for (key, url) in [
             ("AC_ENDPOINT", &self.ac_endpoint),
             ("AC_JWKS_URL", &self.ac_jwks_url),
+            ("GC_GRPC_URL", &self.gc_grpc_url),
         ] {
             common::tls::require_https(key, url).map_err(ConfigError::PlaintextInternalUrl)?;
         }
@@ -2354,6 +2363,17 @@ impl Config {
             .get("INTERNAL_CA_BUNDLE_PATH")
             .ok_or_else(|| ConfigError::MissingEnvVar("INTERNAL_CA_BUNDLE_PATH".to_string()))?
             .clone();
+
+        // REQUIRED (ADR-0041 §2): how often the mounted TLS files are checked
+        // for a renewal.
+        let internal_tls_reload_interval = common::tls::parse_reload_interval(
+            "INTERNAL_TLS_RELOAD_INTERVAL_SECONDS",
+            vars.get("INTERNAL_TLS_RELOAD_INTERVAL_SECONDS")
+                .ok_or_else(|| {
+                    ConfigError::MissingEnvVar("INTERNAL_TLS_RELOAD_INTERVAL_SECONDS".to_string())
+                })?,
+        )
+        .map_err(ConfigError::InvalidValue)?;
 
         // Basic validation: JWKS URL must use http:// or https://
         if !ac_jwks_url.starts_with("http://") && !ac_jwks_url.starts_with("https://") {
@@ -2907,6 +2927,7 @@ impl Config {
             webtransport_advertise_address,
             ac_jwks_url,
             internal_ca_bundle_path,
+            internal_tls_reload_interval,
             media_dial_clock_skew_seconds,
             max_pending_connections_per_participant,
             max_connections,
@@ -2977,10 +2998,14 @@ mod tests {
             "AC_JWKS_URL".to_string(),
             "https://ac-service.dark-tower:8082/x".to_string(),
         );
+        vars.insert(
+            "GC_GRPC_URL".to_string(),
+            "https://gc-service.dark-tower:50051".to_string(),
+        );
         let config = Config::from_vars(&vars).expect("config");
         config.require_tls_internal_urls().expect("https passes");
 
-        for key in ["AC_ENDPOINT", "AC_JWKS_URL"] {
+        for key in ["AC_ENDPOINT", "AC_JWKS_URL", "GC_GRPC_URL"] {
             let mut vars = vars.clone();
             vars.insert(
                 key.to_string(),
@@ -3029,6 +3054,10 @@ mod tests {
             (
                 "INTERNAL_CA_BUNDLE_PATH".to_string(),
                 "/etc/internal-ca/ca-bundle.pem".to_string(),
+            ),
+            (
+                "INTERNAL_TLS_RELOAD_INTERVAL_SECONDS".to_string(),
+                "30".to_string(),
             ),
             // meeting-end-safety P2: REQUIRED topology/behaviour keys (no
             // Rust default); the base config.env's values.

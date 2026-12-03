@@ -85,6 +85,7 @@ impl TestAuthServer {
             // TLS listener is `main`'s (ADR-0041) and is exercised by the env-tests.
             internal_tls_cert_path: String::new(),
             internal_tls_key_path: String::new(),
+            internal_tls_reload_interval: common::tls::DEFAULT_RELOAD_INTERVAL,
             master_key: SecretBox::new(Box::new(master_key.clone())),
             hash_secret: SecretBox::new(Box::new(master_key.clone())), // Use same as master_key for tests
             otel_enabled: false,

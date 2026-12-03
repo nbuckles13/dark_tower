@@ -102,6 +102,7 @@ impl GcClient {
         token_rx: TokenReceiver,
         config: Config,
         routing: Arc<RoutingTable>,
+        connector: common::tls::GrpcTlsConnector,
     ) -> Result<Self, MhError> {
         let channel = Endpoint::from_shared(gc_endpoint.clone())
             .map_err(|e| {
@@ -114,7 +115,8 @@ impl GcClient {
             })?
             .connect_timeout(GC_CONNECT_TIMEOUT)
             .timeout(GC_RPC_TIMEOUT)
-            .connect()
+            // ADR-0041: GC is dialled over TLS and verified for its service name.
+            .connect_with_connector(connector)
             .await
             .map_err(|e| {
                 warn!(

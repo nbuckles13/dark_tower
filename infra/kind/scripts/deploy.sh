@@ -1770,9 +1770,9 @@ wait_removed_mh_unselectable() {
         mh_settle_failed
         return 1
     fi
-    # AC is reached at a forwarded address and verified as the AC service
-    # (lib/internal-tls.sh).
-    if ! internal_tls_expect "${ac_url}" "${AC_TLS_NAME}"; then
+    # AC and GC are reached at forwarded addresses and verified as the AC and
+    # GC services (lib/internal-tls.sh).
+    if ! internal_tls_expect "${ac_url}" "${AC_TLS_NAME}" || ! internal_tls_expect "${gc_url}" "${GC_TLS_NAME}"; then
         mh_settle_failed
         return 1
     fi

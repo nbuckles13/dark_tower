@@ -413,6 +413,11 @@ spec:
             configMapKeyRef:
               name: mh-service-config
               key: INTERNAL_CA_BUNDLE_PATH
+        - name: INTERNAL_TLS_RELOAD_INTERVAL_SECONDS
+          valueFrom:
+            configMapKeyRef:
+              name: mh-service-config
+              key: INTERNAL_TLS_RELOAD_INTERVAL_SECONDS
         # TLS certificate paths for WebTransport (QUIC/HTTP3)
         - name: MH_TLS_CERT_PATH
           valueFrom:

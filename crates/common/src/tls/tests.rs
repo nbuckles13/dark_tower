@@ -555,17 +555,57 @@ async fn a_replayed_certificate_without_its_key_is_refused_and_counted() {
         result.is_err(),
         "a certificate without its key must not pass"
     );
-    assert!(
-        recorder.events().iter().any(|e| matches!(
-            e,
-            TlsEvent::HandshakeFailed {
-                side: Side::Client,
-                ..
-            }
-        )),
+    // Counted as a bad certificate, not as an unknown CA: the bundle is fine.
+    assert_eq!(
+        recorder.events().last(),
+        Some(&TlsEvent::HandshakeFailed {
+            side: Side::Client,
+            reason: HandshakeFailure::BadCertificate,
+        }),
         "{:?}",
         recorder.events()
     );
+}
+
+/// A server that is not there is a connect failure, not a handshake failure:
+/// a peer restarting must not look like a TLS problem.
+#[tokio::test]
+async fn a_refused_connection_is_not_counted_as_a_handshake_failure() {
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = closed.local_addr().unwrap();
+    drop(closed);
+    let ca = TestCa::new();
+    let dir = tempfile::tempdir().unwrap();
+    let files = TlsFiles::write(dir.path(), &ca.server_cert(&[MC]), ca.ca_pem());
+    let recorder = Recorder::default();
+    let mut connector = files
+        .bundle(recorder.callback())
+        .grpc_connector(&VerifyName::Service(MC.to_owned()))
+        .unwrap();
+    let before = recorder.events().len();
+    assert!(
+        tower::Service::call(&mut connector, format!("https://{addr}").parse().unwrap())
+            .await
+            .is_err()
+    );
+    assert_eq!(recorder.events().len(), before, "{:?}", recorder.events());
+}
+
+#[test]
+fn a_reload_interval_is_a_bounded_number_of_seconds() {
+    use super::parse_reload_interval;
+    assert_eq!(
+        parse_reload_interval("K", "30"),
+        Ok(Duration::from_secs(30))
+    );
+    assert_eq!(
+        parse_reload_interval("K", " 3600 "),
+        Ok(Duration::from_secs(3600))
+    );
+    for bad in ["0", "3601", "30s", "", "-1", "1.5"] {
+        let error = parse_reload_interval("K", bad).expect_err(bad);
+        assert!(error.starts_with("K must be"), "{error}");
+    }
 }
 
 #[tokio::test]

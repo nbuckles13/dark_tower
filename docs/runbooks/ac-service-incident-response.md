@@ -813,7 +813,8 @@ ac $AC/ready
 # Should show database: "healthy"
 
 # 5. Monitor metrics for 15 minutes
-watch -n 10 'ac $AC/metrics | grep -E "ac_token_issuance|ac_db_query|ac_errors"'
+# (a loop in THIS shell: `watch` runs its command in a new shell, where the `ac` helper does not exist)
+while sleep 10; do clear; ac $AC/metrics | grep -E "ac_token_issuance|ac_db_query|ac_errors"; done
 ```
 
 ---

@@ -375,6 +375,7 @@ fn test_config(gc_url: &str) -> Config {
         client_secret: SecretString::from("test-client-secret"),
         ac_jwks_url: "https://ac.example.com/.well-known/jwks.json".to_string(),
         internal_ca_bundle_path: String::new(),
+        internal_tls_reload_interval: common::tls::DEFAULT_RELOAD_INTERVAL,
         tls_cert_path: "/dev/null".to_string(),
         tls_key_path: "/dev/null".to_string(),
         grpc_advertise_address: "http://localhost:50052".to_string(),
@@ -401,6 +402,14 @@ fn test_config(gc_url: &str) -> Config {
     }
 }
 
+/// The TLS fixture every mock GC in this file serves with and every client
+/// verifies against: production dials GC over TLS only (ADR-0041), so the
+/// tests do too. Clients dial 127.0.0.1 and verify the service name.
+fn gc_tls() -> &'static common::tls::testing::TestTls {
+    static TLS: std::sync::OnceLock<common::tls::testing::TestTls> = std::sync::OnceLock::new();
+    TLS.get_or_init(|| common::tls::testing::TestTls::new("gc-service.test"))
+}
+
 async fn start_mock_gc_server(mock_gc: MockGcServer) -> (SocketAddr, CancellationToken) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -408,7 +417,7 @@ async fn start_mock_gc_server(mock_gc: MockGcServer) -> (SocketAddr, Cancellatio
     let cancel_token_clone = cancel_token.clone();
 
     // Convert tokio listener to tonic-compatible incoming stream
-    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let incoming = gc_tls().grpc_incoming(listener);
 
     let server = Server::builder()
         .add_service(GlobalControllerServiceServer::new(mock_gc))
@@ -435,11 +444,13 @@ async fn test_gc_client_registration_success() {
     let mock_gc = MockGcServer::accepting();
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
 
-    let gc_url = format!("http://{}", addr);
+    let gc_url = format!("https://{}", addr);
     let config = test_config(&gc_url);
     let token_rx = test_token_receiver();
 
-    let gc_client = GcClient::new(gc_url, token_rx, config).await.unwrap();
+    let gc_client = GcClient::new(gc_url, token_rx, config, gc_tls().grpc_connector())
+        .await
+        .unwrap();
 
     assert!(!gc_client.is_registered());
 
@@ -455,11 +466,13 @@ async fn test_gc_client_registration_rejected() {
     let mock_gc = MockGcServer::rejecting();
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
 
-    let gc_url = format!("http://{}", addr);
+    let gc_url = format!("https://{}", addr);
     let config = test_config(&gc_url);
     let token_rx = test_token_receiver();
 
-    let gc_client = GcClient::new(gc_url, token_rx, config).await.unwrap();
+    let gc_client = GcClient::new(gc_url, token_rx, config, gc_tls().grpc_connector())
+        .await
+        .unwrap();
 
     let result = gc_client.register().await;
     assert!(result.is_err());
@@ -474,11 +487,11 @@ async fn test_gc_client_registration_content() {
     let mock_gc = MockGcServer::accepting().with_registration_channel(registration_tx);
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
 
-    let gc_url = format!("http://{}", addr);
+    let gc_url = format!("https://{}", addr);
     let config = test_config(&gc_url);
     let token_rx = test_token_receiver();
 
-    let gc_client = GcClient::new(gc_url, token_rx, config.clone())
+    let gc_client = GcClient::new(gc_url, token_rx, config.clone(), gc_tls().grpc_connector())
         .await
         .unwrap();
 
@@ -512,10 +525,15 @@ async fn registration_requires_a_positive_max_exclude_cap_and_reregistration_ref
     let cap = Arc::clone(&mock_gc.max_exclude_handler_ids);
     cap.store(0, Ordering::SeqCst);
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
-    let gc_url = format!("http://{addr}");
-    let gc_client = GcClient::new(gc_url.clone(), test_token_receiver(), test_config(&gc_url))
-        .await
-        .unwrap();
+    let gc_url = format!("https://{addr}");
+    let gc_client = GcClient::new(
+        gc_url.clone(),
+        test_token_receiver(),
+        test_config(&gc_url),
+        gc_tls().grpc_connector(),
+    )
+    .await
+    .unwrap();
     match gc_client.register().await {
         Err(McError::Config(msg)) => assert!(
             msg.contains("max_exclude_handler_ids"),
@@ -561,11 +579,16 @@ async fn acquire_media_handler_request_and_status_classes() {
     let reply = Arc::clone(&mock_gc.acquire_reply);
     let requests = Arc::clone(&mock_gc.acquire_requests);
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
-    let gc_url = format!("http://{addr}");
+    let gc_url = format!("https://{addr}");
     let config = test_config(&gc_url);
-    let gc_client = GcClient::new(gc_url, test_token_receiver(), config.clone())
-        .await
-        .unwrap();
+    let gc_client = GcClient::new(
+        gc_url,
+        test_token_receiver(),
+        config.clone(),
+        gc_tls().grpc_connector(),
+    )
+    .await
+    .unwrap();
 
     let assignment = MhAssignment {
         mh_id: "mh-new".to_string(),
@@ -712,10 +735,15 @@ async fn a_hung_gc_times_out_into_a_retryable_failure() {
     let reply = Arc::clone(&mock_gc.acquire_reply);
     let requests = Arc::clone(&mock_gc.acquire_requests);
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
-    let gc_url = format!("http://{addr}");
-    let gc_client = GcClient::new(gc_url.clone(), test_token_receiver(), test_config(&gc_url))
-        .await
-        .unwrap();
+    let gc_url = format!("https://{addr}");
+    let gc_client = GcClient::new(
+        gc_url.clone(),
+        test_token_receiver(),
+        test_config(&gc_url),
+        gc_tls().grpc_connector(),
+    )
+    .await
+    .unwrap();
     gc_client.register().await.unwrap(); // the connection is up
     *reply.lock().unwrap() = AcquireReply::Hang;
     tokio::time::pause();
@@ -750,11 +778,11 @@ async fn test_gc_client_fast_heartbeat() {
     let mock_gc = MockGcServer::accepting().with_fast_heartbeat_channel(heartbeat_tx);
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
 
-    let gc_url = format!("http://{}", addr);
+    let gc_url = format!("https://{}", addr);
     let config = test_config(&gc_url);
     let token_rx = test_token_receiver();
 
-    let gc_client = GcClient::new(gc_url, token_rx, config.clone())
+    let gc_client = GcClient::new(gc_url, token_rx, config.clone(), gc_tls().grpc_connector())
         .await
         .unwrap();
 
@@ -785,11 +813,11 @@ async fn test_gc_client_comprehensive_heartbeat() {
     let mock_gc = MockGcServer::accepting().with_comprehensive_heartbeat_channel(heartbeat_tx);
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
 
-    let gc_url = format!("http://{}", addr);
+    let gc_url = format!("https://{}", addr);
     let config = test_config(&gc_url);
     let token_rx = test_token_receiver();
 
-    let gc_client = GcClient::new(gc_url, token_rx, config.clone())
+    let gc_client = GcClient::new(gc_url, token_rx, config.clone(), gc_tls().grpc_connector())
         .await
         .unwrap();
 
@@ -825,11 +853,11 @@ async fn test_gc_client_comprehensive_heartbeat_sends_unavailable_readings_unset
     let mock_gc = MockGcServer::accepting().with_comprehensive_heartbeat_channel(heartbeat_tx);
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
 
-    let gc_url = format!("http://{}", addr);
+    let gc_url = format!("https://{}", addr);
     let config = test_config(&gc_url);
     let token_rx = test_token_receiver();
 
-    let gc_client = GcClient::new(gc_url, token_rx, config.clone())
+    let gc_client = GcClient::new(gc_url, token_rx, config.clone(), gc_tls().grpc_connector())
         .await
         .unwrap();
 
@@ -858,11 +886,13 @@ async fn test_gc_client_heartbeat_skipped_when_not_registered() {
     let mock_gc = MockGcServer::accepting();
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
 
-    let gc_url = format!("http://{}", addr);
+    let gc_url = format!("https://{}", addr);
     let config = test_config(&gc_url);
     let token_rx = test_token_receiver();
 
-    let gc_client = GcClient::new(gc_url, token_rx, config).await.unwrap();
+    let gc_client = GcClient::new(gc_url, token_rx, config, gc_tls().grpc_connector())
+        .await
+        .unwrap();
 
     // Don't register - heartbeat should be skipped
     assert!(!gc_client.is_registered());
@@ -896,11 +926,13 @@ async fn test_gc_client_heartbeat_intervals_from_gc() {
     let mock_gc = MockGcServer::accepting().with_heartbeat_intervals(5000, 15000);
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
 
-    let gc_url = format!("http://{}", addr);
+    let gc_url = format!("https://{}", addr);
     let config = test_config(&gc_url);
     let token_rx = test_token_receiver();
 
-    let gc_client = GcClient::new(gc_url, token_rx, config).await.unwrap();
+    let gc_client = GcClient::new(gc_url, token_rx, config, gc_tls().grpc_connector())
+        .await
+        .unwrap();
 
     gc_client.register().await.unwrap();
 
@@ -977,11 +1009,13 @@ async fn test_heartbeat_not_found_detection() {
     let mock_gc = MockGcServer::new_with_behavior(MockBehavior::NotFound);
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
 
-    let gc_url = format!("http://{addr}");
+    let gc_url = format!("https://{addr}");
     let config = test_config(&gc_url);
     let token_rx = test_token_receiver();
 
-    let gc_client = GcClient::new(gc_url, token_rx, config).await.unwrap();
+    let gc_client = GcClient::new(gc_url, token_rx, config, gc_tls().grpc_connector())
+        .await
+        .unwrap();
 
     // Mark as registered (bypass registration)
     gc_client.register().await.unwrap();
@@ -1009,11 +1043,13 @@ async fn test_comprehensive_heartbeat_not_found_detection() {
     let mock_gc = MockGcServer::new_with_behavior(MockBehavior::NotFound);
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
 
-    let gc_url = format!("http://{addr}");
+    let gc_url = format!("https://{addr}");
     let config = test_config(&gc_url);
     let token_rx = test_token_receiver();
 
-    let gc_client = GcClient::new(gc_url, token_rx, config).await.unwrap();
+    let gc_client = GcClient::new(gc_url, token_rx, config, gc_tls().grpc_connector())
+        .await
+        .unwrap();
 
     gc_client.register().await.unwrap();
 
@@ -1041,11 +1077,13 @@ async fn test_attempt_reregistration_success() {
     let mock_gc = MockGcServer::new();
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
 
-    let gc_url = format!("http://{addr}");
+    let gc_url = format!("https://{addr}");
     let config = test_config(&gc_url);
     let token_rx = test_token_receiver();
 
-    let gc_client = GcClient::new(gc_url, token_rx, config).await.unwrap();
+    let gc_client = GcClient::new(gc_url, token_rx, config, gc_tls().grpc_connector())
+        .await
+        .unwrap();
 
     // Don't call register() initially - simulate MC that lost registration
 
@@ -1070,11 +1108,13 @@ async fn test_attempt_reregistration_after_not_found() {
     let mock_gc = MockGcServer::new_with_behavior(MockBehavior::NotFoundThenAccept);
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
 
-    let gc_url = format!("http://{addr}");
+    let gc_url = format!("https://{addr}");
     let config = test_config(&gc_url);
     let token_rx = test_token_receiver();
 
-    let gc_client = GcClient::new(gc_url, token_rx, config).await.unwrap();
+    let gc_client = GcClient::new(gc_url, token_rx, config, gc_tls().grpc_connector())
+        .await
+        .unwrap();
 
     // Initial registration
     gc_client.register().await.unwrap();
@@ -1117,10 +1157,12 @@ async fn gc_fast_heartbeat_success_records_status_success_type_fast() {
 
     let mock_gc = MockGcServer::accepting();
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
-    let gc_url = format!("http://{}", addr);
+    let gc_url = format!("https://{}", addr);
     let config = test_config(&gc_url);
     let token_rx = test_token_receiver();
-    let gc_client = GcClient::new(gc_url, token_rx, config).await.unwrap();
+    let gc_client = GcClient::new(gc_url, token_rx, config, gc_tls().grpc_connector())
+        .await
+        .unwrap();
     gc_client.register().await.unwrap();
 
     let snap = MetricAssertion::snapshot();
@@ -1156,10 +1198,12 @@ async fn gc_comprehensive_heartbeat_success_records_status_success_type_comprehe
 
     let mock_gc = MockGcServer::accepting();
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
-    let gc_url = format!("http://{}", addr);
+    let gc_url = format!("https://{}", addr);
     let config = test_config(&gc_url);
     let token_rx = test_token_receiver();
-    let gc_client = GcClient::new(gc_url, token_rx, config).await.unwrap();
+    let gc_client = GcClient::new(gc_url, token_rx, config, gc_tls().grpc_connector())
+        .await
+        .unwrap();
     gc_client.register().await.unwrap();
 
     let snap = MetricAssertion::snapshot();
@@ -1192,10 +1236,12 @@ async fn gc_fast_heartbeat_error_records_status_error_type_fast() {
     // at `gc_client.rs:376` fires `record_gc_heartbeat("error", "fast")`.
     let mock_gc = MockGcServer::accepting();
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
-    let gc_url = format!("http://{}", addr);
+    let gc_url = format!("https://{}", addr);
     let config = test_config(&gc_url);
     let token_rx = test_token_receiver();
-    let gc_client = GcClient::new(gc_url, token_rx, config).await.unwrap();
+    let gc_client = GcClient::new(gc_url, token_rx, config, gc_tls().grpc_connector())
+        .await
+        .unwrap();
     gc_client.register().await.unwrap();
 
     cancel_token.cancel();
@@ -1222,10 +1268,12 @@ async fn gc_comprehensive_heartbeat_error_records_status_error_type_comprehensiv
 
     let mock_gc = MockGcServer::accepting();
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
-    let gc_url = format!("http://{}", addr);
+    let gc_url = format!("https://{}", addr);
     let config = test_config(&gc_url);
     let token_rx = test_token_receiver();
-    let gc_client = GcClient::new(gc_url, token_rx, config).await.unwrap();
+    let gc_client = GcClient::new(gc_url, token_rx, config, gc_tls().grpc_connector())
+        .await
+        .unwrap();
     gc_client.register().await.unwrap();
 
     cancel_token.cancel();
@@ -1272,10 +1320,15 @@ fn ended(meeting_id: &str) -> EndedMeeting {
 
 async fn connected_client(mock_gc: MockGcServer) -> (Arc<GcClient>, CancellationToken) {
     let (addr, cancel_token) = start_mock_gc_server(mock_gc).await;
-    let gc_url = format!("http://{addr}");
-    let gc_client = GcClient::new(gc_url.clone(), test_token_receiver(), test_config(&gc_url))
-        .await
-        .unwrap();
+    let gc_url = format!("https://{addr}");
+    let gc_client = GcClient::new(
+        gc_url.clone(),
+        test_token_receiver(),
+        test_config(&gc_url),
+        gc_tls().grpc_connector(),
+    )
+    .await
+    .unwrap();
     (Arc::new(gc_client), cancel_token)
 }
 

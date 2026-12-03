@@ -16,7 +16,7 @@ default = []
 # is NOT default-enabled so production builds of consumer services do
 # not pull in test-only dependencies (the metrics facade, the SDK's
 # in-memory exporter for `observability::testing::otel`).
-test-utils = ["dep:metrics", "opentelemetry_sdk/testing", "dep:rcgen"]
+test-utils = ["dep:metrics", "opentelemetry_sdk/testing", "dep:rcgen", "dep:tempfile"]
 # Shared Postgres connect path (`common::db`): pool construction, statement
 # timeout and credential-safe connect errors. Enabled only by the services
 # that own a database (AC, GC), so MC/MH builds do not compile sqlx.
@@ -69,6 +69,8 @@ x509-parser = { workspace = true }
 axum = { workspace = true }
 # The test CA (`tls::testing`), gated behind `test-utils`.
 rcgen = { workspace = true, optional = true }
+# `tls::testing::TestTls` writes its certificate files to a temp dir.
+tempfile = { workspace = true, optional = true }
 
 # Declared for FEATURE UNIFICATION; its one use is `futures::Stream` for
 # `tls::TlsIncoming`. `redis` (GC, MC)

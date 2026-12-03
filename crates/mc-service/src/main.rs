@@ -252,7 +252,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| McError::Config(e.to_string()))?;
     let trust = common::tls::TrustBundle::load(
         &config.internal_ca_bundle_path,
-        common::tls::DEFAULT_RELOAD_INTERVAL,
+        config.internal_tls_reload_interval,
         None,
     )
     .map_err(|e| {
@@ -544,12 +544,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create GcClient with TokenReceiver and spawn unified GC task (Phase 6c, ADR-0010)
     // This task owns gc_client directly (no Arc needed)
     info!("Connecting to Global Controller...");
-    let gc_client = GcClient::new(config.gc_grpc_url.clone(), token_rx.clone(), config.clone())
-        .await
-        .map_err(|e| {
-            error!(error = %e, "Failed to connect to GC");
-            e
-        })?;
+    let gc_connector = trust
+        .grpc_connector(&common::tls::VerifyName::Dialled)
+        .map_err(|e| McError::Config(format!("GC connector: {e}")))?;
+    let gc_client = GcClient::new(
+        config.gc_grpc_url.clone(),
+        token_rx.clone(),
+        config.clone(),
+        gc_connector,
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to connect to GC");
+        e
+    })?;
     info!("Connected to Global Controller");
 
     // The GC client is shared by the heartbeat task, the meeting-ended drain

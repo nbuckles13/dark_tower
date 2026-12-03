@@ -120,10 +120,11 @@ display_cluster_info() {
 
     # Service URLs (for use inside the container)
     ac_url=$(jq -r '.container_urls.ac // empty' "$ports_file")
-    # The helper allocates the address; AC serves TLS only (ADR-0041), so the
-    # scheme is https whatever an older helper wrote (as scripts/layer7.sh).
+    # The helper allocates the addresses; AC and GC serve TLS only (ADR-0041), so
+    # the scheme is https whatever an older helper wrote (as scripts/layer7.sh).
     [ -z "$ac_url" ] || ac_url="https://${ac_url#*://}"
     gc_url=$(jq -r '.container_urls.gc // empty' "$ports_file")
+    [ -z "$gc_url" ] || gc_url="https://${gc_url#*://}"
     echo "Service URLs (from container):" >&2
     [ -n "$ac_url" ] && echo "  AC:         $ac_url" >&2
     [ -n "$gc_url" ] && echo "  GC:         $gc_url" >&2

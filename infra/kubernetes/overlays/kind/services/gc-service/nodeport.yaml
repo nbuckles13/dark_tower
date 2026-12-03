@@ -1,5 +1,7 @@
 # NodePort service for GC in Kind clusters.
-# Exposes GC HTTP on nodePort 30180 and gRPC on nodePort 30051,
+# Exposes GC's TLS listeners (ADR-0041): HTTPS on nodePort 30180 and gRPC on
+# nodePort 30051. The `https` port NAME is the scheme host tooling uses for it
+# (deploy.sh:service_host_url),
 # matching kind-config.yaml.tmpl containerPorts.
 # hostPort (from kind-config) -> nodePort -> GC pod
 apiVersion: v1
@@ -16,7 +18,7 @@ spec:
     app: gc-service
     component: gateway
   ports:
-  - name: http
+  - name: https
     protocol: TCP
     port: 8080
     targetPort: 8080

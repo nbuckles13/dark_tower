@@ -1115,6 +1115,7 @@ kubectl exec -it deployment/gc-service -n dark-tower -- \
 | `MC_CLIENT_SECRET` | **Yes** | OAuth client secret. From `mc-service-secrets`. | None | `<secret>` |
 | `AC_JWKS_URL` | **Yes** | AC JWKS endpoint for meeting-token validation. Must be `https://` (ADR-0041): a plaintext URL stops startup. | None | `https://ac-service.dark-tower:8082/.well-known/jwks.json` |
 | `INTERNAL_CA_BUNDLE_PATH` | **Yes** | The internal CA bundle MC verifies internal servers against (ADR-0041): the mounted `internal-ca-bundle` ConfigMap. Re-read when it changes. | None | `/etc/internal-ca/ca-bundle.pem` |
+| `INTERNAL_TLS_RELOAD_INTERVAL_SECONDS` | **Yes** | How often the mounted internal TLS files (CA bundle) are checked for a rotation. 1..3600. | None | `30` |
 | `MC_TLS_CERT_PATH` | **Yes** | PEM cert for the WebTransport server. File existence is checked at startup, so a *malformed or empty* Secret is a load failure rather than a runtime error. A **missing** `mc-service-tls` never reaches this check — the mount blocks first (`FailedMount`, no logs). | None | `/etc/mc-tls/tls.crt` |
 | `MC_TLS_KEY_PATH` | **Yes** | PEM private key for the WebTransport server. Existence checked at startup, with the same caveat as `MC_TLS_CERT_PATH` above. | None | `/etc/mc-tls/tls.key` |
 | `MC_GRPC_ADVERTISE_ADDRESS` | **Yes** | Address GC uses to reach this pod's gRPC. Built from the downward-API `POD_IP`. | None | `http://$(POD_IP):50052` |
@@ -1137,7 +1138,7 @@ kubectl exec -it deployment/gc-service -n dark-tower -- \
 | `MC_CLIENT_LOSS_DISAGREEMENT_MIN_CLIENTS` *(story 4 MC-E)* | **Yes** (hard ref, `mc-service-config`; no Rust default) | The minimum count of a handler's believed-connected clients that must report losing it for a client-loss disagreement (with `MC_CLIENT_LOSS_DISAGREEMENT_FRACTION`; both must be met). **Observational only** (as above). Client-asserted: forgeable by this many colluding participants (or one user joining this many times); not a trust signal. Range `[1, 1000]` (`MIN_`/`MAX_CLIENT_LOSS_DISAGREEMENT_MIN_CLIENTS` in `crates/mc-service/src/config.rs`); **missing, unparseable, 0 or out of range refuses boot** with the key named. **Rollout / rollback:** as `MC_CLIENT_LOSS_DISAGREEMENT_FRACTION`. Published as `mc_media_handler_client_loss_disagreement_min_clients`. A value edit rolls mc-0 and mc-1. | — (required; ConfigMap ships `3`) | `3` |
 | `MC_KEK_ROTATION_DEBOUNCE_SECONDS` | **Yes** | W, the meeting KEK rotation debounce window (ADR-0036 §4 Rotation, story 2 task 9). Every roster removal schedules a KEK rotation, debounced to at most once per W measured from the OLDEST un-rotated removal. **W is the exposure bound on a departed participant**, so the value is a security setting, not a tuning one. Carried to clients as `kek_rotation_debounce_seconds`; they derive their previous-KEK retention from it, so changing W moves client key hygiene too. Validated both sides at load; the bounds and their derivation live in `crates/mc-service/src/config.rs` (`MIN_`/`MAX_KEK_ROTATION_DEBOUNCE_SECONDS`). Published as `mc_meeting_kek_rotation_window_seconds`. | `60` (in ConfigMap) | `60` |
 | `MC_REGION` | **Yes** (hard ref, `mc-service-config`; no Rust default — meeting-end safety P2, 2026-11-15) | Geographic region for this MC. | — (required) | `local` |
-| `GC_GRPC_URL` | **Yes** (hard ref, `mc-service-config`; no Rust default — meeting-end safety P2, 2026-11-15) | Global Controller gRPC endpoint. | — (required) | `http://gc-service.dark-tower:50051` |
+| `GC_GRPC_URL` | **Yes** (hard ref, `mc-service-config`; no Rust default — meeting-end safety P2, 2026-11-15) | Global Controller gRPC endpoint. | — (required) | `https://gc-service.dark-tower:50051` |
 | `MC_WEBTRANSPORT_BIND_ADDRESS` | **Yes** (hard ref, `mc-service-config`; no Rust default — meeting-end safety P2, 2026-11-15) | WebTransport (QUIC/UDP) bind address. | — (required) | `0.0.0.0:4433` |
 | `MC_GRPC_BIND_ADDRESS` | **Yes** (hard ref, `mc-service-config`; no Rust default — meeting-end safety P2, 2026-11-15) | gRPC bind address for GC communication. | — (required) | `0.0.0.0:50052` |
 | `MC_HEALTH_BIND_ADDRESS` | **Yes** (hard ref, `mc-service-config`; no Rust default — meeting-end safety P2, 2026-11-15) | Health/metrics bind address. | — (required) | `0.0.0.0:8081` |
@@ -1399,7 +1400,7 @@ data:
   MC_HEALTH_BIND_ADDRESS: "0.0.0.0:8081"
   MC_WEBTRANSPORT_BIND_ADDRESS: "0.0.0.0:4433"
   MC_REGION: "local"
-  GC_GRPC_URL: "http://gc-service.dark-tower:50051"
+  GC_GRPC_URL: "https://gc-service.dark-tower:50051"
   AC_JWKS_URL: "https://ac-service.dark-tower:8082/.well-known/jwks.json"
   INTERNAL_CA_BUNDLE_PATH: "/etc/internal-ca/ca-bundle.pem"
   MC_TLS_CERT_PATH: "/etc/mc-tls/tls.crt"

@@ -3,22 +3,25 @@
 // NODE-ONLY (Vite config + Playwright harness, never shipped to the browser).
 // How Node-side dev tooling talks to an internal service over TLS (ADR-0041 §2, §4).
 //
-// The Auth Controller serves TLS only. Dev tooling reaches it at a FORWARDED address
-// (`https://127.0.0.1:8443`), which AC's certificate does not name — the certificate names
-// the SERVICE. So, exactly as an in-cluster client dialling a pod IP does, a Node client
+// The Auth Controller and the Global Controller serve TLS only. Dev tooling reaches each at
+// a FORWARDED address (`https://127.0.0.1:8443`), which the service's certificate does not
+// name — the certificate names the SERVICE. So, exactly as an in-cluster client dialling a pod IP does, a Node client
 // DIALS the address and VERIFIES the service: the connection goes to the URL's host and
 // port, and the certificate must be valid for `AC_TLS_NAME` and chain to the internal CA
 // bundle. Verification is never switched off and there is no `localhost` certificate.
 //
 // The bundle is the file named by `DT_INTERNAL_CA_BUNDLE` — written by scripts/layer7.sh
 // (the browser suite) and scripts/dev-web.sh (`pnpm dev`) from the cluster's
-// `internal-ca-bundle` ConfigMap. Consumers: vite.config.ts (the `/api/v1/auth` proxy) and
-// the e2e harness's direct AC calls (`internalFetch`).
+// `internal-ca-bundle` ConfigMap. Consumers: vite.config.ts (the AC and GC proxies) and the
+// e2e harness's direct AC and GC calls (`internalFetch`).
 import { readFileSync } from 'node:fs';
 import https from 'node:https';
 
 /** The DNS name AC's internal certificate is verified for. */
 export const AC_TLS_NAME = 'ac-service.dark-tower.svc.cluster.local';
+
+/** The DNS name GC's internal certificate is verified for. */
+export const GC_TLS_NAME = 'gc-service.dark-tower.svc.cluster.local';
 
 /** The environment variable naming the internal CA bundle file. */
 export const CA_BUNDLE_ENV = 'DT_INTERNAL_CA_BUNDLE';

@@ -759,7 +759,7 @@ kubectl exec -it deployment/gc-service -n dark-tower -- \
 
 # 4. Test GC connectivity from MC pod
 kubectl exec -it deployment/mc-0 -n dark-tower -- \
-  curl -i http://gc-service.dark-tower.svc.cluster.local:8080/health
+  curl --cacert /etc/internal-ca/ca-bundle.pem -i https://gc-service.dark-tower.svc.cluster.local:8080/health
 
 # 5. Check MC logs for GC errors
 kubectl logs -n dark-tower -l app=mc-service --tail=100 | grep -i "gc\|heartbeat\|register"
@@ -4690,7 +4690,7 @@ kubectl get networkpolicies -n dark-tower
 
 # Test GC connectivity
 kubectl exec -it deployment/mc-0 -n dark-tower -- \
-  curl -i http://gc-service.dark-tower.svc.cluster.local:8080/health
+  curl --cacert /etc/internal-ca/ca-bundle.pem -i https://gc-service.dark-tower.svc.cluster.local:8080/health
 ```
 
 ---

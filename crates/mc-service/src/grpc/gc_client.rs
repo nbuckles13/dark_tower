@@ -145,6 +145,7 @@ impl GcClient {
         gc_endpoint: String,
         token_rx: TokenReceiver,
         config: Config,
+        connector: common::tls::GrpcTlsConnector,
     ) -> Result<Self, McError> {
         let channel = Endpoint::from_shared(gc_endpoint.clone())
             .map_err(|e| {
@@ -158,7 +159,8 @@ impl GcClient {
             })?
             .connect_timeout(GC_CONNECT_TIMEOUT)
             .timeout(GC_RPC_TIMEOUT)
-            .connect()
+            // ADR-0041: GC is dialled over TLS and verified for its service name.
+            .connect_with_connector(connector)
             .await
             .map_err(|e| {
                 warn!(
@@ -1092,6 +1094,7 @@ mod tests {
             client_secret: SecretString::from("test-client-secret"),
             ac_jwks_url: "https://ac.example.com/.well-known/jwks.json".to_string(),
             internal_ca_bundle_path: String::new(),
+            internal_tls_reload_interval: common::tls::DEFAULT_RELOAD_INTERVAL,
             tls_cert_path: "/dev/null".to_string(),
             tls_key_path: "/dev/null".to_string(),
             grpc_advertise_address: "http://localhost:50052".to_string(),
@@ -1137,6 +1140,7 @@ mod tests {
             String::new(), // Empty string is clearly invalid
             token_rx,
             config.clone(),
+            common::tls::testing::TestTls::new("gc-service.test").grpc_connector(),
         )
         .await;
 
@@ -1169,6 +1173,7 @@ mod tests {
             client_secret: SecretString::from("test-client-secret"),
             ac_jwks_url: "https://ac.example.com/.well-known/jwks.json".to_string(),
             internal_ca_bundle_path: String::new(),
+            internal_tls_reload_interval: common::tls::DEFAULT_RELOAD_INTERVAL,
             tls_cert_path: "/dev/null".to_string(),
             tls_key_path: "/dev/null".to_string(),
             grpc_advertise_address: "http://localhost:50052".to_string(),
@@ -1214,6 +1219,7 @@ mod tests {
             "http://127.0.0.1:59999".to_string(), // Unlikely to have a server
             token_rx,
             config,
+            common::tls::testing::TestTls::new("gc-service.test").grpc_connector(),
         )
         .await;
 
