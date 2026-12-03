@@ -200,7 +200,7 @@ hex = "0.4"
 # member-level `features`); the excluded `crates/ac-service/fuzz` workspace repeats
 # this entry and dt-guard workspace-deps R3 binds it (version, defaults, features).
 # dt-guard `resolved-features` checks the resolved backend. Rationale: ADR-0027.
-jsonwebtoken = { version = "11.1", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12.0", default-features = false, features = ["aws_lc_rs"] }
 # `default-features = false` drops the `simd-unsafe` default (0.23+), the crate's
 # only `unsafe` code: we use only the scalar `general_purpose` engines. Every
 # member inherits this entry (no member-level literal, which would re-enable
