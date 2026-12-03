@@ -137,6 +137,22 @@ pub fn declared_generator_names(repo_root: &Path) -> Result<BTreeSet<String>> {
     Ok(names)
 }
 
+/// ConfigMaps that are PUBLISHED IN THE CLUSTER by a controller, not rendered
+/// by kustomize, and that their consumers RE-READ from the mounted file.
+///
+/// Content addressing exists so that a config change rolls the pods that
+/// consume it. These are the opposite case by design: the internal CA bundle
+/// (ADR-0041 §1) is written by trust-manager, changes in place when a CA is
+/// added or rotated, and every consumer picks the change up from the mounted
+/// file without a restart (`common::tls::TrustBundle`). A hash-named copy would
+/// force a fleet-wide roll on every CA change, and there is nothing in a render
+/// to hash.
+///
+/// The exemption is for a VOLUME mount only. An `env` reference to one of these
+/// is still a finding: an env value is read once, at start, and would go stale.
+/// Adding a name here is an ADR-level decision.
+const IN_CLUSTER_PUBLISHED_CONFIGMAPS: &[&str] = &["internal-ca-bundle"];
+
 fn ref_kind_label(k: ConfigMapRefKind) -> &'static str {
     match k {
         ConfigMapRefKind::KeyRef => "configMapKeyRef",
@@ -204,6 +220,10 @@ pub fn check_rendered(rendered: &str, label: &str, ctx: &RenderContext<'_>) -> T
                 );
                 continue;
             };
+            if r.kind == ConfigMapRefKind::Volume && IN_CLUSTER_PUBLISHED_CONFIGMAPS.contains(&name)
+            {
+                continue;
+            }
             let hashed = HASH_SUFFIX_RE.captures(name).and_then(|c| c.get(1));
             // Cross-base deferral (see RenderContext). Exact name, unambiguous,
             // bare, absent from this render, and never at the root.
@@ -353,6 +373,18 @@ mod tests {
                 r.findings
             );
         }
+    }
+
+    #[test]
+    fn an_in_cluster_published_configmap_is_exempt_as_a_volume_only() {
+        // Mounted as a file the process re-reads: exempt.
+        let mounted = deployment(
+            "      volumes:\n      - name: internal-ca\n        configMap:\n          name: internal-ca-bundle\n",
+        );
+        assert!(rules(&run(&[mounted])).is_empty());
+        // Read once into the environment: still a finding.
+        let env = keyref_to("internal-ca-bundle");
+        assert!(rules(&run(&[env])).contains(&NOT_CONTENT_ADDRESSED_RULE_ID));
     }
 
     #[test]

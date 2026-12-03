@@ -82,6 +82,7 @@ async fn minimal_app_state(pool: PgPool) -> Arc<AppState> {
         mc_client: Arc::new(MockMcClient::accepting()),
         token_receiver,
         telemetry,
+        ac_http: reqwest::Client::new(),
     })
 }
 

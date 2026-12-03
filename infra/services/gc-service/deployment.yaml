@@ -71,6 +71,12 @@ spec:
             configMapKeyRef:
               name: gc-service-config
               key: AC_INTERNAL_URL
+        # ADR-0041: the internal CA bundle (the internal-ca volume).
+        - name: INTERNAL_CA_BUNDLE_PATH
+          valueFrom:
+            configMapKeyRef:
+              name: gc-service-config
+              key: INTERNAL_CA_BUNDLE_PATH
         # Required behaviour keys (2026-11-15 meeting-end-safety): REQUIRED in
         # GC (no Rust default), so hard refs (no `optional: true`).
         - name: JWT_CLOCK_SKEW_SECONDS
@@ -318,6 +324,15 @@ spec:
         volumeMounts:
         - name: tmp
           mountPath: /tmp
+        - name: internal-ca
+          mountPath: /etc/internal-ca
+          readOnly: true
       volumes:
       - name: tmp
         emptyDir: {}
+      # The internal CA bundle (ADR-0041 §1), published by trust-manager. Not a
+      # kustomize-generated ConfigMap: its content changes in place when a CA is
+      # added or rotated, and the service re-reads it without a restart.
+      - name: internal-ca
+        configMap:
+          name: internal-ca-bundle

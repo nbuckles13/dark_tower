@@ -31,6 +31,16 @@
 
 /** One resolved setting plus where it came from (env override vs default). */
 import { DEV_SERVER_HOST, DEV_SERVER_PORT } from '../vite/devServer.js';
+import { AC_TLS_NAME, internalFetch, type InternalFetchInit } from '../vite/internalTls.js';
+
+/**
+ * `fetch` for the Auth Controller. AC serves TLS only (ADR-0041): the harness dials AC's
+ * forwarded address (`e2eEnv.acUrl`) and verifies its certificate for the AC service
+ * against the internal CA bundle (vite/internalTls.ts). Every direct AC call from Node
+ * goes through this; the browser's AC calls go through the Vite proxy, which does the same.
+ */
+export type InternalFetch = (url: string, init?: InternalFetchInit) => Promise<Response>;
+export const acFetch: InternalFetch = (url, init) => internalFetch(AC_TLS_NAME, url, init);
 
 interface Resolved {
   readonly value: string;
@@ -162,7 +172,8 @@ if (devServerHost !== DEV_SERVER_HOST) {
       `DEV_SERVER_HOST="${DEV_SERVER_HOST}" (vite/devServer.ts) — not a valid literal address?`,
   );
 }
-const acUrl = readUrl('E2E_AC_URL', 'http://127.0.0.1:8443');
+// AC serves TLS only (ADR-0041); the harness reaches it with `acFetch` (below).
+const acUrl = readUrl('E2E_AC_URL', 'https://127.0.0.1:8443');
 const gcUrl = readUrl('E2E_GC_URL', 'http://127.0.0.1:8444');
 const prometheusUrl = readUrl('E2E_PROMETHEUS_URL', 'http://127.0.0.1:9090');
 

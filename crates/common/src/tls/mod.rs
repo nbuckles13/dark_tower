@@ -99,6 +99,9 @@ pub enum Material {
 }
 
 impl Material {
+    /// Every value, for zero-initialising a metric labelled by it.
+    pub const ALL: &'static [Self] = &[Self::Certificate, Self::CaBundle];
+
     /// Bounded label value.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -119,6 +122,9 @@ pub enum Side {
 }
 
 impl Side {
+    /// Every value, for zero-initialising a metric labelled by it.
+    pub const ALL: &'static [Self] = &[Self::Server, Self::Client];
+
     /// Bounded label value.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -155,6 +161,20 @@ pub enum HandshakeFailure {
 }
 
 impl HandshakeFailure {
+    /// Every value, for zero-initialising a metric labelled by it.
+    pub const ALL: &'static [Self] = &[
+        Self::UnknownCa,
+        Self::WrongName,
+        Self::Expired,
+        Self::BadCertificate,
+        Self::NotTls,
+        Self::PeerAlert,
+        Self::NoCommonParameters,
+        Self::Timeout,
+        Self::Io,
+        Self::Other,
+    ];
+
     /// Bounded label value.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -319,6 +339,27 @@ pub(crate) fn spawn_reload_loop<T: Reloadable>(target: &Arc<T>, interval: Durati
             }
         }
     });
+}
+
+/// Check that the value of config key `key` is an `https://` URL. Every
+/// URL-valued config key for an internal link goes through this at load
+/// (ADR-0041 §4): a plaintext scheme is a startup error, never a fallback.
+///
+/// # Errors
+///
+/// A message naming the key, for the service's own config error type.
+pub fn require_https(key: &str, url: &str) -> Result<(), String> {
+    // A URL scheme is case-insensitive.
+    if url
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "{key} must be an https:// URL: internal links are TLS-only (ADR-0041)"
+        ))
+    }
 }
 
 /// Read a file, naming it in the error.

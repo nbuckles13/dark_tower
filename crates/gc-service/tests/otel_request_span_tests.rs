@@ -78,6 +78,7 @@ fn app_state(pool: PgPool) -> Arc<AppState> {
         mc_client: Arc::new(MockMcClient::accepting()),
         token_receiver: TokenReceiver::from_watch_receiver(rx),
         telemetry,
+        ac_http: reqwest::Client::new(),
     })
 }
 

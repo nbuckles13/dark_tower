@@ -120,6 +120,7 @@ impl TestServer {
             mc_client: Arc::new(MockMcClient::accepting()),
             token_receiver,
             telemetry,
+            ac_http: reqwest::Client::new(),
         });
 
         let app = routes::build_routes(state, get_test_metrics_handle())?;

@@ -44,6 +44,7 @@ pub fn mc_app_state(pool: PgPool, max_exclude_handler_ids: Option<u32>) -> Arc<A
         mc_client: Arc::new(MockMcClient::accepting()),
         token_receiver: TokenReceiver::from_watch_receiver(rx),
         telemetry,
+        ac_http: reqwest::Client::new(),
     })
 }
 

@@ -123,6 +123,12 @@ impl fmt::Debug for BootstrapAdmin {
 pub struct Config {
     pub database_url: String,
     pub bind_address: String,
+    /// The server certificate AC presents on its listener (ADR-0041): the
+    /// mounted `ac-service-internal-tls` Secret's `tls.crt`. REQUIRED — there is
+    /// no plaintext listener.
+    pub internal_tls_cert_path: String,
+    /// Its private key (`tls.key`). REQUIRED.
+    pub internal_tls_key_path: String,
     /// AES-256 master key for encrypting private keys at rest.
     /// Must be exactly 32 bytes. Use `.expose_secret()` to access.
     pub master_key: SecretBox<Vec<u8>>,
@@ -188,6 +194,8 @@ impl Clone for Config {
         Self {
             database_url: self.database_url.clone(),
             bind_address: self.bind_address.clone(),
+            internal_tls_cert_path: self.internal_tls_cert_path.clone(),
+            internal_tls_key_path: self.internal_tls_key_path.clone(),
             master_key: SecretBox::new(Box::new(self.master_key.expose_secret().clone())),
             hash_secret: SecretBox::new(Box::new(self.hash_secret.expose_secret().clone())),
             otel_enabled: self.otel_enabled,
@@ -218,6 +226,8 @@ impl fmt::Debug for Config {
         f.debug_struct("Config")
             .field("database_url", &"[REDACTED]")
             .field("bind_address", &self.bind_address)
+            .field("internal_tls_cert_path", &self.internal_tls_cert_path)
+            .field("internal_tls_key_path", &self.internal_tls_key_path)
             .field("master_key", &"[REDACTED]")
             .field("hash_secret", &"[REDACTED]")
             .field("otel_enabled", &self.otel_enabled)
@@ -297,6 +307,18 @@ impl Config {
         let bind_address = vars
             .get("BIND_ADDRESS")
             .ok_or_else(|| ConfigError::MissingEnvVar("BIND_ADDRESS".to_string()))?
+            .clone();
+
+        // REQUIRED (ADR-0041 §4): the listener serves TLS or the process does
+        // not start. The files themselves are read, and must be usable, at
+        // startup (`common::tls::ServerIdentity::load`).
+        let internal_tls_cert_path = vars
+            .get("INTERNAL_TLS_CERT_PATH")
+            .ok_or_else(|| ConfigError::MissingEnvVar("INTERNAL_TLS_CERT_PATH".to_string()))?
+            .clone();
+        let internal_tls_key_path = vars
+            .get("INTERNAL_TLS_KEY_PATH")
+            .ok_or_else(|| ConfigError::MissingEnvVar("INTERNAL_TLS_KEY_PATH".to_string()))?
             .clone();
 
         let master_key_base64 = vars
@@ -590,6 +612,8 @@ impl Config {
         Ok(Config {
             database_url,
             bind_address,
+            internal_tls_cert_path,
+            internal_tls_key_path,
             master_key: SecretBox::new(Box::new(master_key)),
             hash_secret: SecretBox::new(Box::new(hash_secret)),
             otel_enabled,
@@ -759,6 +783,8 @@ pub(crate) mod test_support {
     pub(crate) fn required_vars() -> HashMap<String, String> {
         [
             ("BIND_ADDRESS", "0.0.0.0:8082"),
+            ("INTERNAL_TLS_CERT_PATH", "/etc/internal-tls/tls.crt"),
+            ("INTERNAL_TLS_KEY_PATH", "/etc/internal-tls/tls.key"),
             (
                 "AC_HASH_SECRET",
                 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",

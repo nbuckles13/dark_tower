@@ -66,6 +66,7 @@ usage() {
 
 cleanup() {
     local exit_code=$?
+    [[ -z "${INTERNAL_TLS_DIR}" ]] || rm -rf "${INTERNAL_TLS_DIR}"
     echo ""
     log_step "Cleaning up..."
 
@@ -138,6 +139,35 @@ check_iterate_prerequisites() {
     log_info "Prerequisites OK."
 }
 
+# ADR-0041: a host-run service is the same service class as the pods it stands
+# in for, so it serves the class's certificate and trusts the same CA bundle.
+# Both are copied out of the cluster into a private temp directory (removed on
+# exit) and the path keys every service reads are pointed at them, overriding
+# the in-pod mount paths from config.env.
+INTERNAL_TLS_DIR=""
+load_internal_tls_material() {
+    INTERNAL_TLS_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dt-internal-tls.XXXXXX")"
+    chmod 700 "${INTERNAL_TLS_DIR}"
+    local secret="${STATEFULSET}-internal-tls" key
+    for key in tls.crt tls.key; do
+        if ! (umask 077; kubectl get secret "${secret}" -n "${NAMESPACE}" \
+            -o "jsonpath={.data.${key//./\\.}}" | base64 -d > "${INTERNAL_TLS_DIR}/${key}") \
+            || [[ ! -s "${INTERNAL_TLS_DIR}/${key}" ]]; then
+            log_error "could not read ${key} of Secret ${NAMESPACE}/${secret} (the ${STATEFULSET} internal certificate; ADR-0041)"
+            exit 1
+        fi
+    done
+    if ! kubectl get configmap internal-ca-bundle -n "${NAMESPACE}" \
+        -o 'jsonpath={.data.ca-bundle\.pem}' > "${INTERNAL_TLS_DIR}/ca-bundle.pem" \
+        || [[ ! -s "${INTERNAL_TLS_DIR}/ca-bundle.pem" ]]; then
+        log_error "could not read the internal CA bundle (ConfigMap ${NAMESPACE}/internal-ca-bundle; ADR-0041)"
+        exit 1
+    fi
+    export INTERNAL_TLS_CERT_PATH="${INTERNAL_TLS_DIR}/tls.crt"
+    export INTERNAL_TLS_KEY_PATH="${INTERNAL_TLS_DIR}/tls.key"
+    export INTERNAL_CA_BUNDLE_PATH="${INTERNAL_TLS_DIR}/ca-bundle.pem"
+}
+
 run_local_service() {
     log_step "Starting local ${BINARY}..."
     echo ""
@@ -152,7 +182,9 @@ run_local_service() {
     # REQUIRED in code (no Rust defaults since the meeting-end-safety devloop),
     # so a local run takes the same values the cluster does; the local
     # overrides below win. A missing file is fatal, never skipped.
-    local base_env="${PROJECT_ROOT}/infra/services/${BINARY}/config.env"
+    # Keyed by the SERVICE directory (the workload name), not the binary name:
+    # AC's binary is `auth-controller`, its directory `ac-service`.
+    local base_env="${PROJECT_ROOT}/infra/services/${STATEFULSET}/config.env"
     if [[ ! -f "${base_env}" ]]; then
         log_error "missing ${base_env}: cannot supply ${BINARY}'s required configuration"
         exit 1
@@ -171,6 +203,7 @@ run_local_service() {
     export AC_HASH_SECRET="ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8="
     export RUST_LOG="info,${BINARY//-/_}=debug"
     export BIND_ADDRESS="0.0.0.0:${PORT}"
+    load_internal_tls_material
     # Disable drain period for fast local shutdown (production uses 30s)
     export AC_DRAIN_SECONDS=0
 

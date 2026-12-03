@@ -37,7 +37,7 @@ pub struct ClusterPorts {
 impl Default for ClusterPorts {
     fn default() -> Self {
         Self {
-            ac_url: "http://localhost:8082".to_string(),
+            ac_url: "https://localhost:8082".to_string(),
             gc_url: "http://localhost:8080".to_string(),
             mc_webtransport_url: "https://localhost:4433".to_string(),
             prometheus_url: "http://localhost:9090".to_string(),
@@ -51,7 +51,7 @@ impl ClusterPorts {
     /// Create `ClusterPorts` from environment variables, falling back to defaults.
     ///
     /// Reads the following env vars as full URLs:
-    /// - `ENV_TEST_AC_URL` (default: `http://localhost:8082`)
+    /// - `ENV_TEST_AC_URL` (default: `https://localhost:8082`)
     /// - `ENV_TEST_GC_URL` (default: `http://localhost:8080`)
     /// - `ENV_TEST_PROMETHEUS_URL` (default: `http://localhost:9090`)
     /// - `ENV_TEST_GRAFANA_URL` (default: `http://localhost:3000`)
@@ -61,7 +61,18 @@ impl ClusterPorts {
     pub fn from_env() -> Result<Self, ClusterError> {
         let defaults = Self::default();
 
+        // AC's ADDRESS (a forwarded port). AC is TLS-only (ADR-0041): the address
+        // is dialled and the certificate is verified for the AC service — see
+        // `internal_http_client_builder`. A plaintext scheme here is a stale
+        // environment, not something to dial.
         let ac_url = read_env_url("ENV_TEST_AC_URL", &defaults.ac_url)?;
+        if !ac_url.starts_with("https://") {
+            return Err(ClusterError::UrlParseError {
+                url: ac_url,
+                reason: "ENV_TEST_AC_URL must be https:// — AC serves TLS only (ADR-0041)"
+                    .to_string(),
+            });
+        }
         let gc_url = read_env_url("ENV_TEST_GC_URL", &defaults.gc_url)?;
         let prometheus_url = read_env_url("ENV_TEST_PROMETHEUS_URL", &defaults.prometheus_url)?;
         let grafana_url = read_env_url("ENV_TEST_GRAFANA_URL", &defaults.grafana_url)?;
@@ -90,6 +101,78 @@ impl ClusterPorts {
             loki_url,
         })
     }
+}
+
+/// The DNS name AC's internal certificate is verified for (ADR-0041 §2). One of
+/// four copies (shell, TypeScript, Prometheus, here); `scripts/setup.test.sh`
+/// fails if they or AC's certificate disagree.
+pub const AC_TLS_NAME: &str = "ac-service.dark-tower.svc.cluster.local";
+
+/// The internal CA bundle, read once from the cluster (the ConfigMap
+/// trust-manager publishes; the same one every in-cluster client mounts).
+///
+/// # Panics
+///
+/// PRECONDITION: `kubectl` cannot read it, or it holds no certificate.
+pub fn internal_ca_certificates() -> &'static [reqwest::Certificate] {
+    static CERTS: std::sync::OnceLock<Vec<reqwest::Certificate>> = std::sync::OnceLock::new();
+    CERTS.get_or_init(|| {
+        let output = std::process::Command::new("kubectl")
+            .args([
+                "get",
+                "configmap",
+                "internal-ca-bundle",
+                "-n",
+                crate::NAMESPACE,
+                "-o",
+                "jsonpath={.data.ca-bundle\\.pem}",
+            ])
+            .output()
+            .unwrap_or_else(|e| panic!("PRECONDITION: could not run kubectl: {e}"));
+        assert!(
+            output.status.success(),
+            "PRECONDITION: could not read the internal CA bundle (ConfigMap {}/internal-ca-bundle): {}",
+            crate::NAMESPACE,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let certs = reqwest::Certificate::from_pem_bundle(&output.stdout)
+            .unwrap_or_else(|e| panic!("PRECONDITION: the internal CA bundle is not PEM: {e}"));
+        assert!(
+            !certs.is_empty(),
+            "PRECONDITION: the internal CA bundle holds no certificate"
+        );
+        certs
+    })
+}
+
+/// A client builder for the suite's calls to internal services over TLS
+/// (ADR-0041 §2): it trusts ONLY the internal CA bundle, and reaches AC the way
+/// every host-side client does — the URL names the AC service
+/// ([`AC_TLS_NAME`], which the certificate is verified for) and the connection
+/// goes to AC's forwarded address (`ENV_TEST_AC_URL`). Verification is never
+/// off. Plain-`http` URLs (services not yet on TLS) work through it unchanged.
+///
+/// # Panics
+///
+/// PRECONDITION: the CA bundle is unreadable, or `ENV_TEST_AC_URL` is unusable.
+pub fn internal_http_client_builder() -> reqwest::ClientBuilder {
+    use std::net::ToSocketAddrs;
+    let ports = ClusterPorts::from_env()
+        .unwrap_or_else(|e| panic!("PRECONDITION: cluster URLs are unusable: {e}"));
+    let (host, port) = parse_host_port(&ports.ac_url)
+        .unwrap_or_else(|e| panic!("PRECONDITION: ENV_TEST_AC_URL is unusable: {e}"));
+    let addr = (host.as_str(), port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addrs| addrs.next())
+        .unwrap_or_else(|| panic!("PRECONDITION: AC address {host}:{port} does not resolve"));
+    let mut builder = reqwest::Client::builder()
+        .tls_built_in_root_certs(false)
+        .resolve(AC_TLS_NAME, addr);
+    for cert in internal_ca_certificates() {
+        builder = builder.add_root_certificate(cert.clone());
+    }
+    builder
 }
 
 /// Read a URL from an environment variable, falling back to a default.
@@ -227,7 +310,7 @@ impl ClusterConnection {
             None
         };
 
-        let http_client = reqwest::Client::builder()
+        let http_client = internal_http_client_builder()
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| ClusterError::HealthCheckFailed {
@@ -235,7 +318,10 @@ impl ClusterConnection {
             })?;
 
         Ok(Self {
-            ac_base_url: ports.ac_url,
+            // What the suite requests: the AC SERVICE name (what its certificate
+            // is verified for) on the forwarded port. `internal_http_client_builder`
+            // routes that name to the forwarded address.
+            ac_base_url: format!("https://{AC_TLS_NAME}:{ac_port}"),
             gc_base_url: ports.gc_url,
             mc_webtransport_url: ports.mc_webtransport_url,
             prometheus_base_url: ports.prometheus_url,
@@ -416,7 +502,7 @@ mod tests {
     #[test]
     fn test_default_ports() {
         let ports = ClusterPorts::default();
-        assert_eq!(ports.ac_url, "http://localhost:8082");
+        assert_eq!(ports.ac_url, "https://localhost:8082");
         assert_eq!(ports.gc_url, "http://localhost:8080");
         assert_eq!(ports.mc_webtransport_url, "https://localhost:4433");
         assert_eq!(ports.prometheus_url, "http://localhost:9090");
@@ -444,10 +530,22 @@ mod tests {
         assert_eq!(ports.loki_url, defaults.loki_url);
     }
 
+    /// AC serves TLS only (ADR-0041): a plaintext AC address is a stale
+    /// environment and is refused, never dialled.
+    #[test]
+    #[serial]
+    fn test_from_env_refuses_a_plaintext_ac_url() {
+        std::env::set_var("ENV_TEST_AC_URL", "http://host.containers.internal:24200");
+        let result = ClusterPorts::from_env();
+        std::env::remove_var("ENV_TEST_AC_URL");
+        let error = result.expect_err("a plaintext AC URL must be refused");
+        assert!(error.to_string().contains("AC serves TLS only"), "{error}");
+    }
+
     #[test]
     #[serial]
     fn test_from_env_custom() {
-        std::env::set_var("ENV_TEST_AC_URL", "http://host.containers.internal:24200");
+        std::env::set_var("ENV_TEST_AC_URL", "https://host.containers.internal:24200");
         std::env::set_var("ENV_TEST_GC_URL", "http://host.containers.internal:24201");
         std::env::set_var(
             "ENV_TEST_PROMETHEUS_URL",
@@ -460,7 +558,7 @@ mod tests {
         std::env::set_var("ENV_TEST_LOKI_URL", "http://host.containers.internal:24302");
 
         let ports = ClusterPorts::from_env().expect("from_env should succeed with env vars");
-        assert_eq!(ports.ac_url, "http://host.containers.internal:24200");
+        assert_eq!(ports.ac_url, "https://host.containers.internal:24200");
         assert_eq!(ports.gc_url, "http://host.containers.internal:24201");
         // MC should remain at default — not configurable via env
         assert_eq!(ports.mc_webtransport_url, "https://localhost:4433");
@@ -514,7 +612,7 @@ mod tests {
     #[test]
     #[serial]
     fn test_from_env_partial() {
-        std::env::set_var("ENV_TEST_AC_URL", "http://host.containers.internal:24200");
+        std::env::set_var("ENV_TEST_AC_URL", "https://host.containers.internal:24200");
         std::env::set_var("ENV_TEST_GC_URL", "http://host.containers.internal:24201");
         std::env::remove_var("ENV_TEST_PROMETHEUS_URL");
         std::env::remove_var("ENV_TEST_GRAFANA_URL");
@@ -523,7 +621,7 @@ mod tests {
         let ports =
             ClusterPorts::from_env().expect("from_env should succeed with partial env vars");
         let defaults = ClusterPorts::default();
-        assert_eq!(ports.ac_url, "http://host.containers.internal:24200");
+        assert_eq!(ports.ac_url, "https://host.containers.internal:24200");
         assert_eq!(ports.gc_url, "http://host.containers.internal:24201");
         assert_eq!(ports.mc_webtransport_url, defaults.mc_webtransport_url);
         assert_eq!(ports.prometheus_url, defaults.prometheus_url);
@@ -537,10 +635,10 @@ mod tests {
     #[test]
     #[serial]
     fn test_from_env_strips_trailing_slash() {
-        std::env::set_var("ENV_TEST_AC_URL", "http://host.containers.internal:24200/");
+        std::env::set_var("ENV_TEST_AC_URL", "https://host.containers.internal:24200/");
 
         let ports = ClusterPorts::from_env().expect("from_env should succeed");
-        assert_eq!(ports.ac_url, "http://host.containers.internal:24200");
+        assert_eq!(ports.ac_url, "https://host.containers.internal:24200");
 
         std::env::remove_var("ENV_TEST_AC_URL");
     }
@@ -582,7 +680,7 @@ mod tests {
 
     #[test]
     fn test_parse_host_port_container_internal() {
-        let (host, port) = parse_host_port("http://host.containers.internal:24200").unwrap();
+        let (host, port) = parse_host_port("https://host.containers.internal:24200").unwrap();
         assert_eq!(host, "host.containers.internal");
         assert_eq!(port, 24200);
     }

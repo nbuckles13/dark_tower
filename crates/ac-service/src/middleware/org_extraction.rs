@@ -83,20 +83,37 @@ fn extract_subdomain(host: &str) -> Option<String> {
 /// and injects `OrgContext` into request extensions.
 ///
 /// Returns 400 if subdomain is missing/invalid, 404 if organization not found.
+/// The host a request was addressed to: the `Host` header (HTTP/1.1), else the
+/// request target's authority.
+///
+/// HTTP/2 has no `Host` header: the client sends the same information as the
+/// `:authority` pseudo-header, which arrives here as the URI's authority. AC's
+/// listener negotiates HTTP/2 over TLS (ADR-0041), so reading only `Host` would
+/// refuse every org-scoped HTTP/2 request before the organization was looked at.
+fn request_host(req: &Request) -> Option<&str> {
+    req.headers()
+        .get(axum::http::header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .or_else(|| {
+            req.uri()
+                .authority()
+                .map(axum::http::uri::Authority::as_str)
+        })
+}
+
 pub async fn require_org_context(
     State(state): State<Arc<OrgExtractionState>>,
     mut req: Request,
     next: Next,
 ) -> Result<impl IntoResponse, AcError> {
-    // Extract Host header
-    let host = req
-        .headers()
-        .get("host")
-        .and_then(|h| h.to_str().ok())
+    // The host the client addressed.
+    let host = request_host(&req)
         .ok_or_else(|| {
             tracing::debug!(target: "org_extraction", "Missing Host header");
             AcError::InvalidToken("Missing or invalid Host header".to_string())
-        })?;
+        })?
+        .to_owned();
+    let host = host.as_str();
 
     // Extract subdomain
     let subdomain = extract_subdomain(host).ok_or_else(|| {
@@ -133,6 +150,31 @@ pub async fn require_org_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_host_is_the_host_header_or_the_http2_authority() {
+        use axum::body::Body;
+        // HTTP/1.1: the Host header.
+        let h1 = Request::builder()
+            .uri("/api/v1/auth/user/token")
+            .header("host", "acme.example.com:8082")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(request_host(&h1), Some("acme.example.com:8082"));
+        // HTTP/2: no Host header; `:authority` is the URI's authority.
+        let h2 = Request::builder()
+            .uri("https://acme.example.com:8082/api/v1/auth/user/token")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(request_host(&h2), Some("acme.example.com:8082"));
+        assert_eq!(
+            extract_subdomain(request_host(&h2).unwrap()).as_deref(),
+            Some("acme")
+        );
+        // Neither: refused by the caller.
+        let none = Request::builder().uri("/x").body(Body::empty()).unwrap();
+        assert_eq!(request_host(&none), None);
+    }
 
     #[test]
     fn test_extract_subdomain_standard() {

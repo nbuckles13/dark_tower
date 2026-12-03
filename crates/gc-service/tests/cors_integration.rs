@@ -77,6 +77,7 @@ fn build_test_router(allowed_origins: &str) -> Router {
         mc_client: Arc::new(MockMcClient::accepting()),
         token_receiver,
         telemetry,
+        ac_http: reqwest::Client::new(),
     });
 
     // A non-installed handle just to satisfy the `/metrics` route param — the

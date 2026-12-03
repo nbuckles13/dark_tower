@@ -157,12 +157,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let grpc_bind_address = config.grpc_bind_address.clone();
     let mc_staleness = config.mc_assignment.mc_staleness();
 
+    // ADR-0041: internal links are TLS-only. A plaintext URL stops startup, and
+    // every client of an internal server is built from the CA bundle.
+    config.require_tls_internal_urls()?;
+    let trust = common::tls::TrustBundle::load(
+        &config.internal_ca_bundle_path,
+        common::tls::DEFAULT_RELOAD_INTERVAL,
+        None,
+    )
+    .map_err(|e| {
+        error!("Failed to load the internal CA bundle: {}", e);
+        e
+    })?;
+    // One client for every call to AC (JWKS, meeting tokens): HTTPS-only,
+    // verified for the host name in the AC URLs.
+    let ac_http = trust
+        .http_client_builder(&common::tls::VerifyName::Dialled)?
+        .connect_timeout(Duration::from_secs(5))
+        .build()?;
+
     // Spawn TokenManager for OAuth 2.0 client credentials flow
-    // Use from_url() to automatically handle HTTP (local dev) or HTTPS (production)
-    let token_config = TokenManagerConfig::from_url(
+    let token_config = TokenManagerConfig::new_secure(
         config.ac_internal_url.clone(),
         config.gc_client_id.clone(),
         config.gc_client_secret.clone(),
+        Arc::clone(&trust),
     )
     .map_err(|e| format!("Token manager config error: {}", e))?
     .with_on_refresh(Arc::new(|event| {
@@ -207,15 +226,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mc_client,
         token_receiver: token_rx,
         telemetry,
+        ac_http,
     });
 
     // Create JWT validator for gRPC auth
-    let jwks_client = Arc::new(
-        JwksClient::new(state.config.ac_jwks_url.clone()).map_err(|e| {
-            error!("Failed to create JWKS client: {}", e);
-            e
-        })?,
-    );
+    let jwks_client = Arc::new(JwksClient::with_http_client(
+        state.config.ac_jwks_url.clone(),
+        state.ac_http.clone(),
+    ));
     let jwt_validator = Arc::new(JwtValidator::new(
         jwks_client,
         state.config.jwt_clock_skew_seconds,

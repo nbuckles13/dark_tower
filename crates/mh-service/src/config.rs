@@ -1723,6 +1723,11 @@ pub struct Config {
     /// Required environment variable: `AC_JWKS_URL`.
     pub ac_jwks_url: String,
 
+    /// The internal CA bundle this service verifies internal servers against
+    /// (ADR-0041): the mounted `internal-ca-bundle` `ConfigMap`'s `ca-bundle.pem`.
+    /// REQUIRED.
+    pub internal_ca_bundle_path: String,
+
     /// `media_dial` `exp`/`iat` clock-skew tolerance (env
     /// `MH_MEDIA_DIAL_CLOCK_SKEW_SECONDS`, REQUIRED, 0..=60; ADR-0039 §5).
     pub media_dial_clock_skew_seconds: u64,
@@ -1876,6 +1881,7 @@ impl fmt::Debug for Config {
                 &self.webtransport_advertise_address,
             )
             .field("ac_jwks_url", &self.ac_jwks_url)
+            .field("internal_ca_bundle_path", &self.internal_ca_bundle_path)
             .field(
                 "media_dial_clock_skew_seconds",
                 &self.media_dial_clock_skew_seconds,
@@ -1917,6 +1923,9 @@ pub enum ConfigError {
 
     #[error("Invalid configuration value: {0}")]
     InvalidValue(String),
+
+    #[error("Plaintext internal URL: {0}")]
+    PlaintextInternalUrl(String),
 
     #[error("Invalid OTel configuration: {0}")]
     InvalidOtelConfig(String),
@@ -2225,6 +2234,24 @@ fn parse_media_codec_profile(
 }
 
 impl Config {
+    /// ADR-0041 §4: every URL-valued key for an internal link that is on TLS must
+    /// be `https://`. Called by `main` at startup, so a plaintext URL stops the
+    /// process instead of being dialled. (Not part of `from_vars`: tests point
+    /// these keys at in-process plaintext mock servers.)
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::PlaintextInternalUrl`] naming the first offending key.
+    pub fn require_tls_internal_urls(&self) -> Result<(), ConfigError> {
+        for (key, url) in [
+            ("AC_ENDPOINT", &self.ac_endpoint),
+            ("AC_JWKS_URL", &self.ac_jwks_url),
+        ] {
+            common::tls::require_https(key, url).map_err(ConfigError::PlaintextInternalUrl)?;
+        }
+        Ok(())
+    }
+
     /// Load configuration from environment variables.
     ///
     /// # Errors
@@ -2320,6 +2347,12 @@ impl Config {
         let ac_jwks_url = vars
             .get("AC_JWKS_URL")
             .ok_or_else(|| ConfigError::MissingEnvVar("AC_JWKS_URL".to_string()))?
+            .clone();
+
+        // REQUIRED (ADR-0041): no internal client runs without the CA bundle.
+        let internal_ca_bundle_path = vars
+            .get("INTERNAL_CA_BUNDLE_PATH")
+            .ok_or_else(|| ConfigError::MissingEnvVar("INTERNAL_CA_BUNDLE_PATH".to_string()))?
             .clone();
 
         // Basic validation: JWKS URL must use http:// or https://
@@ -2873,6 +2906,7 @@ impl Config {
             grpc_advertise_address,
             webtransport_advertise_address,
             ac_jwks_url,
+            internal_ca_bundle_path,
             media_dial_clock_skew_seconds,
             max_pending_connections_per_participant,
             max_connections,
@@ -2930,6 +2964,39 @@ mod tests {
     use super::*;
     use common::secret::ExposeSecret;
 
+    /// ADR-0041 §4: a plaintext URL on an internal link that is on TLS stops
+    /// startup, naming the key; https passes.
+    #[test]
+    fn a_plaintext_internal_url_is_a_startup_error_naming_the_key() {
+        let mut vars = base_vars();
+        vars.insert(
+            "AC_ENDPOINT".to_string(),
+            "https://ac-service.dark-tower:8082/x".to_string(),
+        );
+        vars.insert(
+            "AC_JWKS_URL".to_string(),
+            "https://ac-service.dark-tower:8082/x".to_string(),
+        );
+        let config = Config::from_vars(&vars).expect("config");
+        config.require_tls_internal_urls().expect("https passes");
+
+        for key in ["AC_ENDPOINT", "AC_JWKS_URL"] {
+            let mut vars = vars.clone();
+            vars.insert(
+                key.to_string(),
+                "http://ac-service.dark-tower:8082/x".to_string(),
+            );
+            let config = Config::from_vars(&vars).expect("config");
+            let error = config
+                .require_tls_internal_urls()
+                .expect_err("plaintext must be refused");
+            assert!(
+                matches!(&error, ConfigError::PlaintextInternalUrl(m) if m.starts_with(key)),
+                "{error}"
+            );
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one literal row per required key; splitting would hide the complete set"
@@ -2958,6 +3025,10 @@ mod tests {
             (
                 "AC_JWKS_URL".to_string(),
                 "http://localhost:8082/.well-known/jwks.json".to_string(),
+            ),
+            (
+                "INTERNAL_CA_BUNDLE_PATH".to_string(),
+                "/etc/internal-ca/ca-bundle.pem".to_string(),
             ),
             // meeting-end-safety P2: REQUIRED topology/behaviour keys (no
             // Rust default); the base config.env's values.

@@ -192,8 +192,8 @@ async fn test_same_namespace_connectivity() {
 
     // Test connectivity to AC service health endpoint
     // Using service DNS name which resolves within the cluster
-    let target_url = "http://ac-service:8082/health";
-    let can_reach = canary.can_reach(target_url).await;
+    let target_url = "ac-service:8082";
+    let can_reach = canary.can_reach("ac-service", 8082).await;
 
     // Cleanup before asserting (ensure cleanup even on failure)
     let cleanup_result = canary.cleanup().await;
@@ -239,8 +239,10 @@ async fn test_network_policy_blocks_cross_namespace() {
 
     // Try to reach AC service from the different namespace
     // Using fully-qualified service DNS: <service>.<namespace>.svc.cluster.local
-    let target_url = "http://ac-service.dark-tower.svc.cluster.local:8082/health";
-    let can_reach = canary.can_reach(target_url).await;
+    let target_url = "ac-service.dark-tower.svc.cluster.local:8082";
+    let can_reach = canary
+        .can_reach("ac-service.dark-tower.svc.cluster.local", 8082)
+        .await;
 
     // Cleanup before asserting (ensure cleanup even on failure)
     let cleanup_result = canary.cleanup().await;
@@ -288,8 +290,10 @@ async fn test_network_policy_blocks_cross_namespace_to_gc() {
         )
     });
 
-    let target_url = "http://gc-service.dark-tower.svc.cluster.local:8080/health";
-    let can_reach = canary.can_reach(target_url).await;
+    let target_url = "gc-service.dark-tower.svc.cluster.local:8080";
+    let can_reach = canary
+        .can_reach("gc-service.dark-tower.svc.cluster.local", 8080)
+        .await;
 
     // Cleanup before asserting (ensure cleanup even on failure)
     let cleanup_result = canary.cleanup().await;

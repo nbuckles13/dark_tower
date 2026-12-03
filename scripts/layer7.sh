@@ -118,6 +118,8 @@ source "${__layer7_dir}/lang/_pnpm.sh"  # NX_PIPELINE_OUTPUT_STYLE for the brows
 # shared with infra/kind/scripts/deploy.sh).
 # shellcheck source=../infra/kind/scripts/lib/ac-clients.sh
 source "${__repo_root}/infra/kind/scripts/lib/ac-clients.sh"
+# (ac-clients.sh sources lib/internal-tls.sh: AC is https, verified for the AC
+# service at the address the helper allocated — ADR-0041.)
 
 # --- Test seams, DEVLOOP_TEST-gated (security; same class as LAYER_SCRIPT_DIR) ---
 # These three env overrides REDIRECT or EXECUTE the cluster machinery: the dev-cluster
@@ -174,6 +176,7 @@ if [[ "${DEVLOOP_TEST:-}" == "1" ]]; then
   # Phase-1g media-codec-profile resolution: the EXECUTED kubectl. Same trust boundary as
   # DEVLOOP_DEV_CLUSTER_BIN — a stub kubectl would fake which profile the browser suite probes.
   KUBECTL_BIN="${DEVLOOP_KUBECTL:-kubectl}"
+  INTERNAL_TLS_KUBECTL=("$KUBECTL_BIN")
   # Phase-1h ephemeral-client sweep: the EXECUTED HTTP client of lib/ac-clients.sh (AC_CURL).
   # Same trust boundary — a stub could answer "0 revoked" for an AC it never asked.
   AC_CURL=("${DEVLOOP_AC_CURL:-curl}")
@@ -187,6 +190,7 @@ else
   SETUP_SH="${__repo_root}/infra/kind/scripts/setup.sh"
   ORG_PROBE="curl -s -o /dev/null -w %{http_code} --max-time ${DEVLOOP_ORG_PROBE_TIMEOUT:-10}"
   KUBECTL_BIN="kubectl"
+  INTERNAL_TLS_KUBECTL=("$KUBECTL_BIN")
   AC_CURL=(curl)
 fi
 
@@ -691,7 +695,10 @@ __wait_http_ready() {
   # array so the probe runs regardless of the script's IFS (mirrors the DEVLOOP_ENV_TEST_CMD
   # `IFS=' ' read -r -a` handling in __layer7_main).
   local -a probe; IFS=' ' read -r -a probe <<<"$HTTP_PROBE"
-  until "${probe[@]}" "$url" >/dev/null 2>&1; do
+  # Through lib/internal-tls.sh: an https URL (AC) is verified for the service
+  # declared for its address; any other URL is probed unchanged.
+  local -a INTERNAL_TLS_CURL=("${probe[@]}")
+  until internal_tls_curl "$url" >/dev/null 2>&1; do
     if (( waited >= budget )); then
       return 1
     fi
@@ -1246,7 +1253,15 @@ __env_test_export_urls() {
   graf="$(jq -r '.container_urls.grafana // empty' "$ports")"
   loki="$(jq -r '.container_urls.loki // empty' "$ports")"
 
-  [[ -n "$ac" ]]   && export ENV_TEST_AC_URL="$ac"
+  # The helper allocates the ADDRESS; whether a listener speaks TLS is the tree's
+  # fact, and AC's does (ADR-0041). The address is dialled and AC's certificate is
+  # verified for the AC service (lib/internal-tls.sh; the Rust and browser suites
+  # apply the same rule from this URL).
+  if [[ -n "$ac" ]]; then
+    ac="https://${ac#*://}"
+    internal_tls_expect "$ac" "$AC_TLS_NAME" || return 1
+    export ENV_TEST_AC_URL="$ac"
+  fi
   [[ -n "$gc" ]]   && export ENV_TEST_GC_URL="$gc"
   [[ -n "$prom" ]] && export ENV_TEST_PROMETHEUS_URL="$prom"
   [[ -n "$graf" ]] && export ENV_TEST_GRAFANA_URL="$graf"
@@ -1538,6 +1553,14 @@ __layer7_main() {
       "re-run 'dev-cluster provision' so the helper rewrites /tmp/devloop/ports.json with a complete container_urls block; inspect it with: jq .container_urls /tmp/devloop/ports.json"
   fi
   # Verification runs UNCONDITIONALLY from here — there is no path to Phase 2 that skips it.
+  # AC serves TLS only (ADR-0041): every AC call below is verified against the
+  # internal CA bundle. Without it nothing can be asked of AC — say THAT, rather
+  # than letting the health probe time out and blame AC.
+  if ! internal_ca_bundle_pem; then
+    precondition_fail internal-ca-bundle-unreadable \
+      "${INTERNAL_TLS_FAULT} — AC's certificate cannot be verified, so AC cannot be asked anything" \
+      "check the bundle: kubectl get configmap -n ${INTERNAL_CA_NAMESPACE} ${INTERNAL_CA_CONFIGMAP}, and the platform: kubectl get bundle,clusterissuer; then 'dev-cluster provision' + 'dev-cluster deploy'"
+  fi
   __wait_http_ready "${ENV_TEST_AC_URL}/health" "$obs_budget" \
       || precondition_fail ac-unreachable \
         "AC did not answer ready (${ENV_TEST_AC_URL}/health != 2xx) within ${obs_budget}s — the per-run organization was provisioned, but AC cannot be asked whether it resolves, so a failure here is NOT attributable to provisioning" \
@@ -1560,11 +1583,12 @@ __layer7_main() {
   local -a org_probe; IFS=' ' read -r -a org_probe <<<"$ORG_PROBE"
   local ac_authority probe_code
   ac_authority="${ENV_TEST_AC_URL#*://}"
-  probe_code="$("${org_probe[@]}" -X POST \
+  local -a INTERNAL_TLS_CURL=("${org_probe[@]}")
+  probe_code="$(internal_tls_curl "${ENV_TEST_AC_URL}/api/v1/auth/user/token" -X POST \
     -H "Host: ${run_org}.${ac_authority}" \
     -H 'Content-Type: application/json' \
     --data '{"email":"layer7-provision-probe@invalid.test","password":"not-a-real-password"}' \
-    "${ENV_TEST_AC_URL}/api/v1/auth/user/token" 2>/dev/null)" || probe_code="000"
+    2>/dev/null)" || probe_code="000"
   # DISCRIMINATE BY WHAT THE CODE ACTUALLY EVIDENCES (@operations F1+F2, @observability F1,
   # @semantic-guard, @code-reviewer, @security). Each token fires ONLY on the condition it names:
   #
@@ -1769,6 +1793,16 @@ __layer7_main() {
     # harness (packages/web-app/e2e/env.ts); VITE_* points the dev proxy the browser
     # traffic flows through at the same AC/GC endpoints.
     export E2E_AC_URL="$ENV_TEST_AC_URL" E2E_GC_URL="$ENV_TEST_GC_URL"
+    # The internal CA bundle as a FILE, for the Node processes (the Vite proxy and the
+    # Playwright harness verify AC's certificate against it; ADR-0041). A public
+    # certificate list, rewritten each run.
+    if ! internal_ca_bundle_pem; then
+      precondition_fail internal-ca-bundle-unreadable \
+        "${INTERNAL_TLS_FAULT} — the browser suite's AC calls cannot be verified" \
+        "check the bundle: kubectl get configmap -n ${INTERNAL_CA_NAMESPACE} ${INTERNAL_CA_CONFIGMAP}; re-run 'dev-cluster provision' + 'dev-cluster deploy'"
+    fi
+    export DT_INTERNAL_CA_BUNDLE="${DEVLOOP_TMP}/internal-ca-bundle.pem"
+    printf '%s\n' "$INTERNAL_CA_BUNDLE_PEM" > "$DT_INTERNAL_CA_BUNDLE"
     # The per-run org (Phase 1h), DERIVED from the one generation site — not regenerated.
     # E2E_BASE_URL is deliberately NOT exported: packages/web-app/e2e/env.ts derives it from
     # this value and hard-throws if both are set and the host label disagrees, so exporting it

@@ -2071,6 +2071,13 @@ case "\${args[0]:-}" in
       esac
       exit 0
     fi
+    # ADR-0041: the internal CA bundle host tooling verifies AC against.
+    if [[ "\${args[1]:-}" == configmap && "\${args[2]:-}" == internal-ca-bundle ]]; then
+      : > "${MARK}/ran.ca-bundle-read"
+      [[ -z "\${STUB_CA_BUNDLE_ABSENT:-}" ]] || { echo 'Error from server (NotFound): configmaps "internal-ca-bundle" not found' >&2; exit 1; }
+      printf -- '-----BEGIN CERTIFICATE-----\nRklYVFVSRQ==\n-----END CERTIFICATE-----\n'
+      exit 0
+    fi
     # The gc-service Deployment as JSON: its two registry keys come from one ConfigMap generation.
     if [[ "\${args[1]:-}" == deployment/gc-service && "\${args[*]: -2}" == "-o json" ]]; then
       if [[ -n "\${STUB_GC_BOUND_UNSET:-}" ]]; then echo '{"spec":{"template":{"spec":{"containers":[{"env":[]}]}}}}'; exit 0; fi
@@ -2686,14 +2693,16 @@ D8C_SERVING="https://127.0.0.1:4440 https://127.0.0.1:4441"; D8C_REMOVED="https:
 # Where deploy must find AC and GC: the host port the kind config publishes each Service's
 # `http` nodePort on — extracted INDEPENDENTLY here (overlay nodeport.yaml, then the kind config).
 host_url_of() {  # <service dir> <kind config>
-  local np hp la
+  local np hp la scheme
+  # The NodePort port's NAME is its scheme (deploy.sh:service_host_url).
+  scheme="$(sed -nE 's/^ *- name: (https?)$/\1/p' "${ROOT_DIR}/services/$1/nodeport.yaml")"
   np="$(awk '/- name: http/ {h = 1} h && /nodePort:/ {print $2; exit}' "${ROOT_DIR}/services/$1/nodeport.yaml")"
   hp="$(grep -A3 -E "^ *- containerPort: ${np}\$" "$2" | sed -nE 's/^ *hostPort: *([0-9]+)$/\1/p')"
   la="$(grep -A3 -E "^ *- containerPort: ${np}\$" "$2" | sed -nE 's/^ *listenAddress: *"([0-9.]+)"$/\1/p')"
-  printf 'http://%s:%s' "$la" "$hp"
+  printf '%s://%s:%s' "$scheme" "$la" "$hp"
 }
 D8C_AC="$(host_url_of ac-service "$STATIC_KIND_CONFIG")"; D8C_GC="$(host_url_of gc-service "$STATIC_KIND_CONFIG")"
-assert_rc "mh-removed-fixture-urls-extracted" 0 "$([[ "$D8C_AC" =~ ^http://127\.0\.0\.1:[0-9]+$ && "$D8C_GC" =~ ^http://127\.0\.0\.1:[0-9]+$ && "$D8C_AC" != "$D8C_GC" ]] && echo 0 || echo "1 (ac='${D8C_AC}' gc='${D8C_GC}')")"
+assert_rc "mh-removed-fixture-urls-extracted" 0 "$([[ "$D8C_AC" =~ ^https://127\.0\.0\.1:[0-9]+$ && "$D8C_GC" =~ ^http://127\.0\.0\.1:[0-9]+$ && "$D8C_AC" != "$D8C_GC" ]] && echo 0 || echo "1 (ac='${D8C_AC}' gc='${D8C_GC}')")"
 # One poll on the fake clock: B = 1s (deadline = first clock read + 1), bounded like every dstep.
 D8C_ONE_POLL=(STUB_GC_INTERVAL_MS=1000 STUB_GC_MULTIPLIER=1 "D4_PATH=${FAKE_CLOCK_PATH}" DSTEP_TIMEOUT=10)
 D8C_TOKEN_LINE="DEPLOY_FAILED REASON=mh-removed-still-selectable MH_TOKEN=- SLOT=- WORKLOADS=deployment/gc-service"
@@ -2714,17 +2723,28 @@ assert_status "mh-removed-shrink-revocation-logged" "Revoked the temporary AC cl
 # create, narrow, the client's token, ONE GC read, revoke.
 settle
 assert_rc "mh-removed-first-read-rc" 0 "$rc"
-want_calls="POST ${D8C_AC}/api/v1/auth/service/token
-POST ${D8C_AC}/api/v1/admin/clients
-PUT ${D8C_AC}/api/v1/admin/clients/${D4_CLIENT_UUID}
-POST ${D8C_AC}/api/v1/auth/service/token
+# AC is https (ADR-0041): curl is given the SERVICE name in the URL (what the certificate is
+# verified for), the forwarded address in --connect-to, and the CA bundle. GC is still plain.
+D8C_AC_TLS="https://ac-service.dark-tower.svc.cluster.local:${D8C_AC##*:}"
+want_calls="POST ${D8C_AC_TLS}/api/v1/auth/service/token
+POST ${D8C_AC_TLS}/api/v1/admin/clients
+PUT ${D8C_AC_TLS}/api/v1/admin/clients/${D4_CLIENT_UUID}
+POST ${D8C_AC_TLS}/api/v1/auth/service/token
 GET ${D8C_GC}/api/v1/media-handlers/selectable
-DELETE ${D8C_AC}/api/v1/admin/clients/${D4_CLIENT_UUID}"
+DELETE ${D8C_AC_TLS}/api/v1/admin/clients/${D4_CLIENT_UUID}"
 assert_rc "mh-removed-first-read-exact-exchange" 0 "$([[ "$(cat "${MARK}/curl.calls" 2>/dev/null)" == "$want_calls" ]] && echo 0 || echo "1 ($(tr '\n' ';' < "${MARK}/curl.calls" 2>/dev/null))")"
+# Every AC call is verified: the bundle, and the address the service name is dialled at.
+assert_rc "mh-removed-ac-calls-verified-for-the-service" 5 "$(grep -c -- "--cacert /dev/fd/[0-9]* --connect-to ac-service.dark-tower.svc.cluster.local:${D8C_AC##*:}:${D8C_AC#https://} ${D8C_AC_TLS}/" "${MARK}/curl.argv" 2>/dev/null)"
+assert_absent "mh-removed-gc-call-not-rewritten" "--connect-to gc" "$(cat "${MARK}/curl.argv" 2>/dev/null)"
 # The client is an EPHEMERAL media-handler narrowed to exactly GC's fleet-read scope (the stub
 # refuses any other create/narrow body with a 400, which would fail the wait).
 assert_status "mh-removed-client-type" 'POST {"service_type":"media-handler","ephemeral":true}' "$(cat "${MARK}/curl.bodies" 2>/dev/null)"
 assert_status "mh-removed-client-narrowed" 'PUT {"scopes":["service.write.gc"]}' "$(cat "${MARK}/curl.bodies" 2>/dev/null)"
+# No bundle = no AC call at all (never an unverified one): the wait fails naming it.
+settle STUB_CA_BUNDLE_ABSENT=1
+assert_rc "mh-removed-no-bundle-rc" 1 "$([[ "$rc" -ne 0 ]] && echo 1 || echo 0)"
+assert_status "mh-removed-no-bundle-named" "could not read the internal CA bundle (ConfigMap dark-tower/internal-ca-bundle, key ca-bundle.pem)" "$out"
+assert_rc "mh-removed-no-bundle-no-request" 0 "$(cat "${MARK}/curl.calls" 2>/dev/null | grep -c . || true)"
 assert_marker "mh-removed-secret-read-from-cluster" "$MARK" "ran.admin-secret-read"
 assert_status "mh-removed-secret-read-is-the-shared-reader" "-n dark-tower get secret ac-bootstrap-admin -o json" "$(cat "${MARK}/kubectl.calls" 2>/dev/null)"
 # No metric is read: not through the apiserver proxy, not anywhere.
@@ -2851,7 +2871,7 @@ assert_absent "mh-removed-revoke-failed-not-the-settle-token" "REASON=mh-removed
 assert_rc "mh-removed-revoke-failed-tried-once" 1 "$(grep -c '^DELETE ' "${MARK}/curl.calls" 2>/dev/null)"
 # A script that DIES inside an open wait still revokes its client: main's EXIT trap closes it.
 reset_marks
-out="$(d4 src_run -t 30 "$DEPLOY" 'trap __deploy_exit_trap EXIT; MH_SETTLE_AC_URL="${ARGS[0]}"; MH_SETTLE_ADMIN_TOKEN="${ARGS[1]}"; MH_SETTLE_CLIENT_UUID="${ARGS[2]}"; DEPLOY_STEP=converge_mh_pool; exit 3' \
+out="$(d4 src_run -t 30 "$DEPLOY" 'trap __deploy_exit_trap EXIT; internal_tls_expect "${ARGS[0]}" "${AC_TLS_NAME}"; MH_SETTLE_AC_URL="${ARGS[0]}"; MH_SETTLE_ADMIN_TOKEN="${ARGS[1]}"; MH_SETTLE_CLIENT_UUID="${ARGS[2]}"; DEPLOY_STEP=converge_mh_pool; exit 3' \
   "$D8C_AC" "$D4_ADMIN_TOKEN" "$D4_CLIENT_UUID" 2>&1)"; rc=$?
 assert_rc "mh-removed-exit-trap-keeps-the-failure" 3 "$rc"
 assert_rc "mh-removed-exit-trap-revokes-open-client" 0 "$(revoked_once)"
@@ -2891,17 +2911,30 @@ out="$(STUB_JOBS="$JOBS_OK" STUB_MH_INITIAL=2 STUB_MH_REPLACED=null dstep conver
 assert_status "mh-removed-upgrade-no-replaced-array" "DEPLOY_FAILED REASON=mh-pool-failed MH_TOKEN=- SLOT=- WORKLOADS=-" "$out"
 assert_status "mh-removed-upgrade-no-replaced-array-says-so" "without a 'replaced' array" "$out"
 
+# ADR-0041: the name AC's certificate is verified for is written in four places, one per
+# client language plus the Prometheus scrape. They cannot be derived from one another, so
+# this is the drift guard: all four agree, and the name is one AC's certificate carries.
+ac_tls_names="$(
+  sed -nE 's/^AC_TLS_NAME="([^"]+)"$/\1/p' "${REPO_ROOT}/infra/kind/scripts/lib/internal-tls.sh"
+  sed -nE 's/^pub const AC_TLS_NAME: &str = "([^"]+)";$/\1/p' "${REPO_ROOT}/crates/env-tests/src/cluster.rs"
+  sed -nE "s/^export const AC_TLS_NAME = '([^']+)';\$/\1/p" "${REPO_ROOT}/packages/web-app/vite/internalTls.ts"
+  awk "/job_name: 'ac-service'/ {j = 1} j && /server_name:/ {print \$2; exit}" "${REPO_ROOT}/infra/kubernetes/observability/prometheus.yml"
+)"
+assert_rc "ac-tls-name-four-copies-found" 4 "$(grep -c . <<< "$ac_tls_names")"
+assert_rc "ac-tls-name-copies-agree" 1 "$(sort -u <<< "$ac_tls_names" | grep -c .)"
+assert_rc "ac-tls-name-is-on-the-certificate" 0 "$(grep -qxF "    - $(head -n1 <<< "$ac_tls_names")" "${REPO_ROOT}/infra/services/ac-service/certificate.yaml" && echo 0 || echo 1)"
+
 # service_host_url DERIVES the address (render nodePort -> kind-config host mapping): a devloop
 # cluster's config moves it to the gateway, and a config that does not publish the node port is
 # a loud failure, never a guessed localhost.
 out="$(D4_GATEWAY=10.1.2.3 D4_KIND_CONFIG="$GW_KIND_CONFIG" dstep service_host_url localhost/ac-service)"
-assert_rc "service-host-url-follows-the-kind-config" 0 "$([[ "$out" == "$(host_url_of ac-service "$GW_KIND_CONFIG")" && "$out" == http://10.1.2.3:* ]] && echo 0 || echo "1 (${out})")"
+assert_rc "service-host-url-follows-the-kind-config" 0 "$([[ "$out" == "$(host_url_of ac-service "$GW_KIND_CONFIG")" && "$out" == https://10.1.2.3:* ]] && echo 0 || echo "1 (${out})")"
 sed -E '/^ *- containerPort: 30082$/,/protocol:/d' "$STATIC_KIND_CONFIG" > "${RWORK}/kind-config.no-ac.yaml"
 out="$(D4_KIND_CONFIG="${RWORK}/kind-config.no-ac.yaml" dstep service_host_url localhost/ac-service)"; rc=$?
 assert_rc "service-host-url-unpublished-fails" 1 "$([[ "$rc" -ne 0 ]] && echo 1 || echo 0)"
 assert_status "service-host-url-unpublished-named" "does not publish node port 30082 (localhost/ac-service)" "$out"
 out="$(dstep service_host_url localhost/mc-service)"; rc=$?
-assert_status "service-host-url-no-http-nodeport-named" "expected exactly one NodePort Service with an 'http' port selecting the localhost/mc-service workload" "$out"
+assert_status "service-host-url-no-http-nodeport-named" "expected exactly one NodePort Service with one 'http' or 'https' port selecting the localhost/mc-service workload" "$out"
 
 for c in "upgrade:mh-rollout-failed|mh-rollout-failed|3" "up:not-available-timeout|mh-rollout-failed|3" \
          "up:mh-no-free-slot|mh-no-free-slot|3" "upgrade:mh-pool-busy|mh-pool-failed|3" \

@@ -32,3 +32,65 @@ groups:
           description: "Auth Controller failed to write {{ $labels.event_type }} audit rows in the last 10 minutes. The audited operations succeeded; their auth_events rows were lost."
           impact: "Forensic gap in the auth audit trail. No user-facing impact. For registration events the per-IP registration limiter also undercounts."
           runbook_url: "docs/runbooks/ac-service-incident-response.md#audit-log-write-failures"
+
+      # --- Internal TLS (ADR-0041 §7) ---------------------------------------
+      - alert: ACTlsCertificateExpiringSoon
+        # cert-manager renews the certificate 30 days before expiry and AC
+        # re-reads it from the mounted files, so a pod should never hold a
+        # certificate with under 30 days left for long. Under 14 days means the
+        # renewal did not happen or the pod did not load it. When it expires,
+        # every client of AC refuses it: no service can refresh a token or
+        # fetch JWKS.
+        expr: |
+          (ac_tls_certificate_not_after_seconds{job="ac-service"} - time()) < 14 * 86400
+        for: 30m
+        labels:
+          severity: warning
+          service: ac-service
+          component: tls
+        annotations:
+          summary: "AC server certificate on {{ $labels.pod }} expires in under 14 days"
+          description: "The internal TLS certificate loaded by {{ $labels.pod }} expires in {{ $value | humanizeDuration }}. Renewal (30 days ahead) or reload has not happened."
+          impact: "None yet. At expiry every internal client refuses AC: token refresh and JWKS fetches fail for GC, MC and MH."
+          runbook_url: "docs/runbooks/ac-service-incident-response.md#internal-tls"
+
+      - alert: ACTlsReloadFailures
+        # A changed certificate or bundle file could not be loaded; AC keeps
+        # serving the previous material. The counter is zero-initialized, so an
+        # absent series is a scrape break, not zero.
+        expr: |
+          sum by (material) (increase(ac_tls_reloads_total{job="ac-service",outcome="error"}[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: ac-service
+          component: tls
+        annotations:
+          summary: "AC cannot load renewed TLS {{ $labels.material }}"
+          description: "Auth Controller failed to load changed {{ $labels.material }} files in the last 15 minutes and is still using the previous material."
+          impact: "None until the material in use expires; then every internal client refuses AC."
+          runbook_url: "docs/runbooks/ac-service-incident-response.md#internal-tls"
+
+      - alert: ACTlsHandshakeFailures
+        # Sustained failed handshakes on AC's listener. One-off failures (a port
+        # scan, a pod restarting mid-handshake) are normal; a steady rate means a
+        # caller is misconfigured: plaintext (`not_tls`), the wrong CA bundle or
+        # expected name (`peer_alert`).
+        #
+        # `io` and `timeout` are excluded: a connection opened and closed with no
+        # handshake is what every TCP reachability check does (a load balancer
+        # health check, the env-tests' port probe — about 110 per Layer 7 run),
+        # so those two reasons are a steady background, not a misconfigured
+        # caller. They stay on the dashboard.
+        expr: |
+          sum by (reason) (rate(ac_tls_handshake_failures_total{job="ac-service",side="server",reason!~"io|timeout"}[5m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+          service: ac-service
+          component: tls
+        annotations:
+          summary: "AC is refusing inbound TLS handshakes ({{ $labels.reason }})"
+          description: "Inbound TLS handshakes to Auth Controller are failing at {{ $value | humanize }}/s with reason {{ $labels.reason }}."
+          impact: "The failing callers cannot reach AC: their token refresh or JWKS fetch fails."
+          runbook_url: "docs/runbooks/ac-service-incident-response.md#internal-tls"

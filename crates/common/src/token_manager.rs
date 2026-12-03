@@ -190,6 +190,10 @@ pub struct TokenManagerConfig {
     /// Enables services to record metrics without the `common` crate
     /// depending on any metrics library.
     pub on_refresh: Option<TokenRefreshCallback>,
+
+    /// The internal CA bundle the Auth Controller is verified against
+    /// (ADR-0041). `None` only from the test-only constructors.
+    pub trust: Option<std::sync::Arc<crate::tls::TrustBundle>>,
 }
 
 impl std::fmt::Debug for TokenManagerConfig {
@@ -204,6 +208,7 @@ impl std::fmt::Debug for TokenManagerConfig {
                 "on_refresh",
                 &self.on_refresh.as_ref().map(|_| "<callback>"),
             )
+            .field("trust", &self.trust)
             .finish()
     }
 }
@@ -221,6 +226,10 @@ impl TokenManagerConfig {
     ///
     /// Using HTTP URLs in production is insecure as credentials are sent in
     /// plain text. Use [`TokenManagerConfig::new_secure`] to enforce HTTPS.
+    ///
+    /// TESTS ONLY (ADR-0041): the resulting client is not bound to the internal CA
+    /// bundle and will speak plaintext. Production uses [`Self::new_secure`].
+    #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn new(ac_endpoint: String, client_id: String, client_secret: SecretString) -> Self {
         Self {
@@ -230,6 +239,7 @@ impl TokenManagerConfig {
             refresh_threshold: DEFAULT_REFRESH_THRESHOLD,
             http_timeout: DEFAULT_HTTP_TIMEOUT,
             on_refresh: None,
+            trust: None,
         }
     }
 
@@ -244,13 +254,19 @@ impl TokenManagerConfig {
         ac_endpoint: String,
         client_id: String,
         client_secret: SecretString,
+        trust: std::sync::Arc<crate::tls::TrustBundle>,
     ) -> Result<Self, TokenError> {
-        if !ac_endpoint.starts_with("https://") {
-            return Err(TokenError::Configuration(
-                "AC endpoint must use HTTPS in production".into(),
-            ));
-        }
-        Ok(Self::new(ac_endpoint, client_id, client_secret))
+        crate::tls::require_https("the AC endpoint", &ac_endpoint)
+            .map_err(TokenError::Configuration)?;
+        Ok(Self {
+            ac_endpoint,
+            client_id,
+            client_secret,
+            refresh_threshold: DEFAULT_REFRESH_THRESHOLD,
+            http_timeout: DEFAULT_HTTP_TIMEOUT,
+            on_refresh: None,
+            trust: Some(trust),
+        })
     }
 
     /// Create a configuration that automatically selects HTTP or HTTPS based on the URL.
@@ -286,16 +302,13 @@ impl TokenManagerConfig {
     /// # Errors
     ///
     /// Returns `TokenError::Configuration` if the URL scheme is neither http nor https.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn from_url(
         ac_endpoint: String,
         client_id: String,
         client_secret: SecretString,
     ) -> Result<Self, TokenError> {
-        if ac_endpoint.starts_with("https://") {
-            // Production HTTPS - use secure constructor
-            Self::new_secure(ac_endpoint, client_id, client_secret)
-        } else if ac_endpoint.starts_with("http://") {
-            // Local development HTTP - use regular constructor
+        if ac_endpoint.starts_with("https://") || ac_endpoint.starts_with("http://") {
             Ok(Self::new(ac_endpoint, client_id, client_secret))
         } else {
             Err(TokenError::Configuration(format!(
@@ -480,8 +493,15 @@ impl std::fmt::Debug for OAuthTokenResponse {
 pub async fn spawn_token_manager(
     config: TokenManagerConfig,
 ) -> Result<(JoinHandle<()>, TokenReceiver), TokenError> {
-    // Build HTTP client
-    let http_client = reqwest::Client::builder()
+    // Build HTTP client: HTTPS-only and verified against the internal CA bundle
+    // in production; a default client only from the test-only constructors.
+    let builder = match &config.trust {
+        Some(trust) => trust
+            .http_client_builder(&crate::tls::VerifyName::Dialled)
+            .map_err(|e| TokenError::Configuration(format!("Failed to build TLS client: {e}")))?,
+        None => reqwest::Client::builder(),
+    };
+    let http_client = builder
         .timeout(config.http_timeout)
         .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
         .build()
@@ -1157,21 +1177,32 @@ mod tests {
     // Security Tests (Code Review Findings)
     // =========================================================================
 
-    #[test]
-    fn test_new_secure_requires_https() {
-        // HTTPS should work
+    #[tokio::test]
+    async fn test_new_secure_requires_https() {
+        let ca = crate::tls::testing::TestCa::new();
+        let dir = tempfile::tempdir().unwrap();
+        let files = crate::tls::testing::TlsFiles::write(
+            dir.path(),
+            &ca.server_cert(&["ac-service"]),
+            ca.ca_pem(),
+        );
+        let trust = files.bundle(None);
+
+        // HTTPS should work, and carries the bundle it will verify AC against.
         let result = TokenManagerConfig::new_secure(
             "https://ac.example.com".to_string(),
             "client".to_string(),
             SecretString::from("secret"),
+            std::sync::Arc::clone(&trust),
         );
-        assert!(result.is_ok());
+        assert!(result.unwrap().trust.is_some());
 
         // HTTP should fail
         let result = TokenManagerConfig::new_secure(
             "http://ac.example.com".to_string(),
             "client".to_string(),
             SecretString::from("secret"),
+            trust,
         );
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), TokenError::Configuration(_)));

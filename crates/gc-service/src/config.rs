@@ -694,6 +694,10 @@ pub struct Config {
     /// URL to Auth Controller internal API for token generation.
     pub ac_internal_url: String,
 
+    /// The internal CA bundle GC verifies internal servers against (ADR-0041):
+    /// the mounted `internal-ca-bundle` `ConfigMap`'s `ca-bundle.pem`. REQUIRED.
+    pub internal_ca_bundle_path: String,
+
     /// JWT clock skew tolerance in seconds for token validation.
     pub jwt_clock_skew_seconds: i64,
 
@@ -785,6 +789,7 @@ impl fmt::Debug for Config {
             .field("region", &self.region)
             .field("ac_jwks_url", &self.ac_jwks_url)
             .field("ac_internal_url", &self.ac_internal_url)
+            .field("internal_ca_bundle_path", &self.internal_ca_bundle_path)
             .field("jwt_clock_skew_seconds", &self.jwt_clock_skew_seconds)
             .field("rate_limit_rpm", &self.rate_limit_rpm)
             .field("grpc_bind_address", &self.grpc_bind_address)
@@ -816,6 +821,9 @@ impl fmt::Debug for Config {
 pub enum ConfigError {
     #[error("Missing required environment variable: {0}")]
     MissingEnvVar(String),
+
+    #[error("Plaintext internal URL: {0}")]
+    PlaintextInternalUrl(String),
 
     #[error("Invalid JWT clock skew configuration: {0}")]
     InvalidJwtClockSkew(String),
@@ -974,6 +982,24 @@ where
 }
 
 impl Config {
+    /// ADR-0041 §4: every URL-valued key for an internal link that is on TLS must
+    /// be `https://`. Called by `main` at startup, so a plaintext URL stops the
+    /// process instead of being dialled. (Not part of `from_vars`: tests point
+    /// these keys at in-process plaintext mock servers.)
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::PlaintextInternalUrl`] naming the first offending key.
+    pub fn require_tls_internal_urls(&self) -> Result<(), ConfigError> {
+        for (key, url) in [
+            ("AC_JWKS_URL", &self.ac_jwks_url),
+            ("AC_INTERNAL_URL", &self.ac_internal_url),
+        ] {
+            common::tls::require_https(key, url).map_err(ConfigError::PlaintextInternalUrl)?;
+        }
+        Ok(())
+    }
+
     /// Load configuration from environment variables.
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_vars(&env::vars().collect())
@@ -1009,6 +1035,12 @@ impl Config {
         let ac_internal_url = vars
             .get("AC_INTERNAL_URL")
             .ok_or_else(|| ConfigError::MissingEnvVar("AC_INTERNAL_URL".to_string()))?
+            .clone();
+
+        // REQUIRED (ADR-0041): no internal client runs without the CA bundle.
+        let internal_ca_bundle_path = vars
+            .get("INTERNAL_CA_BUNDLE_PATH")
+            .ok_or_else(|| ConfigError::MissingEnvVar("INTERNAL_CA_BUNDLE_PATH".to_string()))?
             .clone();
 
         // JWT clock skew tolerance: (0, MAX_CLOCK_SKEW].
@@ -1172,6 +1204,7 @@ impl Config {
             region,
             ac_jwks_url,
             ac_internal_url,
+            internal_ca_bundle_path,
             jwt_clock_skew_seconds,
             rate_limit_rpm,
             grpc_bind_address,
@@ -1217,6 +1250,39 @@ mod tests {
     use super::*;
     use common::secret::ExposeSecret;
 
+    /// ADR-0041 §4: a plaintext URL on an internal link that is on TLS stops
+    /// startup, naming the key; https passes.
+    #[test]
+    fn a_plaintext_internal_url_is_a_startup_error_naming_the_key() {
+        let mut vars = base_vars();
+        vars.insert(
+            "AC_JWKS_URL".to_string(),
+            "https://ac-service.dark-tower:8082/x".to_string(),
+        );
+        vars.insert(
+            "AC_INTERNAL_URL".to_string(),
+            "https://ac-service.dark-tower:8082/x".to_string(),
+        );
+        let config = Config::from_vars(&vars).expect("config");
+        config.require_tls_internal_urls().expect("https passes");
+
+        for key in ["AC_JWKS_URL", "AC_INTERNAL_URL"] {
+            let mut vars = vars.clone();
+            vars.insert(
+                key.to_string(),
+                "http://ac-service.dark-tower:8082/x".to_string(),
+            );
+            let config = Config::from_vars(&vars).expect("config");
+            let error = config
+                .require_tls_internal_urls()
+                .expect_err("plaintext must be refused");
+            assert!(
+                matches!(&error, ConfigError::PlaintextInternalUrl(m) if m.starts_with(key)),
+                "{error}"
+            );
+        }
+    }
+
     fn base_vars() -> HashMap<String, String> {
         HashMap::from([
             (
@@ -1233,6 +1299,10 @@ mod tests {
                 "0.0.0.0:50051".to_string(),
             ),
             ("GC_REGION".to_string(), "us-east-1".to_string()),
+            (
+                "INTERNAL_CA_BUNDLE_PATH".to_string(),
+                "/etc/internal-ca/ca-bundle.pem".to_string(),
+            ),
             (
                 "AC_JWKS_URL".to_string(),
                 "http://localhost:8082/.well-known/jwks.json".to_string(),
@@ -1553,6 +1623,7 @@ mod tests {
         "GC_REGION",
         "AC_JWKS_URL",
         "AC_INTERNAL_URL",
+        "INTERNAL_CA_BUNDLE_PATH",
         "JWT_CLOCK_SKEW_SECONDS",
         "RATE_LIMIT_RPM",
         "MC_STALENESS_THRESHOLD_SECONDS",

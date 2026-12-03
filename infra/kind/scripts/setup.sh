@@ -56,6 +56,9 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 source "${SCRIPT_DIR}/lib/common.sh"
 # shellcheck source=lib/cluster-db.sh
 source "${SCRIPT_DIR}/lib/cluster-db.sh"
+# AC_TLS_NAME: the service name AC's certificate is verified for (ADR-0041).
+# shellcheck source=lib/internal-tls.sh
+source "${SCRIPT_DIR}/lib/internal-tls.sh"
 dt_init_cluster_env
 
 # --- Argument parsing ---
@@ -460,8 +463,8 @@ print_access_info() {
     echo "Services Running in Cluster:"
     echo ""
     echo "  AC Service (Auth Controller):"
-    echo "    URL: http://localhost:${p_ac}"
-    echo "    Host-side E2E/browser (kind NodePort passthrough, loopback): http://127.0.0.1:8443"
+    echo "    URL: https://localhost:${p_ac}  (TLS only, ADR-0041: verify it as the AC service — see Quick Test)"
+    echo "    Host-side E2E/browser (kind NodePort passthrough, loopback): https://127.0.0.1:8443"
     echo "    Status: Running in-cluster (2 replicas)"
     echo ""
     echo "  GC Service (Global Controller):"
@@ -517,7 +520,9 @@ print_access_info() {
     echo ""
     echo "Quick Test (AC service is already running):"
     echo ""
-    echo "  curl -X POST http://localhost:${p_ac}/api/v1/auth/service/token \\"
+    echo "  kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\\.pem}' > /tmp/dt-ca.pem"
+    echo "  curl --cacert /tmp/dt-ca.pem --connect-to ${AC_TLS_NAME}:${p_ac}:localhost:${p_ac} \\"
+    echo "    -X POST https://${AC_TLS_NAME}:${p_ac}/api/v1/auth/service/token \\"
     echo "    -H 'Content-Type: application/json' \\"
     echo "    -d '{\"grant_type\":\"client_credentials\",\"client_id\":\"global-controller\",\"client_secret\":\"global-controller-secret-dev-001\"}'"
     echo ""

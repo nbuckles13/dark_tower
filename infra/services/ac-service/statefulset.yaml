@@ -70,6 +70,17 @@ spec:
             configMapKeyRef:
               name: ac-service-config
               key: BIND_ADDRESS
+        # ADR-0041: the listener's certificate and key (the internal-tls volume).
+        - name: INTERNAL_TLS_CERT_PATH
+          valueFrom:
+            configMapKeyRef:
+              name: ac-service-config
+              key: INTERNAL_TLS_CERT_PATH
+        - name: INTERNAL_TLS_KEY_PATH
+          valueFrom:
+            configMapKeyRef:
+              name: ac-service-config
+              key: INTERNAL_TLS_KEY_PATH
         - name: JWT_CLOCK_SKEW_SECONDS
           valueFrom:
             configMapKeyRef:
@@ -150,7 +161,7 @@ spec:
           httpGet:
             path: /health
             port: 8082
-            scheme: HTTP
+            scheme: HTTPS
           initialDelaySeconds: 10
           periodSeconds: 10
           timeoutSeconds: 5
@@ -160,7 +171,7 @@ spec:
           httpGet:
             path: /ready
             port: 8082
-            scheme: HTTP
+            scheme: HTTPS
           initialDelaySeconds: 5
           periodSeconds: 5
           timeoutSeconds: 3
@@ -169,6 +180,15 @@ spec:
         volumeMounts:
         - name: tmp
           mountPath: /tmp
+        - name: internal-tls
+          mountPath: /etc/internal-tls
+          readOnly: true
       volumes:
       - name: tmp
         emptyDir: {}
+      # AC's internal server certificate (ADR-0041 §1), issued and renewed by
+      # cert-manager (certificate.yaml). AC re-reads the files on renewal.
+      - name: internal-tls
+        secret:
+          secretName: ac-service-internal-tls
+          defaultMode: 0400

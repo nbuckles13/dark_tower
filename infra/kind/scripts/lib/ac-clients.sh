@@ -19,6 +19,14 @@
 # pure parameter expansion (no here-string: bash may back those with a temp
 # file). Faults (AC_FAULT) name a method, a path and an HTTP status — never a
 # response body, since two of the bodies carry a secret.
+#
+# TLS (ADR-0041): AC is https. Every request goes through lib/internal-tls.sh,
+# which verifies AC's certificate for the service name the caller declared for
+# the address (`internal_tls_expect <url> "${AC_TLS_NAME}"`); an https address
+# with no declaration is refused, never dialled unverified.
+
+# shellcheck source=internal-tls.sh
+source "$(dirname "${BASH_SOURCE[0]}")/internal-tls.sh"
 
 # --- The bootstrap admin credential -------------------------------------------
 #
@@ -99,11 +107,19 @@ ac_http() {
         echo "ac_http: refusing a bearer token with characters outside the token alphabet" >&2
         return 2
     fi
+    # Planned HERE, not inside the substitution below: the plan sets variables.
+    # An https URL is verified for the service declared for its address
+    # (lib/internal-tls.sh); a plan that cannot be made is a transport failure.
+    if ! internal_tls_plan "${url}"; then
+        echo "ac_http: ${INTERNAL_TLS_FAULT}" >&2
+        return 2
+    fi
+    local -a INTERNAL_TLS_CURL=("${AC_CURL[@]}")
     if (( $# >= 4 )); then
-        out="$(printf '%s' "$4" | "${AC_CURL[@]}" "${args[@]}" -K <(__ac_auth_config "${bearer}") \
-            -H 'Content-Type: application/json' --data-binary @- "${url}")" || rc=$?
+        out="$(printf '%s' "$4" | internal_tls_curl "${url}" "${args[@]}" -K <(__ac_auth_config "${bearer}") \
+            -H 'Content-Type: application/json' --data-binary @-)" || rc=$?
     else
-        out="$("${AC_CURL[@]}" "${args[@]}" -K <(__ac_auth_config "${bearer}") "${url}" </dev/null)" || rc=$?
+        out="$(internal_tls_curl "${url}" "${args[@]}" -K <(__ac_auth_config "${bearer}") </dev/null)" || rc=$?
     fi
     if [[ "${out}" == *$'\n'* && "${out##*$'\n'}" =~ ^[0-9]{3}$ ]]; then
         AC_HTTP_STATUS="${out##*$'\n'}"
