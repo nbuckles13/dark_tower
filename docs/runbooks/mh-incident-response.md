@@ -279,7 +279,7 @@ kubectl logs -n dark-tower -l app=mh-service --tail=500 | grep -iE "jwt|jwks|tok
 ```bash
 # MH -> GC connectivity from MH pod
 kubectl exec -it pod/<mh-pod> -n dark-tower -- \
-  curl -i http://gc-service.dark-tower.svc.cluster.local:8080/health
+  curl --cacert /etc/internal-ca/ca-bundle.pem -i https://gc-service.dark-tower.svc.cluster.local:8080/health
 
 # MH logs for heartbeat errors
 kubectl logs -n dark-tower -l app=mh-service --tail=300 | grep -iE "heartbeat|SendLoadReport|gc"
@@ -2732,7 +2732,7 @@ kubectl get events -n dark-tower --sort-by=.lastTimestamp | grep -E 'mh-s[0-9]+'
 ```bash
 # MH -> GC
 kubectl exec -it pod/<mh-pod> -n dark-tower -- \
-  curl -i http://gc-service.dark-tower.svc.cluster.local:8080/health
+  curl --cacert /etc/internal-ca/ca-bundle.pem -i https://gc-service.dark-tower.svc.cluster.local:8080/health
 
 # MH -> MC. NOT checkable by curl: MC health is 8081 and MC's NetworkPolicy
 # admits 8081 from Prometheus only, so this DROPS and times out, reading as

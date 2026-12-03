@@ -41,6 +41,7 @@ INTERNAL_CA_KEY="ca-bundle.pem"
 # packages/web-app/vite/internalTls.ts) and in the Prometheus scrape job;
 # scripts/setup.test.sh fails if they or the service's certificate disagree.
 AC_TLS_NAME="ac-service.dark-tower.svc.cluster.local"
+GC_TLS_NAME="gc-service.dark-tower.svc.cluster.local"
 
 # "<host>:<port>" of a forwarded address -> the service name expected there.
 declare -gA INTERNAL_TLS_EXPECT=()
@@ -100,7 +101,9 @@ internal_tls_plan() {
     INTERNAL_TLS_URL="${url}" INTERNAL_TLS_CONNECT_TO="" INTERNAL_TLS_FAULT=""
     [[ "${url}" == https://* ]] || return 0
     authority="$(__internal_tls_authority "${url}")"
-    name="${INTERNAL_TLS_EXPECT[${authority:-}]:-}"
+    # Checked before the lookup: an empty key is a bad array subscript.
+    name=""
+    [[ -z "${authority}" ]] || name="${INTERNAL_TLS_EXPECT[${authority}]:-}"
     if [[ -z "${authority}" || -z "${name}" ]]; then
         INTERNAL_TLS_FAULT="no expected service name is declared for ${authority:-${url}} (internal_tls_expect)"
         return 1

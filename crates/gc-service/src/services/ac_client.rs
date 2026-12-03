@@ -54,7 +54,7 @@ impl AcClient {
     ///
     /// # Errors
     ///
-    /// Returns `GcError::Internal` if the HTTP client cannot be built.
+    /// None today; the signature is kept for the callers that propagate it.
     pub fn new(
         base_url: String,
         token_receiver: TokenReceiver,

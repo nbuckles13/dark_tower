@@ -81,6 +81,11 @@ spec:
             configMapKeyRef:
               name: ac-service-config
               key: INTERNAL_TLS_KEY_PATH
+        - name: INTERNAL_TLS_RELOAD_INTERVAL_SECONDS
+          valueFrom:
+            configMapKeyRef:
+              name: ac-service-config
+              key: INTERNAL_TLS_RELOAD_INTERVAL_SECONDS
         - name: JWT_CLOCK_SKEW_SECONDS
           valueFrom:
             configMapKeyRef:

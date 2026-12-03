@@ -698,6 +698,18 @@ pub struct Config {
     /// the mounted `internal-ca-bundle` `ConfigMap`'s `ca-bundle.pem`. REQUIRED.
     pub internal_ca_bundle_path: String,
 
+    /// The server certificate GC presents on its HTTP and gRPC listeners
+    /// (ADR-0041): the mounted `gc-service-internal-tls` Secret's `tls.crt`.
+    /// REQUIRED — there is no plaintext listener.
+    pub internal_tls_cert_path: String,
+
+    /// Its private key (`tls.key`). REQUIRED.
+    pub internal_tls_key_path: String,
+
+    /// How often the mounted internal TLS files are checked for a renewal
+    /// (ADR-0041 §2). REQUIRED.
+    pub internal_tls_reload_interval: std::time::Duration,
+
     /// JWT clock skew tolerance in seconds for token validation.
     pub jwt_clock_skew_seconds: i64,
 
@@ -790,6 +802,12 @@ impl fmt::Debug for Config {
             .field("ac_jwks_url", &self.ac_jwks_url)
             .field("ac_internal_url", &self.ac_internal_url)
             .field("internal_ca_bundle_path", &self.internal_ca_bundle_path)
+            .field("internal_tls_cert_path", &self.internal_tls_cert_path)
+            .field("internal_tls_key_path", &self.internal_tls_key_path)
+            .field(
+                "internal_tls_reload_interval",
+                &self.internal_tls_reload_interval,
+            )
             .field("jwt_clock_skew_seconds", &self.jwt_clock_skew_seconds)
             .field("rate_limit_rpm", &self.rate_limit_rpm)
             .field("grpc_bind_address", &self.grpc_bind_address)
@@ -824,6 +842,9 @@ pub enum ConfigError {
 
     #[error("Plaintext internal URL: {0}")]
     PlaintextInternalUrl(String),
+
+    #[error("Invalid internal TLS configuration: {0}")]
+    InvalidTlsConfig(String),
 
     #[error("Invalid JWT clock skew configuration: {0}")]
     InvalidJwtClockSkew(String),
@@ -1043,6 +1064,28 @@ impl Config {
             .ok_or_else(|| ConfigError::MissingEnvVar("INTERNAL_CA_BUNDLE_PATH".to_string()))?
             .clone();
 
+        // REQUIRED (ADR-0041 §4): both listeners serve TLS or the process does
+        // not start. The files are read, and must be usable, at startup.
+        let internal_tls_cert_path = vars
+            .get("INTERNAL_TLS_CERT_PATH")
+            .ok_or_else(|| ConfigError::MissingEnvVar("INTERNAL_TLS_CERT_PATH".to_string()))?
+            .clone();
+        let internal_tls_key_path = vars
+            .get("INTERNAL_TLS_KEY_PATH")
+            .ok_or_else(|| ConfigError::MissingEnvVar("INTERNAL_TLS_KEY_PATH".to_string()))?
+            .clone();
+
+        // REQUIRED (ADR-0041 §2): how often the mounted TLS files are checked
+        // for a renewal.
+        let internal_tls_reload_interval = common::tls::parse_reload_interval(
+            "INTERNAL_TLS_RELOAD_INTERVAL_SECONDS",
+            vars.get("INTERNAL_TLS_RELOAD_INTERVAL_SECONDS")
+                .ok_or_else(|| {
+                    ConfigError::MissingEnvVar("INTERNAL_TLS_RELOAD_INTERVAL_SECONDS".to_string())
+                })?,
+        )
+        .map_err(ConfigError::InvalidTlsConfig)?;
+
         // JWT clock skew tolerance: (0, MAX_CLOCK_SKEW].
         let jwt_clock_skew_raw = vars
             .get("JWT_CLOCK_SKEW_SECONDS")
@@ -1205,6 +1248,9 @@ impl Config {
             ac_jwks_url,
             ac_internal_url,
             internal_ca_bundle_path,
+            internal_tls_cert_path,
+            internal_tls_key_path,
+            internal_tls_reload_interval,
             jwt_clock_skew_seconds,
             rate_limit_rpm,
             grpc_bind_address,
@@ -1302,6 +1348,18 @@ mod tests {
             (
                 "INTERNAL_CA_BUNDLE_PATH".to_string(),
                 "/etc/internal-ca/ca-bundle.pem".to_string(),
+            ),
+            (
+                "INTERNAL_TLS_CERT_PATH".to_string(),
+                "/etc/internal-tls/tls.crt".to_string(),
+            ),
+            (
+                "INTERNAL_TLS_KEY_PATH".to_string(),
+                "/etc/internal-tls/tls.key".to_string(),
+            ),
+            (
+                "INTERNAL_TLS_RELOAD_INTERVAL_SECONDS".to_string(),
+                "30".to_string(),
             ),
             (
                 "AC_JWKS_URL".to_string(),
@@ -1624,6 +1682,9 @@ mod tests {
         "AC_JWKS_URL",
         "AC_INTERNAL_URL",
         "INTERNAL_CA_BUNDLE_PATH",
+        "INTERNAL_TLS_CERT_PATH",
+        "INTERNAL_TLS_KEY_PATH",
+        "INTERNAL_TLS_RELOAD_INTERVAL_SECONDS",
         "JWT_CLOCK_SKEW_SECONDS",
         "RATE_LIMIT_RPM",
         "MC_STALENESS_THRESHOLD_SECONDS",

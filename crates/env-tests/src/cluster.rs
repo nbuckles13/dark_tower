@@ -22,7 +22,7 @@ pub enum ClusterError {
 
 /// Service URL configuration for local development environment.
 ///
-/// Fields store full URLs (e.g., `http://localhost:8080`) rather than bare ports.
+/// Fields store full URLs (e.g., `https://localhost:8080`) rather than bare ports.
 /// Use `from_env()` to read URLs from environment variables with fallback to defaults.
 #[derive(Debug, Clone)]
 pub struct ClusterPorts {
@@ -38,7 +38,7 @@ impl Default for ClusterPorts {
     fn default() -> Self {
         Self {
             ac_url: "https://localhost:8082".to_string(),
-            gc_url: "http://localhost:8080".to_string(),
+            gc_url: "https://localhost:8080".to_string(),
             mc_webtransport_url: "https://localhost:4433".to_string(),
             prometheus_url: "http://localhost:9090".to_string(),
             grafana_url: "http://localhost:3000".to_string(),
@@ -52,7 +52,7 @@ impl ClusterPorts {
     ///
     /// Reads the following env vars as full URLs:
     /// - `ENV_TEST_AC_URL` (default: `https://localhost:8082`)
-    /// - `ENV_TEST_GC_URL` (default: `http://localhost:8080`)
+    /// - `ENV_TEST_GC_URL` (default: `https://localhost:8080`)
     /// - `ENV_TEST_PROMETHEUS_URL` (default: `http://localhost:9090`)
     /// - `ENV_TEST_GRAFANA_URL` (default: `http://localhost:3000`)
     /// - `ENV_TEST_LOKI_URL` (default: `http://localhost:3100`)
@@ -74,6 +74,13 @@ impl ClusterPorts {
             });
         }
         let gc_url = read_env_url("ENV_TEST_GC_URL", &defaults.gc_url)?;
+        if !gc_url.starts_with("https://") {
+            return Err(ClusterError::UrlParseError {
+                url: gc_url,
+                reason: "ENV_TEST_GC_URL must be https:// — GC serves TLS only (ADR-0041)"
+                    .to_string(),
+            });
+        }
         let prometheus_url = read_env_url("ENV_TEST_PROMETHEUS_URL", &defaults.prometheus_url)?;
         let grafana_url = read_env_url("ENV_TEST_GRAFANA_URL", &defaults.grafana_url)?;
         let loki_url = match std::env::var("ENV_TEST_LOKI_URL") {
@@ -107,6 +114,10 @@ impl ClusterPorts {
 /// four copies (shell, TypeScript, Prometheus, here); `scripts/setup.test.sh`
 /// fails if they or AC's certificate disagree.
 pub const AC_TLS_NAME: &str = "ac-service.dark-tower.svc.cluster.local";
+
+/// The DNS name GC's internal certificate is verified for. Copies and guard as
+/// [`AC_TLS_NAME`].
+pub const GC_TLS_NAME: &str = "gc-service.dark-tower.svc.cluster.local";
 
 /// The internal CA bundle, read once from the cluster (the ConfigMap
 /// trust-manager publishes; the same one every in-cluster client mounts).
@@ -156,23 +167,66 @@ pub fn internal_ca_certificates() -> &'static [reqwest::Certificate] {
 ///
 /// PRECONDITION: the CA bundle is unreadable, or `ENV_TEST_AC_URL` is unusable.
 pub fn internal_http_client_builder() -> reqwest::ClientBuilder {
-    use std::net::ToSocketAddrs;
-    let ports = ClusterPorts::from_env()
-        .unwrap_or_else(|e| panic!("PRECONDITION: cluster URLs are unusable: {e}"));
-    let (host, port) = parse_host_port(&ports.ac_url)
-        .unwrap_or_else(|e| panic!("PRECONDITION: ENV_TEST_AC_URL is unusable: {e}"));
-    let addr = (host.as_str(), port)
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut addrs| addrs.next())
-        .unwrap_or_else(|| panic!("PRECONDITION: AC address {host}:{port} does not resolve"));
+    let (ac, gc) = forwarded_addresses();
+    client_builder_for(ac, gc)
+}
+
+/// [`internal_http_client_builder`] for explicit forwarded addresses.
+fn client_builder_for(
+    ac: std::net::SocketAddr,
+    gc: std::net::SocketAddr,
+) -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder()
         .tls_built_in_root_certs(false)
-        .resolve(AC_TLS_NAME, addr);
+        .resolve(AC_TLS_NAME, ac)
+        .resolve(GC_TLS_NAME, gc);
     for cert in internal_ca_certificates() {
         builder = builder.add_root_certificate(cert.clone());
     }
     builder
+}
+
+/// AC's and GC's forwarded addresses (`ENV_TEST_AC_URL`, `ENV_TEST_GC_URL`),
+/// resolved once per process: every client the suite builds is pinned to the
+/// same ones.
+fn forwarded_addresses() -> (std::net::SocketAddr, std::net::SocketAddr) {
+    use std::net::ToSocketAddrs;
+    static ADDRS: std::sync::OnceLock<(std::net::SocketAddr, std::net::SocketAddr)> =
+        std::sync::OnceLock::new();
+    *ADDRS.get_or_init(|| {
+        let ports = ClusterPorts::from_env()
+            .unwrap_or_else(|e| panic!("PRECONDITION: cluster URLs are unusable: {e}"));
+        let resolve = |what: &str, url: &str| {
+            let (host, port) = parse_host_port(url)
+                .unwrap_or_else(|e| panic!("PRECONDITION: {what} is unusable: {e}"));
+            (host.as_str(), port)
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut addrs| addrs.next())
+                .unwrap_or_else(|| {
+                    panic!("PRECONDITION: {what} address {host}:{port} does not resolve")
+                })
+        };
+        (
+            resolve("ENV_TEST_AC_URL", &ports.ac_url),
+            resolve("ENV_TEST_GC_URL", &ports.gc_url),
+        )
+    })
+}
+
+fn resolve_forwarded(
+    what: &str,
+    host: &str,
+    port: u16,
+) -> Result<std::net::SocketAddr, ClusterError> {
+    use std::net::ToSocketAddrs;
+    (host, port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addrs| addrs.next())
+        .ok_or_else(|| ClusterError::HealthCheckFailed {
+            message: format!("{what} address {host}:{port} does not resolve"),
+        })
 }
 
 /// Read a URL from an environment variable, falling back to a default.
@@ -310,19 +364,24 @@ impl ClusterConnection {
             None
         };
 
-        let http_client = internal_http_client_builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| ClusterError::HealthCheckFailed {
-                message: format!("Failed to create HTTP client: {}", e),
-            })?;
+        // Pinned to the addresses of THESE ports, which is what the base URLs
+        // below are built from.
+        let http_client = client_builder_for(
+            resolve_forwarded("AC", &ac_host, ac_port)?,
+            resolve_forwarded("GC", &gc_host, gc_port)?,
+        )
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| ClusterError::HealthCheckFailed {
+            message: format!("Failed to create HTTP client: {}", e),
+        })?;
 
         Ok(Self {
             // What the suite requests: the AC SERVICE name (what its certificate
             // is verified for) on the forwarded port. `internal_http_client_builder`
             // routes that name to the forwarded address.
             ac_base_url: format!("https://{AC_TLS_NAME}:{ac_port}"),
-            gc_base_url: ports.gc_url,
+            gc_base_url: format!("https://{GC_TLS_NAME}:{gc_port}"),
             mc_webtransport_url: ports.mc_webtransport_url,
             prometheus_base_url: ports.prometheus_url,
             grafana_base_url: ports.grafana_url,
@@ -503,7 +562,7 @@ mod tests {
     fn test_default_ports() {
         let ports = ClusterPorts::default();
         assert_eq!(ports.ac_url, "https://localhost:8082");
-        assert_eq!(ports.gc_url, "http://localhost:8080");
+        assert_eq!(ports.gc_url, "https://localhost:8080");
         assert_eq!(ports.mc_webtransport_url, "https://localhost:4433");
         assert_eq!(ports.prometheus_url, "http://localhost:9090");
         assert_eq!(ports.grafana_url, "http://localhost:3000");
@@ -546,7 +605,7 @@ mod tests {
     #[serial]
     fn test_from_env_custom() {
         std::env::set_var("ENV_TEST_AC_URL", "https://host.containers.internal:24200");
-        std::env::set_var("ENV_TEST_GC_URL", "http://host.containers.internal:24201");
+        std::env::set_var("ENV_TEST_GC_URL", "https://host.containers.internal:24201");
         std::env::set_var(
             "ENV_TEST_PROMETHEUS_URL",
             "http://host.containers.internal:24300",
@@ -559,7 +618,7 @@ mod tests {
 
         let ports = ClusterPorts::from_env().expect("from_env should succeed with env vars");
         assert_eq!(ports.ac_url, "https://host.containers.internal:24200");
-        assert_eq!(ports.gc_url, "http://host.containers.internal:24201");
+        assert_eq!(ports.gc_url, "https://host.containers.internal:24201");
         // MC should remain at default — not configurable via env
         assert_eq!(ports.mc_webtransport_url, "https://localhost:4433");
         assert_eq!(
@@ -613,7 +672,7 @@ mod tests {
     #[serial]
     fn test_from_env_partial() {
         std::env::set_var("ENV_TEST_AC_URL", "https://host.containers.internal:24200");
-        std::env::set_var("ENV_TEST_GC_URL", "http://host.containers.internal:24201");
+        std::env::set_var("ENV_TEST_GC_URL", "https://host.containers.internal:24201");
         std::env::remove_var("ENV_TEST_PROMETHEUS_URL");
         std::env::remove_var("ENV_TEST_GRAFANA_URL");
         std::env::remove_var("ENV_TEST_LOKI_URL");
@@ -622,7 +681,7 @@ mod tests {
             ClusterPorts::from_env().expect("from_env should succeed with partial env vars");
         let defaults = ClusterPorts::default();
         assert_eq!(ports.ac_url, "https://host.containers.internal:24200");
-        assert_eq!(ports.gc_url, "http://host.containers.internal:24201");
+        assert_eq!(ports.gc_url, "https://host.containers.internal:24201");
         assert_eq!(ports.mc_webtransport_url, defaults.mc_webtransport_url);
         assert_eq!(ports.prometheus_url, defaults.prometheus_url);
         assert_eq!(ports.grafana_url, defaults.grafana_url);

@@ -62,7 +62,9 @@ tokio = { version = "1.40", features = ["full"] }
 tokio-util = "0.7"
 
 # Web frameworks
-axum = "0.8"
+# `http2` is named, not left to feature unification through tonic: the internal
+# HTTP listeners advertise `h2` in ALPN (ADR-0041), so they must serve it.
+axum = { version = "0.8", features = ["http2"] }
 # FEATURE UNIFICATION. The feature sets of `tower`, `tower-http` and `wtransport`
 # are declared HERE, once, and members inherit them with a bare
 # `{ workspace = true }`; `futures` and `getrandom-02` (below) are pulled into every
@@ -131,6 +133,11 @@ prost = "0.14"
 prost-types = "0.14"
 
 # gRPC
+# NO `tls-*` feature, deliberately (ADR-0041 §2): internal gRPC dials `https://`
+# endpoints through `common::tls::GrpcTlsConnector`, which has already done TLS.
+# With a tonic TLS feature on anywhere in the graph, tonic sees `https`, finds no
+# TLS config of its own and refuses the connection. `common`'s
+# `grpc_runs_over_the_listener_and_the_connector` test fails if that happens.
 tonic = "0.14"
 tonic-prost-build = "0.14"
 tonic-prost = "0.14"

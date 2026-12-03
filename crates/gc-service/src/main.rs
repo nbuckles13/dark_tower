@@ -16,6 +16,7 @@
 // Thin binary over the `gc_service` lib: the module tree is compiled (and its unit
 // tests run) once, in the lib. Re-declaring it here with `mod` would compile and test
 // it a second time (dt-guard bin-lib-single-compile).
+use axum::serve::ListenerExt;
 use common::token_manager::{spawn_token_manager, TokenManagerConfig};
 use gc_service::auth::{JwksClient, JwtValidator};
 use gc_service::config::Config;
@@ -155,15 +156,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Parse bind addresses before moving config
     let http_bind_address = config.bind_address.clone();
     let grpc_bind_address = config.grpc_bind_address.clone();
+    let tls_cert_path = config.internal_tls_cert_path.clone();
+    let tls_key_path = config.internal_tls_key_path.clone();
+    let tls_reload_interval = config.internal_tls_reload_interval;
     let mc_staleness = config.mc_assignment.mc_staleness();
 
     // ADR-0041: internal links are TLS-only. A plaintext URL stops startup, and
     // every client of an internal server is built from the CA bundle.
     config.require_tls_internal_urls()?;
+    let on_tls_event: common::tls::TlsEventCallback =
+        Arc::new(observability::metrics::record_tls_event);
     let trust = common::tls::TrustBundle::load(
         &config.internal_ca_bundle_path,
-        common::tls::DEFAULT_RELOAD_INTERVAL,
-        None,
+        config.internal_tls_reload_interval,
+        Some(Arc::clone(&on_tls_event)),
     )
     .map_err(|e| {
         error!("Failed to load the internal CA bundle: {}", e);
@@ -322,12 +328,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Global Controller HTTP server listening on {}", http_addr);
     info!("Global Controller gRPC server listening on {}", grpc_addr);
 
+    // ADR-0041: both listeners serve TLS with GC's class certificate, re-read
+    // from its mounted files on renewal. There is no plaintext listener; missing
+    // or unusable certificate files stop startup here.
+    let identity = common::tls::ServerIdentity::load(
+        &tls_cert_path,
+        &tls_key_path,
+        tls_reload_interval,
+        Some(Arc::clone(&on_tls_event)),
+    )
+    .map_err(|e| {
+        error!("Failed to load the TLS certificate: {}", e);
+        e
+    })?;
+
     // Start HTTP server
-    let http_listener = tokio::net::TcpListener::bind(http_addr).await?;
+    let http_listener = common::tls::TlsListener::bind(
+        http_addr,
+        identity.server_config(common::tls::ALPN_HTTP)?,
+        Some(Arc::clone(&on_tls_event)),
+    )
+    .await?;
     let http_server = axum::serve(
-        http_listener,
+        // `tap_io` is what gives a custom listener axum's `ConnectInfo<SocketAddr>`.
+        http_listener.tap_io(|_| {}),
         http_app.into_make_service_with_connect_info::<SocketAddr>(),
     );
+    let grpc_listener = common::tls::TlsListener::bind(
+        grpc_addr,
+        identity.server_config(common::tls::ALPN_H2)?,
+        Some(on_tls_event),
+    )
+    .await?;
 
     // Start gRPC server with auth layer, both MC and MH services, and R-56
     // inbound trace-context extraction (surface (d)).
@@ -366,7 +398,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .layer(grpc::server_layers(grpc_auth_layer))
         .add_service(GlobalControllerServiceServer::new(mc_service))
         .add_service(MediaHandlerRegistryServiceServer::new(mh_service))
-        .serve(grpc_addr);
+        .serve_with_incoming(grpc_listener.into_incoming());
 
     // Run both servers concurrently with graceful shutdown
     let cancel_for_shutdown = cancel_token.clone();

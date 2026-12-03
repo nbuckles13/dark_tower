@@ -15,6 +15,13 @@
 > AC=https://ac-service.dark-tower.svc.cluster.local:8082
 > ac() { curl -sS --cacert /tmp/dt-ca.pem --connect-to ac-service.dark-tower.svc.cluster.local:8082:localhost:8082 "$@"; }
 > ```
+>
+> **Calling GC** (ADR-0041): GC serves TLS only, on HTTP port 8080 and gRPC port 50051. The `gc …` / `$GC` commands use this helper against a port-forward on local 8080 (`kubectl port-forward -n dark-tower svc/gc-service 8080:8080 &`, or to one pod where a step says so), verifying GC's certificate for the GC service:
+>
+> ```bash
+> GC=https://gc-service.dark-tower.svc.cluster.local:8080
+> gc() { curl -sS --cacert /tmp/dt-ca.pem --connect-to gc-service.dark-tower.svc.cluster.local:8080:localhost:8080 "$@"; }
+> ```
 
 ## Overview
 
@@ -338,7 +345,7 @@ USER_TOKEN=$(ac -X POST $AC/api/v1/auth/user/token \
 **(a) CORS preflight from an ALLOWED origin → 200 + ACAO**
 
 ```bash
-curl -i -X OPTIONS http://localhost:8080/api/v1/meetings \
+gc -i -X OPTIONS $GC/api/v1/meetings \
   -H "Origin: http://localhost:5173" \
   -H "Access-Control-Request-Method: POST" \
   -H "Access-Control-Request-Headers: authorization,content-type"
@@ -356,7 +363,7 @@ Access-Control-Allow-Origin: http://localhost:5173
 **(b) CORS preflight from a DISALLOWED origin → 403, no ACAO**
 
 ```bash
-curl -i -X OPTIONS http://localhost:8080/api/v1/meetings \
+gc -i -X OPTIONS $GC/api/v1/meetings \
   -H "Origin: https://evil.example.com" \
   -H "Access-Control-Request-Method: POST"
 ```
@@ -366,7 +373,7 @@ Expected: `HTTP/1.1 403 Forbidden`, with **no** `Access-Control-Allow-Origin` he
 **(c) Telemetry proxy — AUTHENTICATED OTLP POST → 202**
 
 ```bash
-curl -i -X POST http://localhost:8080/api/v1/telemetry/v1/metrics \
+gc -i -X POST $GC/api/v1/telemetry/v1/metrics \
   -H "Authorization: Bearer $USER_TOKEN" \
   -H "Content-Type: application/x-protobuf" \
   --data-binary @infra/smoke/empty-otlp-metrics.bin
@@ -377,7 +384,7 @@ Expected: `HTTP/1.1 202 Accepted`. The proxy decodes the OTLP request, applies t
 **(d) Telemetry proxy — UNAUTHENTICATED → 401**
 
 ```bash
-curl -i -X POST http://localhost:8080/api/v1/telemetry/v1/metrics \
+gc -i -X POST $GC/api/v1/telemetry/v1/metrics \
   -H "Content-Type: application/x-protobuf" \
   --data-binary @infra/smoke/empty-otlp-metrics.bin
 ```
@@ -398,7 +405,7 @@ The route sits behind `require_user_auth`; a missing Bearer token is rejected be
 # (2x) layer ceiling, so it hits the handler's exact-limit gate (status="rejected_size").
 head -c 300000 /dev/zero > /tmp/oversize-otlp.bin
 
-curl -i -X POST http://localhost:8080/api/v1/telemetry/v1/metrics \
+gc -i -X POST $GC/api/v1/telemetry/v1/metrics \
   -H "Authorization: Bearer $USER_TOKEN" \
   -H "Content-Type: application/x-protobuf" \
   --data-binary @/tmp/oversize-otlp.bin
@@ -421,8 +428,8 @@ BURST_TOKEN=$(ac -X POST $AC/api/v1/auth/user/token \
 
 # Fire 70 rapid sequential POSTs.
 for i in $(seq 1 70); do
-  curl -s -o /dev/null -w "%{http_code}\n" -X POST \
-    http://localhost:8080/api/v1/telemetry/v1/metrics \
+  gc -o /dev/null -w "%{http_code}\n" -X POST \
+    $GC/api/v1/telemetry/v1/metrics \
     -H "Authorization: Bearer $BURST_TOKEN" \
     -H "Content-Type: application/x-protobuf" \
     --data-binary @infra/smoke/empty-otlp-metrics.bin
@@ -440,7 +447,7 @@ Expected: a mix of `202` then `429` — roughly the first ~60 return **202** and
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
 
 # Fetch metrics
-curl http://localhost:8080/metrics
+gc $GC/metrics
 
 # Kill port-forward
 kill %1
@@ -474,7 +481,7 @@ kubectl get endpoints gc-service -n dark-tower
 
 # Verify traffic reaching pods (requires metrics)
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
-curl http://localhost:8080/metrics | grep gc_http_requests_total
+gc $GC/metrics | grep gc_http_requests_total
 kill %1
 ```
 
@@ -665,6 +672,8 @@ possibly the "hit its per-tick batch cap" WARN. This is expected, not a bug.
 | `AC_JWKS_URL` | **Yes** | Authentication Controller JWKS endpoint. Must be `https://` (ADR-0041): a plaintext URL stops startup. | None | `https://ac-service.dark-tower:8082/.well-known/jwks.json` |
 | `AC_INTERNAL_URL` | **Yes** | Authentication Controller base URL (service token + meeting/guest token requests). Must be `https://` (ADR-0041). | None | `https://ac-service.dark-tower:8082` |
 | `INTERNAL_CA_BUNDLE_PATH` | **Yes** | The internal CA bundle GC verifies internal servers against (ADR-0041): the mounted `internal-ca-bundle` ConfigMap. Re-read when it changes. | None | `/etc/internal-ca/ca-bundle.pem` |
+| `INTERNAL_TLS_CERT_PATH` / `INTERNAL_TLS_KEY_PATH` | **Yes** | The certificate and key GC's HTTP and gRPC listeners serve (ADR-0041): the mounted `gc-service-internal-tls` Secret. There is no plaintext listener; missing or unusable files stop startup. Re-read on renewal. | None | `/etc/internal-tls/tls.crt`, `/etc/internal-tls/tls.key` |
+| `INTERNAL_TLS_RELOAD_INTERVAL_SECONDS` | **Yes** | How often the mounted TLS files are checked for a renewal or rotation. 1..3600. | None | `30` |
 | `GC_CLIENT_ID` | **Yes** | OAuth client ID for GC service | None | `gc-service` |
 | `GC_CLIENT_SECRET` | **Yes** | OAuth client secret for GC service | None | Secret value |
 | `BIND_ADDRESS` | **Yes** | TCP bind address for the HTTP server | Reference `0.0.0.0:8080` (config.env) | `0.0.0.0:8080` |
@@ -1058,7 +1067,7 @@ Run these tests immediately after deployment to verify core functionality.
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
 
 # Test health endpoint
-curl -i http://localhost:8080/health
+gc -i $GC/health
 
 # Expected response:
 # HTTP/1.1 200 OK
@@ -1084,7 +1093,7 @@ kill %1
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
 
 # Test readiness endpoint
-curl -i http://localhost:8080/ready
+gc -i $GC/ready
 
 # Expected response:
 # HTTP/1.1 200 OK
@@ -1112,7 +1121,7 @@ kill %1
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
 
 # Fetch metrics
-curl -s http://localhost:8080/metrics | head -50
+gc $GC/metrics | head -50
 
 # Expected output (Prometheus text format):
 # # HELP gc_http_requests_total Total number of HTTP requests
@@ -1146,7 +1155,7 @@ TOKEN=$(ac -X POST $AC/api/v1/auth/service/token \
   -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials"}' | jq -r '.accessToken')
 
 # Test authenticated endpoint
-curl -i http://localhost:8080/api/v1/me \
+gc -i $GC/api/v1/me \
   -H "Authorization: Bearer $TOKEN"
 
 # Expected response:
@@ -1182,7 +1191,7 @@ USER_TOKEN=$(ac -X POST $AC/api/v1/auth/user/token \
 
 # Step 2: Join the meeting
 MEETING_CODE="REPLACE_WITH_VALID_CODE"  # From test 6 output
-JOIN_RESPONSE=$(curl -s -w "\n%{http_code}" http://localhost:8080/api/v1/meetings/${MEETING_CODE} \
+JOIN_RESPONSE=$(gc -w "\n%{http_code}" $GC/api/v1/meetings/${MEETING_CODE} \
   -H "Authorization: Bearer $USER_TOKEN")
 
 HTTP_CODE=$(echo "$JOIN_RESPONSE" | tail -1)
@@ -1207,18 +1216,18 @@ kubectl exec -it deployment/gc-service -n dark-tower -- \
   psql $DATABASE_URL -c "SELECT id, status, last_heartbeat FROM meeting_controllers WHERE id = '${MC_ID}';"
 
 # Step 5: Verify invalid meeting code returns 404
-INVALID_RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" \
-  http://localhost:8080/api/v1/meetings/INVALID-CODE-999 \
+INVALID_RESPONSE=$(gc -o /dev/null -w "%{http_code}" \
+  $GC/api/v1/meetings/INVALID-CODE-999 \
   -H "Authorization: Bearer $USER_TOKEN")
 echo "Invalid code HTTP status: $INVALID_RESPONSE (expect 404)"
 
 # Step 6: Verify unauthenticated request returns 401
-UNAUTH_RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" \
-  http://localhost:8080/api/v1/meetings/${MEETING_CODE})
+UNAUTH_RESPONSE=$(gc -o /dev/null -w "%{http_code}" \
+  $GC/api/v1/meetings/${MEETING_CODE})
 echo "Unauthenticated HTTP status: $UNAUTH_RESPONSE (expect 401)"
 
 # Step 7: Verify join metrics incremented
-curl -s http://localhost:8080/metrics | grep -E "gc_meeting_join_total|gc_meeting_join_duration"
+gc $GC/metrics | grep -E "gc_meeting_join_total|gc_meeting_join_duration"
 
 # Kill port-forward
 kill %1
@@ -1257,7 +1266,7 @@ if [ -z "$USER_TOKEN" ] || [ "$USER_TOKEN" = "null" ]; then
 fi
 
 # Step 2: Create a meeting
-RESPONSE=$(curl -s -w "\n%{http_code}" -X POST http://localhost:8080/api/v1/meetings \
+RESPONSE=$(gc -w "\n%{http_code}" -X POST $GC/api/v1/meetings \
   -H "Authorization: Bearer $USER_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"displayName":"Smoke Test Meeting"}')

@@ -1658,6 +1658,42 @@ const GC_DB_QUERY_OPERATIONS: &[&str] = &[
     "cleanup_old_assignments",
 ];
 
+/// Record an internal-TLS event (ADR-0041 §7) from `common::tls`.
+///
+/// Metrics: `gc_tls_handshake_failures_total{side, reason}`,
+/// `gc_tls_reloads_total{material, outcome}`,
+/// `gc_tls_certificate_not_after_seconds`. Every label value comes from a
+/// closed enum in `common::tls`.
+pub fn record_tls_event(event: common::tls::TlsEvent) {
+    use common::tls::{Material, TlsEvent};
+    match event {
+        TlsEvent::CertificateLoaded { not_after_unix } => {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a Unix timestamp in seconds is far below f64's exact-integer range"
+            )]
+            gauge!("gc_tls_certificate_not_after_seconds").set(not_after_unix as f64);
+            counter!("gc_tls_reloads_total", "material" => Material::Certificate.as_str(), "outcome" => "success")
+                .increment(1);
+        }
+        TlsEvent::CaBundleLoaded { .. } => {
+            counter!("gc_tls_reloads_total", "material" => Material::CaBundle.as_str(), "outcome" => "success")
+                .increment(1);
+        }
+        TlsEvent::ReloadFailed { material } => {
+            counter!("gc_tls_reloads_total", "material" => material.as_str(), "outcome" => "error")
+                .increment(1);
+        }
+        TlsEvent::HandshakeFailed { side, reason } => {
+            counter!("gc_tls_handshake_failures_total", "side" => side.as_str(), "reason" => reason.as_str())
+                .increment(1);
+        }
+    }
+}
+
+/// `gc_tls_reloads_total{outcome}`. Emit site: `record_tls_event`, fixed literals.
+const TLS_RELOAD_OUTCOMES: &[&str] = &["success", "error"];
+
 /// Zero-initialize every enumerable discrete-event `gc_*_total` counter so each
 /// series is present at 0 from process start (see module section header).
 ///
@@ -1667,6 +1703,18 @@ const GC_DB_QUERY_OPERATIONS: &[&str] = &[
 /// `dt-guard:zero-init-entrypoint`.
 // dt-guard:zero-init-entrypoint
 pub fn zero_initialize_counters() {
+    for side in common::tls::Side::ALL {
+        for reason in common::tls::HandshakeFailure::ALL {
+            counter!("gc_tls_handshake_failures_total", "side" => side.as_str(), "reason" => reason.as_str())
+                .increment(0);
+        }
+    }
+    for material in common::tls::Material::ALL {
+        for outcome in TLS_RELOAD_OUTCOMES {
+            counter!("gc_tls_reloads_total", "material" => material.as_str(), "outcome" => *outcome)
+                .increment(0);
+        }
+    }
     // gc_mc_assignments_total{status, rejection_reason}
     counter!("gc_mc_assignments_total", "status" => "success", "rejection_reason" => "none")
         .increment(0);

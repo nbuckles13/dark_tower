@@ -256,14 +256,23 @@ struct BundleVerifier {
 }
 
 impl BundleVerifier {
-    /// Report a refusal. Done HERE so every client built on this bundle counts
-    /// it — gRPC, reqwest and raw `connect_tls` — for the certificate and for
-    /// the handshake signature (a peer presenting a certificate it holds no key
-    /// for fails the signature, not the certificate).
+    /// Report a refused certificate. Done HERE so every client built on this
+    /// bundle counts it: gRPC, reqwest and raw `connect_tls`.
     fn report(&self, error: &rustls::Error) {
         self.bundle.events().emit(TlsEvent::HandshakeFailed {
             side: Side::Client,
             reason: HandshakeFailure::from_rustls(error),
+        });
+    }
+
+    /// Report a failed handshake signature: the peer presented a certificate
+    /// that verifies but did not prove it holds the key. Counted as
+    /// `bad_certificate`, never as `unknown_ca` — the CA bundle is fine and
+    /// the operator should not be sent to look at it.
+    fn report_signature(&self) {
+        self.bundle.events().emit(TlsEvent::HandshakeFailed {
+            side: Side::Client,
+            reason: HandshakeFailure::BadCertificate,
         });
     }
 }
@@ -293,7 +302,7 @@ impl ServerCertVerifier for BundleVerifier {
         self.bundle
             .verifier()
             .verify_tls12_signature(message, cert, dss)
-            .inspect_err(|error| self.report(error))
+            .inspect_err(|_| self.report_signature())
     }
 
     fn verify_tls13_signature(
@@ -305,7 +314,7 @@ impl ServerCertVerifier for BundleVerifier {
         self.bundle
             .verifier()
             .verify_tls13_signature(message, cert, dss)
-            .inspect_err(|error| self.report(error))
+            .inspect_err(|_| self.report_signature())
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {

@@ -110,12 +110,20 @@ impl GlobalControllerService for MockGc {
     }
 }
 
+/// The TLS fixture every mock GC in this file serves with and every client
+/// verifies against: production dials GC over TLS only (ADR-0041), so the
+/// tests do too. Clients dial 127.0.0.1 and verify the service name.
+fn gc_tls() -> &'static common::tls::testing::TestTls {
+    static TLS: std::sync::OnceLock<common::tls::testing::TestTls> = std::sync::OnceLock::new();
+    TLS.get_or_init(|| common::tls::testing::TestTls::new("gc-service.test"))
+}
+
 async fn start_gc_server(store: Captured) -> (SocketAddr, CancellationToken) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let cancel = CancellationToken::new();
     let cancel_clone = cancel.clone();
-    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let incoming = gc_tls().grpc_incoming(listener);
     let server = Server::builder()
         .add_service(GlobalControllerServiceServer::with_interceptor(
             MockGc,
@@ -177,6 +185,7 @@ fn test_config(gc_url: &str) -> Config {
         client_secret: SecretString::from("test-client-secret"),
         ac_jwks_url: "https://ac.example.com/.well-known/jwks.json".to_string(),
         internal_ca_bundle_path: String::new(),
+        internal_tls_reload_interval: common::tls::DEFAULT_RELOAD_INTERVAL,
         tls_cert_path: "/dev/null".to_string(),
         tls_key_path: "/dev/null".to_string(),
         grpc_advertise_address: "http://localhost:50052".to_string(),
@@ -235,10 +244,15 @@ async fn gc_client_register_injects_active_span_traceparent() {
 
     let store: Captured = Arc::new(Mutex::new(Vec::new()));
     let (addr, cancel) = start_gc_server(Arc::clone(&store)).await;
-    let gc_url = format!("http://{addr}");
-    let gc_client = GcClient::new(gc_url.clone(), test_token_receiver(), test_config(&gc_url))
-        .await
-        .unwrap();
+    let gc_url = format!("https://{addr}");
+    let gc_client = GcClient::new(
+        gc_url.clone(),
+        test_token_receiver(),
+        test_config(&gc_url),
+        gc_tls().grpc_connector(),
+    )
+    .await
+    .unwrap();
 
     let span = tracing::info_span!("mc.outbound.gc");
     assert!(span.set_parent(known_remote_context()).is_ok());
@@ -322,10 +336,15 @@ async fn outbound_without_active_span_injects_no_traceparent() {
 
     let store: Captured = Arc::new(Mutex::new(Vec::new()));
     let (addr, cancel) = start_gc_server(Arc::clone(&store)).await;
-    let gc_url = format!("http://{addr}");
-    let gc_client = GcClient::new(gc_url.clone(), test_token_receiver(), test_config(&gc_url))
-        .await
-        .unwrap();
+    let gc_url = format!("https://{addr}");
+    let gc_client = GcClient::new(
+        gc_url.clone(),
+        test_token_receiver(),
+        test_config(&gc_url),
+        gc_tls().grpc_connector(),
+    )
+    .await
+    .unwrap();
 
     gc_client.register().await.unwrap();
 

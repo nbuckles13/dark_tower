@@ -94,6 +94,18 @@ impl TestGcServer {
                 "/etc/internal-ca/ca-bundle.pem".to_string(),
             ),
             (
+                "INTERNAL_TLS_CERT_PATH".to_string(),
+                "/etc/internal-tls/tls.crt".to_string(),
+            ),
+            (
+                "INTERNAL_TLS_KEY_PATH".to_string(),
+                "/etc/internal-tls/tls.key".to_string(),
+            ),
+            (
+                "INTERNAL_TLS_RELOAD_INTERVAL_SECONDS".to_string(),
+                "30".to_string(),
+            ),
+            (
                 "AC_JWKS_URL".to_string(),
                 "http://localhost:8082/.well-known/jwks.json".to_string(),
             ),

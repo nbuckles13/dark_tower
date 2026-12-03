@@ -160,3 +160,57 @@ impl TlsFiles {
             .expect("load test bundle")
     }
 }
+
+/// Everything a test needs to run one service over the real TLS stack on
+/// loopback: a throwaway CA, a server certificate for `service_name`, the
+/// server config presenting it and a bundle that trusts the CA. Clients dial
+/// `127.0.0.1` and verify `service_name`, exactly as production dials a pod IP.
+///
+/// Create it inside a tokio runtime (it loads the files as a service would).
+pub struct TestTls {
+    service_name: String,
+    identity: Arc<ServerIdentity>,
+    bundle: Arc<TrustBundle>,
+    // Keeps the certificate files alive for the reload loops.
+    _dir: tempfile::TempDir,
+}
+
+impl TestTls {
+    /// A fixture whose server is `service_name`.
+    pub fn new(service_name: &str) -> Self {
+        let ca = TestCa::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files = TlsFiles::write(dir.path(), &ca.server_cert(&[service_name]), ca.ca_pem());
+        Self {
+            service_name: service_name.to_owned(),
+            identity: files.identity(None),
+            bundle: files.bundle(None),
+            _dir: dir,
+        }
+    }
+
+    /// The bundle that trusts this fixture's CA.
+    pub fn bundle(&self) -> Arc<TrustBundle> {
+        Arc::clone(&self.bundle)
+    }
+
+    /// Serve gRPC on an already-bound loopback listener: the stream tonic's
+    /// `serve_with_incoming` takes.
+    pub fn grpc_incoming(&self, listener: tokio::net::TcpListener) -> super::TlsIncoming {
+        let config = self
+            .identity
+            .server_config(super::ALPN_H2)
+            .expect("server config");
+        super::TlsListener::from_tcp(listener, config, None)
+            .expect("TLS listener")
+            .into_incoming()
+    }
+
+    /// A tonic connector that verifies this fixture's service whatever address
+    /// is dialled.
+    pub fn grpc_connector(&self) -> super::GrpcTlsConnector {
+        self.bundle
+            .grpc_connector(&super::VerifyName::Service(self.service_name.clone()))
+            .expect("grpc connector")
+    }
+}

@@ -56,11 +56,17 @@ pub const ALPN_HTTP1: &[&[u8]] = &[b"http/1.1"];
 /// ALPN for an HTTP listener that serves both HTTP/2 and HTTP/1.1.
 pub const ALPN_HTTP: &[&[u8]] = &[b"h2", b"http/1.1"];
 
-/// How often loaded files are checked for a change when the caller has no
-/// configured value. A renewed certificate is mounted well before the old one
-/// expires (ADR-0041 §1: renewed 30 days early), so this only bounds how long a
-/// process keeps serving the previous one.
+/// A reload interval for tests and tooling. Services do not use it: theirs is
+/// the `INTERNAL_TLS_RELOAD_INTERVAL_SECONDS` config key
+/// ([`parse_reload_interval`]). A renewed certificate is mounted well before the
+/// old one expires (ADR-0041 §1: renewed 30 days early), so the interval only
+/// bounds how long a process keeps serving the previous one.
 pub const DEFAULT_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The longest reload interval a service may be configured with: an hour. A
+/// longer one would let a rotated CA go unnoticed for longer than a service
+/// token lives.
+pub const MAX_RELOAD_INTERVAL_SECONDS: u64 = 3600;
 
 /// Errors loading or building TLS material.
 #[derive(Debug, thiserror::Error)]
@@ -359,6 +365,24 @@ pub fn require_https(key: &str, url: &str) -> Result<(), String> {
         Err(format!(
             "{key} must be an https:// URL: internal links are TLS-only (ADR-0041)"
         ))
+    }
+}
+
+/// Parse a reload interval from config: a whole number of seconds, at least 1
+/// and at most [`MAX_RELOAD_INTERVAL_SECONDS`]. Every service reads its
+/// `INTERNAL_TLS_RELOAD_INTERVAL_SECONDS` key through this.
+///
+/// # Errors
+///
+/// A message naming the key, for the service's own config error type.
+pub fn parse_reload_interval(key: &str, raw: &str) -> Result<Duration, String> {
+    match raw.trim().parse::<u64>() {
+        Ok(seconds) if (1..=MAX_RELOAD_INTERVAL_SECONDS).contains(&seconds) => {
+            Ok(Duration::from_secs(seconds))
+        }
+        _ => Err(format!(
+            "{key} must be a whole number of seconds from 1 to {MAX_RELOAD_INTERVAL_SECONDS}, got '{raw}'"
+        )),
     }
 }
 

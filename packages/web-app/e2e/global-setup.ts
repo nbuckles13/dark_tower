@@ -50,7 +50,7 @@ import {
   serviceConfigEnvPath,
   type VideoCodecProfile,
 } from './configEnv.js';
-import { acFetch, describeEnv, e2eEnv, type InternalFetch } from './env.js';
+import { acFetch, describeEnv, e2eEnv, gcFetch, type InternalFetch } from './env.js';
 import { registerCohort } from './fixtures.js';
 import {
   runVp8ProbeInBrowser,
@@ -179,7 +179,7 @@ export default async function globalSetup(): Promise<void> {
   const failures = (
     await Promise.all([
       probe('AC health', `${e2eEnv.acUrl}/health`, clusterFix, acFetch),
-      probe('GC health', `${e2eEnv.gcUrl}/health`, clusterFix),
+      probe('GC health', `${e2eEnv.gcUrl}/health`, clusterFix, gcFetch),
       probe('Prometheus health', `${e2eEnv.prometheusUrl}/-/healthy`, prometheusFix),
     ])
   ).filter((f): f is string => f !== null);

@@ -1254,7 +1254,7 @@ __env_test_export_urls() {
   loki="$(jq -r '.container_urls.loki // empty' "$ports")"
 
   # The helper allocates the ADDRESS; whether a listener speaks TLS is the tree's
-  # fact, and AC's does (ADR-0041). The address is dialled and AC's certificate is
+  # fact, and AC's and GC's do (ADR-0041). The address is dialled and AC's certificate is
   # verified for the AC service (lib/internal-tls.sh; the Rust and browser suites
   # apply the same rule from this URL).
   if [[ -n "$ac" ]]; then
@@ -1262,7 +1262,11 @@ __env_test_export_urls() {
     internal_tls_expect "$ac" "$AC_TLS_NAME" || return 1
     export ENV_TEST_AC_URL="$ac"
   fi
-  [[ -n "$gc" ]]   && export ENV_TEST_GC_URL="$gc"
+  if [[ -n "$gc" ]]; then
+    gc="https://${gc#*://}"
+    internal_tls_expect "$gc" "$GC_TLS_NAME" || return 1
+    export ENV_TEST_GC_URL="$gc"
+  fi
   [[ -n "$prom" ]] && export ENV_TEST_PROMETHEUS_URL="$prom"
   [[ -n "$graf" ]] && export ENV_TEST_GRAFANA_URL="$graf"
   [[ -n "$loki" ]] && export ENV_TEST_LOKI_URL="$loki"
@@ -1583,6 +1587,12 @@ __layer7_main() {
   local -a org_probe; IFS=' ' read -r -a org_probe <<<"$ORG_PROBE"
   local ac_authority probe_code
   ac_authority="${ENV_TEST_AC_URL#*://}"
+  # The verified form of the probe URL, for the copy-paste remediation below (the
+  # plan made inside the substitution is lost with its subshell).
+  local ac_probe_url="${ENV_TEST_AC_URL}/api/v1/auth/user/token" ac_probe_connect_to=""
+  if internal_tls_plan "$ac_probe_url"; then
+    ac_probe_url="$INTERNAL_TLS_URL" ac_probe_connect_to="$INTERNAL_TLS_CONNECT_TO"
+  fi
   local -a INTERNAL_TLS_CURL=("${org_probe[@]}")
   probe_code="$(internal_tls_curl "${ENV_TEST_AC_URL}/api/v1/auth/user/token" -X POST \
     -H "Host: ${run_org}.${ac_authority}" \
@@ -1664,7 +1674,7 @@ __layer7_main() {
   if [[ "$probe_code" == 2?? ]]; then
     precondition_fail ac-auth-bypass-signature \
       "the organization-resolution probe for Host '${run_org}.${ac_authority}' got ${probe_code} — a SUCCESS status for an account that CANNOT EXIST. The probe posts 'layer7-provision-probe@invalid.test', an address nothing registers, so any 2xx means AC accepted credentials for a non-existent user. This is NOT a provisioning fault and NOT an availability problem: AC answered, promptly, with the wrong answer. It is an authentication-bypass signature in AC's user-token path" \
-      "TREAT THIS AS A SECURITY FINDING. Do NOT re-run to see if it clears, and do NOT raise any timeout — neither changes what AC just did, and a second green run would bury it. Note the org-resolution question this probe exists to ask went UNANSWERED, so the per-run organization is also unverified. Capture the full response before anything is redeployed or torn down: curl -i -X POST -H \"Host: ${run_org}.${ac_authority}\" -H 'Content-Type: application/json' --data '{\"email\":\"layer7-provision-probe@invalid.test\",\"password\":\"not-a-real-password\"}' \"${ENV_TEST_AC_URL}/api/v1/auth/user/token\" ; then grab AC's logs (kubectl -n dark-tower logs -l app=ac-service --tail=200) and escalate to the auth-controller and security owners"
+      "TREAT THIS AS A SECURITY FINDING. Do NOT re-run to see if it clears, and do NOT raise any timeout — neither changes what AC just did, and a second green run would bury it. Note the org-resolution question this probe exists to ask went UNANSWERED, so the per-run organization is also unverified. Capture the full response before anything is redeployed or torn down: kubectl get configmap ${INTERNAL_CA_CONFIGMAP} -n ${INTERNAL_CA_NAMESPACE} -o jsonpath='{.data.ca-bundle\\.pem}' > /tmp/dt-ca.pem && curl -i --cacert /tmp/dt-ca.pem --connect-to ${ac_probe_connect_to} -X POST -H \"Host: ${run_org}.${ac_authority}\" -H 'Content-Type: application/json' --data '{\"email\":\"layer7-provision-probe@invalid.test\",\"password\":\"not-a-real-password\"}' \"${ac_probe_url}\" ; then grab AC's logs (kubectl -n dark-tower logs -l app=ac-service --tail=200) and escalate to the auth-controller and security owners"
   fi
   if [[ "$probe_code" != "401" ]]; then
     # Sub-cause detail only — ONE token, because the operator action is the same in kind ("find

@@ -109,6 +109,11 @@ scrape_configs:
   # Scrape Global Controller pods
   - job_name: 'gc-service'
     scrape_interval: 5s
+    # ADR-0041: GC serves /metrics over TLS; verified for the GC service.
+    scheme: https
+    tls_config:
+      ca_file: /etc/internal-ca/ca-bundle.pem
+      server_name: gc-service.dark-tower.svc.cluster.local
     kubernetes_sd_configs:
       - role: pod
         namespaces:

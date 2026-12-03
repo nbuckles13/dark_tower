@@ -101,6 +101,11 @@ spec:
             configMapKeyRef:
               name: mc-service-config
               key: INTERNAL_CA_BUNDLE_PATH
+        - name: INTERNAL_TLS_RELOAD_INTERVAL_SECONDS
+          valueFrom:
+            configMapKeyRef:
+              name: mc-service-config
+              key: INTERNAL_TLS_RELOAD_INTERVAL_SECONDS
         # REDIS_URL is COMPOSED from the password's one owner, redis-secrets
         # (infra/services/redis/kustomization.yaml's secretGenerator; content-addressed, so a
         # password change rolls MC) — never a second literal copy. Dependent env

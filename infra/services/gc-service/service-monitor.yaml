@@ -17,4 +17,11 @@ spec:
     path: /metrics
     interval: 30s
     scrapeTimeout: 10s
-    scheme: http
+    # ADR-0041: GC serves /metrics over TLS; verified for the GC service.
+    scheme: https
+    tlsConfig:
+      ca:
+        configMap:
+          name: internal-ca-bundle
+          key: ca-bundle.pem
+      serverName: gc-service.dark-tower.svc.cluster.local

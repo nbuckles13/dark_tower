@@ -77,12 +77,6 @@ fn extract_subdomain(host: &str) -> Option<String> {
     Some(subdomain.to_string())
 }
 
-/// Organization extraction middleware.
-///
-/// Extracts subdomain from Host header, looks up organization in database,
-/// and injects `OrgContext` into request extensions.
-///
-/// Returns 400 if subdomain is missing/invalid, 404 if organization not found.
 /// The host a request was addressed to: the `Host` header (HTTP/1.1), else the
 /// request target's authority.
 ///
@@ -101,6 +95,12 @@ fn request_host(req: &Request) -> Option<&str> {
         })
 }
 
+/// Organization extraction middleware.
+///
+/// Extracts subdomain from Host header, looks up organization in database,
+/// and injects `OrgContext` into request extensions.
+///
+/// Returns 400 if subdomain is missing/invalid, 404 if organization not found.
 pub async fn require_org_context(
     State(state): State<Arc<OrgExtractionState>>,
     mut req: Request,

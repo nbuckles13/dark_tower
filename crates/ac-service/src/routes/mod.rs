@@ -374,6 +374,7 @@ mod tests {
             bind_address: "127.0.0.1:0".to_string(),
             internal_tls_cert_path: String::new(),
             internal_tls_key_path: String::new(),
+            internal_tls_reload_interval: common::tls::DEFAULT_RELOAD_INTERVAL,
             master_key: common::secret::SecretBox::new(Box::new(master_key.clone())),
             hash_secret: common::secret::SecretBox::new(Box::new(master_key.clone())),
             otel_enabled: false,
@@ -432,6 +433,7 @@ mod tests {
             bind_address: "127.0.0.1:0".to_string(),
             internal_tls_cert_path: String::new(),
             internal_tls_key_path: String::new(),
+            internal_tls_reload_interval: common::tls::DEFAULT_RELOAD_INTERVAL,
             master_key: common::secret::SecretBox::new(Box::new(vec![0u8; 32])), // Dummy key (won't be used)
             hash_secret: common::secret::SecretBox::new(Box::new(vec![0u8; 32])), // Dummy hash secret for tests
             otel_enabled: false,

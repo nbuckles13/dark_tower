@@ -369,7 +369,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| MhError::Config(e.to_string()))?;
     let trust = common::tls::TrustBundle::load(
         &config.internal_ca_bundle_path,
-        common::tls::DEFAULT_RELOAD_INTERVAL,
+        config.internal_tls_reload_interval,
         None,
     )
     .map_err(|e| {
@@ -674,11 +674,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Connect to Global Controller
     info!("Connecting to Global Controller...");
+    let gc_connector = trust
+        .grpc_connector(&common::tls::VerifyName::Dialled)
+        .map_err(|e| MhError::Config(format!("GC connector: {e}")))?;
     let gc_client = GcClient::new(
         config.gc_grpc_url.clone(),
         token_rx.clone(),
         config.clone(),
         routing_table_for_gc,
+        gc_connector,
     )
     .await
     .map_err(|e| {

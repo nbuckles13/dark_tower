@@ -31,7 +31,12 @@
 
 /** One resolved setting plus where it came from (env override vs default). */
 import { DEV_SERVER_HOST, DEV_SERVER_PORT } from '../vite/devServer.js';
-import { AC_TLS_NAME, internalFetch, type InternalFetchInit } from '../vite/internalTls.js';
+import {
+  AC_TLS_NAME,
+  GC_TLS_NAME,
+  internalFetch,
+  type InternalFetchInit,
+} from '../vite/internalTls.js';
 
 /**
  * `fetch` for the Auth Controller. AC serves TLS only (ADR-0041): the harness dials AC's
@@ -41,6 +46,28 @@ import { AC_TLS_NAME, internalFetch, type InternalFetchInit } from '../vite/inte
  */
 export type InternalFetch = (url: string, init?: InternalFetchInit) => Promise<Response>;
 export const acFetch: InternalFetch = (url, init) => internalFetch(AC_TLS_NAME, url, init);
+/** `fetch` for the Global Controller: as {@link acFetch}, verified for the GC service. */
+export const gcFetch: InternalFetch = (url, init) => internalFetch(GC_TLS_NAME, url, init);
+
+/**
+ * {@link gcFetch} in the shape of the global `fetch`, for clients that take a `fetch`
+ * implementation (sdk-core's `MeetingApiClient`). Supports what those clients send: a
+ * string or URL target, plain or `Headers` headers, a string body and an abort signal.
+ */
+export const gcFetchLike: typeof fetch = (input, init) => {
+  if (typeof input !== 'string' && !(input instanceof URL)) {
+    return Promise.reject(new Error('gcFetchLike: the target must be a URL string'));
+  }
+  if (init?.body !== undefined && init.body !== null && typeof init.body !== 'string') {
+    return Promise.reject(new Error('gcFetchLike: the body must be a string'));
+  }
+  return gcFetch(String(input), {
+    headers: Object.fromEntries(new Headers(init?.headers).entries()),
+    ...(init?.method === undefined ? {} : { method: init.method }),
+    ...(typeof init?.body === 'string' ? { body: init.body } : {}),
+    ...(init?.signal ? { signal: init.signal } : {}),
+  });
+};
 
 interface Resolved {
   readonly value: string;
@@ -174,7 +201,7 @@ if (devServerHost !== DEV_SERVER_HOST) {
 }
 // AC serves TLS only (ADR-0041); the harness reaches it with `acFetch` (below).
 const acUrl = readUrl('E2E_AC_URL', 'https://127.0.0.1:8443');
-const gcUrl = readUrl('E2E_GC_URL', 'http://127.0.0.1:8444');
+const gcUrl = readUrl('E2E_GC_URL', 'https://127.0.0.1:8444');
 const prometheusUrl = readUrl('E2E_PROMETHEUS_URL', 'http://127.0.0.1:9090');
 
 /** Resolved browser-E2E environment (see module header for the default sources). */

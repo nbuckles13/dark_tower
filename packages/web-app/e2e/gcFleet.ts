@@ -17,7 +17,7 @@
 // The waits built on it live in `mhLeg.ts` and are scoped to the addresses the
 // leg itself added or removed (operator ruling): never a fleet-wide condition.
 
-import { acFetch, bootstrapAdminCredential, e2eEnv } from './env.js';
+import { acFetch, bootstrapAdminCredential, e2eEnv, gcFetch } from './env.js';
 import { createOwnedClient, issueOwnedClientToken, type AcAdminDeps } from './ownedClient.js';
 
 /** The fleet-reader client: the ONE scope GC's handler requires, a `media-handler` default. */
@@ -81,7 +81,7 @@ export async function openSelectableView(): Promise<SelectableView> {
   const url = `${e2eEnv.gcUrl}/api/v1/media-handlers/selectable`;
   return {
     async addresses() {
-      const response = await fetch(url, {
+      const response = await gcFetch(url, {
         headers: { Authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(GC_TIMEOUT_MS),
       });

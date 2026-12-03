@@ -42,7 +42,7 @@ import { E2E_FRAME_COUNT_SAMPLE_INTERVAL_MS, type BusHandlerSet } from '../src/l
 import { scanRecordedRequests, type RecordedRequest, type ScanReport } from './credentialScan.js';
 import { pollConverge, windowStep } from './windowSampling.js';
 import { parseVideoSlots, withoutLumas, type VideoSlotSample } from './videoBusShape.js';
-import { e2eEnv, toLoopbackUrl } from './env.js';
+import { e2eEnv, gcFetchLike, toLoopbackUrl } from './env.js';
 import {
   MC_MAX_AUDIO_RECEIVE_SLOTS_KEY,
   MC_MAX_VIDEO_RECEIVE_SLOTS_KEY,
@@ -351,7 +351,7 @@ export async function signInViaUi(page: Page, creds: TestCredentials): Promise<s
  * multi-user specs (#19) that need meetings without driving the create view.
  */
 export async function bootstrapMeeting(adminToken: string, title: string): Promise<string> {
-  const client = new MeetingApiClient({ gcBaseUrl: e2eEnv.gcUrl });
+  const client = new MeetingApiClient({ gcBaseUrl: e2eEnv.gcUrl, fetchImpl: gcFetchLike });
   const response = await client.createMeeting({ displayName: title }, { userToken: adminToken });
   expect(response.meetingCode, 'GC createMeeting returned no meetingCode').toBeTruthy();
   return response.meetingCode;

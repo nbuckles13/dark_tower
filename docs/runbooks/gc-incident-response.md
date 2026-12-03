@@ -15,6 +15,13 @@
 > AC=https://ac-service.dark-tower.svc.cluster.local:8082
 > ac() { curl -sS --cacert /tmp/dt-ca.pem --connect-to ac-service.dark-tower.svc.cluster.local:8082:localhost:8082 "$@"; }
 > ```
+>
+> **Calling GC** (ADR-0041): GC serves TLS only, on HTTP port 8080 and gRPC port 50051. The `gc …` / `$GC` commands use this helper against a port-forward on local 8080 (`kubectl port-forward -n dark-tower svc/gc-service 8080:8080 &`, or to one pod where a step says so), verifying GC's certificate for the GC service:
+>
+> ```bash
+> GC=https://gc-service.dark-tower.svc.cluster.local:8080
+> gc() { curl -sS --cacert /tmp/dt-ca.pem --connect-to gc-service.dark-tower.svc.cluster.local:8080:localhost:8080 "$@"; }
+> ```
 
 ## Table of Contents
 
@@ -129,7 +136,7 @@ Infrastructure Team / SRE Lead
 ```bash
 # 1. Check readiness endpoint
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
-curl http://localhost:8080/ready
+gc $GC/ready
 kill %1
 # Expected if failing: {"status":"not_ready","database":"unhealthy","error":"..."}
 
@@ -144,7 +151,7 @@ kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d da
 
 # 5. Check connection pool metrics
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
-curl http://localhost:8080/metrics | grep -E "gc_db_"
+gc $GC/metrics | grep -E "gc_db_"
 kill %1
 
 # 6. Check database service status
@@ -203,8 +210,8 @@ kubectl exec -it -n dark-tower postgres-0 -- psql -c "SELECT pg_terminate_backen
 
 # After remediation, verify recovery
 kubectl get pods -n dark-tower -l app=gc-service
-curl http://localhost:8080/ready
-curl http://localhost:8080/metrics | grep gc_db_queries_total
+gc $GC/ready
+gc $GC/metrics | grep gc_db_queries_total
 ```
 
 **Escalation**: If database is unresponsive for >5 minutes, page Database Team immediately.
@@ -228,7 +235,7 @@ curl http://localhost:8080/metrics | grep gc_db_queries_total
 ```bash
 # 1. Check current latency metrics
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
-curl http://localhost:8080/metrics | grep gc_http_request_duration_seconds
+gc $GC/metrics | grep gc_http_request_duration_seconds
 kill %1
 
 # 2. Check latency by endpoint (identify slow endpoints)
@@ -394,7 +401,7 @@ histogram_quantile(0.95, sum by(le) (rate(gc_http_request_duration_seconds_bucke
 ```bash
 # 1. Check MC assignment metrics
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
-curl http://localhost:8080/metrics | grep gc_mc_assignment
+gc $GC/metrics | grep gc_mc_assignment
 kill %1
 
 # 2. Identify assignment failure reasons
@@ -680,7 +687,7 @@ kubectl patch deployment/gc-service -n dark-tower -p '{"spec":{"template":{"spec
 # Verify recovery
 kubectl get pods -n dark-tower -l app=gc-service
 kubectl logs -n dark-tower -l app=gc-service --tail=50
-curl http://gc-service.dark-tower.svc.cluster.local:8080/ready
+gc $GC/ready
 ```
 
 **Escalation**:
@@ -717,7 +724,7 @@ curl http://gc-service.dark-tower.svc.cluster.local:8080/ready
 ```bash
 # 1. Check error rate and breakdown by status code
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
-curl http://localhost:8080/metrics | grep gc_http_requests_total
+gc $GC/metrics | grep gc_http_requests_total
 kill %1
 
 # In Prometheus:
@@ -746,7 +753,7 @@ sum by(endpoint, status_code) (increase(gc_http_requests_total{status_code=~"[45
 sum by(participant, error_type) (increase(gc_meeting_join_failures_total[5m]))
 
 # 2. Check error types in metrics
-curl http://localhost:8080/metrics | grep gc_errors_total
+gc $GC/metrics | grep gc_errors_total
 
 # 3. Check logs for error patterns
 kubectl logs -n dark-tower -l app=gc-service --tail=200 | grep -i "error\|failed\|panic"
@@ -964,7 +971,7 @@ kubectl top pods -n dark-tower -l app=gc-service
 ```bash
 # 1. Check token refresh metrics
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
-curl http://localhost:8080/metrics | grep gc_token_refresh
+gc $GC/metrics | grep gc_token_refresh
 kill %1
 
 # 2. Check TokenManager logs
@@ -1042,7 +1049,7 @@ kubectl describe networkpolicy gc-service -n dark-tower
 # Ensure egress to ac-service:8082 is allowed
 
 # Verify recovery
-curl http://localhost:8080/metrics | grep 'gc_token_refresh_total{status="success"}'
+gc $GC/metrics | grep 'gc_token_refresh_total{status="success"}'
 # Should be incrementing
 ```
 
@@ -1119,7 +1126,7 @@ signal, not the presence of a series).
 ```bash
 # 1. Check meeting creation failure metrics
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
-curl http://localhost:8080/metrics | grep gc_meeting_creation
+gc $GC/metrics | grep gc_meeting_creation
 kill %1
 
 # 2. Check failure rate by error type in Prometheus
@@ -1304,7 +1311,7 @@ kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d da
 
 # Verify recovery - meeting creation should succeed
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
-curl http://localhost:8080/metrics | grep 'gc_meeting_creation_failures_total'
+gc $GC/metrics | grep 'gc_meeting_creation_failures_total'
 kill %1
 # org_limit error_type rate should drop to 0.
 # NOT forbidden — that is role denial and was never going to move here, so
@@ -1338,7 +1345,7 @@ kill %1
 ```bash
 # 1. Check code collision metrics
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
-curl http://localhost:8080/metrics | grep gc_meeting_creation
+gc $GC/metrics | grep gc_meeting_creation
 kill %1
 
 # 2. Check collision rate in Prometheus
@@ -1418,7 +1425,7 @@ kubectl rollout status deployment/gc-service -n dark-tower
 
 # Verify recovery
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
-curl http://localhost:8080/metrics | grep 'gc_meeting_creation_failures_total'
+gc $GC/metrics | grep 'gc_meeting_creation_failures_total'
 kill %1
 # Rate should drop to 0
 ```
@@ -2068,6 +2075,40 @@ never released by a sweep. If a sweep nonetheless appears to end meetings that a
 
 ---
 
+<a id="internal-tls"></a>
+
+### Internal TLS (certificate, reload, handshakes)
+
+GC's internal listeners (HTTP 8080 and gRPC 50051) serve TLS only (ADR-0041): the certificate is Secret `gc-service-internal-tls`, issued by cert-manager from ClusterIssuer `internal-ca`, mounted at `/etc/internal-tls` and re-read by GC when it changes. Callers verify it against ConfigMap `internal-ca-bundle`, which GC also mounts (`/etc/internal-ca`) to verify the internal servers it dials.
+
+**Alerts** (`infra/docker/prometheus/rules/gc-alerts.yaml`):
+
+| Alert | Means |
+|---|---|
+| `GCTlsCertificateExpiringSoon` | A pod's loaded certificate has under 14 days left. Renewal (30 days ahead) or reload did not happen. |
+| `GCTlsReloadFailures` | Changed certificate or bundle files could not be loaded; the previous material is still in use. |
+| `GCTlsHandshakeFailures` | A steady rate of refused inbound handshakes, by `reason` (not `io` / `timeout`). |
+
+**Triage**:
+
+1. **Is the certificate being renewed?** `kubectl get certificate -n dark-tower gc-service-internal-tls` — `READY` must be `True`. Not Ready: `kubectl -n cert-manager logs deploy/cert-manager`, and check ClusterIssuer `internal-ca` is Ready.
+2. **Renewed but not loaded** (`GCTlsReloadFailures`, or the expiry alert with a Ready Certificate): GC logs `TLS reload failed` with the file and reason. A restart loads the new files at startup (`kubectl rollout restart deployment/gc-service -n dark-tower`) — or fails loudly if they are genuinely unusable.
+3. **Inbound handshake failures** (`gc_tls_handshake_failures_total{side="server"}`):
+   - `not_tls`: a caller is speaking plaintext to a TLS port — a client or probe still configured with a plaintext URL.
+   - `peer_alert`: a caller refused GC's certificate — its CA bundle is stale, or it expects a different service name.
+   - `timeout` / `io`: connections opened and closed without a handshake (TCP reachability checks, scanners, a restarting caller). Expected background; the alert excludes them.
+4. **Outbound handshake failures** (`side="client"`): GC refused a server it dialled. `wrong_name` = the address answered with another service's certificate (a stale or wrong registered endpoint); `unknown_ca` = the server's certificate is not from a CA in GC's bundle (`kubectl get configmap -n dark-tower internal-ca-bundle`); `expired` = the server is serving an expired certificate (see its own TLS alerts).
+
+```bash
+kubectl get certificate,certificaterequest -n dark-tower
+kubectl get bundle internal-ca-bundle
+kubectl logs -n dark-tower deployment/gc-service --tail=500 | grep -i tls
+```
+
+**Escalation**: Infrastructure for cert-manager / trust-manager faults; Security if a certificate was issued that should not have been, or a `wrong_name` failure cannot be explained by a stale endpoint.
+
+---
+
 ## Diagnostic Commands
 
 ### Quick Health Check
@@ -2075,8 +2116,8 @@ never released by a sweep. If a sweep nonetheless appears to end meetings that a
 ```bash
 # Check service health
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
-curl http://localhost:8080/health      # Liveness (should always return "OK")
-curl http://localhost:8080/ready       # Readiness (checks DB + JWKS)
+gc $GC/health      # Liveness (should always return "OK")
+gc $GC/ready       # Readiness (checks DB + JWKS)
 kill %1
 
 # Check pod status
@@ -2092,22 +2133,22 @@ kubectl logs -n dark-tower -l app=gc-service --tail=100 | grep -i error
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
 
 # Get all metrics
-curl http://localhost:8080/metrics
+gc $GC/metrics
 
 # HTTP request metrics
-curl http://localhost:8080/metrics | grep gc_http_request
+gc $GC/metrics | grep gc_http_request
 
 # MC assignment metrics
-curl http://localhost:8080/metrics | grep gc_mc_assignment
+gc $GC/metrics | grep gc_mc_assignment
 
 # Database metrics
-curl http://localhost:8080/metrics | grep gc_db_
+gc $GC/metrics | grep gc_db_
 
 # Token refresh metrics
-curl http://localhost:8080/metrics | grep gc_token_refresh
+gc $GC/metrics | grep gc_token_refresh
 
 # Error metrics
-curl http://localhost:8080/metrics | grep gc_errors_total
+gc $GC/metrics | grep gc_errors_total
 
 kill %1
 ```
@@ -2177,7 +2218,7 @@ kubectl get events -n dark-tower --field-selector involvedObject.name=gc-service
 # Test service connectivity
 kubectl run -it --rm debug --image=nicolaka/netshoot --restart=Never -- /bin/bash
 # From debug pod:
-curl http://gc-service.dark-tower.svc.cluster.local:8080/health
+gc $GC/health
 nslookup gc-service.dark-tower.svc.cluster.local
 ping gc-service.dark-tower.svc.cluster.local
 
@@ -2209,7 +2250,7 @@ kubectl exec -it deployment/gc-service -n dark-tower -- grpcurl -plaintext mc-se
 # 1. Verify current state
 kubectl get pods -n dark-tower -l app=gc-service
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
-curl http://localhost:8080/metrics | grep gc_http_requests_total
+gc $GC/metrics | grep gc_http_requests_total
 kill %1
 
 # 2. Perform rolling restart (zero downtime)
@@ -2220,7 +2261,7 @@ kubectl rollout status deployment/gc-service -n dark-tower
 
 # 4. Verify recovery
 kubectl get pods -n dark-tower -l app=gc-service
-curl http://gc-service.dark-tower.svc.cluster.local:8080/ready
+gc $GC/ready
 
 # 5. Check logs for startup errors
 kubectl logs -n dark-tower -l app=gc-service --tail=50
@@ -2250,11 +2291,13 @@ kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d da
 kubectl rollout restart deployment/gc-service -n dark-tower
 
 # 4. Verify recovery
-curl http://gc-service.dark-tower.svc.cluster.local:8080/ready
+gc $GC/ready
 # Should show database: "healthy"
 
 # 5. Monitor metrics for 15 minutes
-watch -n 10 'kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 & curl -s http://localhost:8080/metrics | grep -E "gc_http_request|gc_db_query|gc_errors"; kill %1'
+# (a loop in THIS shell: `watch` runs its command in a new shell, where the `gc` helper does not exist)
+kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 >/dev/null &
+while sleep 10; do clear; gc $GC/metrics | grep -E "gc_http_request|gc_db_query|gc_errors"; done
 ```
 
 ---
@@ -2276,7 +2319,7 @@ kubectl patch deployment/gc-service -n dark-tower -p '{"spec":{"template":{"spec
 
 # Verify traffic levels
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
-curl http://localhost:8080/metrics | grep gc_http_requests_total
+gc $GC/metrics | grep gc_http_requests_total
 kill %1
 ```
 
