@@ -142,7 +142,7 @@ async fn start_mh_server(store: Captured) -> (SocketAddr, CancellationToken) {
     let addr = listener.local_addr().unwrap();
     let cancel = CancellationToken::new();
     let cancel_clone = cancel.clone();
-    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let incoming = mc_test_utils::mock_mh::mh_tls().grpc_incoming(listener);
     let server = Server::builder()
         .add_service(MediaHandlerServiceServer::with_interceptor(
             // The shared stub, wrapped in this test's capture interceptor
@@ -185,10 +185,13 @@ fn test_config(gc_url: &str) -> Config {
         client_secret: SecretString::from("test-client-secret"),
         ac_jwks_url: "https://ac.example.com/.well-known/jwks.json".to_string(),
         internal_ca_bundle_path: String::new(),
+        internal_tls_cert_path: String::new(),
+        internal_tls_key_path: String::new(),
+        mh_grpc_tls_name: "mh-service.dark-tower.svc.cluster.local".to_string(),
         internal_tls_reload_interval: common::tls::DEFAULT_RELOAD_INTERVAL,
         tls_cert_path: "/dev/null".to_string(),
         tls_key_path: "/dev/null".to_string(),
-        grpc_advertise_address: "http://localhost:50052".to_string(),
+        grpc_advertise_address: "https://localhost:50052".to_string(),
         webtransport_advertise_address: "https://localhost:4433".to_string(),
         otel_enabled: false,
         otel_endpoint: String::new(),
@@ -284,8 +287,11 @@ async fn mh_client_register_meeting_injects_active_span_traceparent() {
 
     let store: Captured = Arc::new(Mutex::new(Vec::new()));
     let (addr, cancel) = start_mh_server(Arc::clone(&store)).await;
-    let mh_endpoint = format!("http://{addr}");
-    let mh_client = MhClient::new(test_token_receiver());
+    let mh_endpoint = format!("https://{addr}");
+    let mh_client = MhClient::new(
+        test_token_receiver(),
+        mc_test_utils::mock_mh::mh_tls().grpc_connector(),
+    );
 
     let span = tracing::info_span!("mc.outbound.mh");
     assert!(span.set_parent(known_remote_context()).is_ok());
@@ -296,7 +302,7 @@ async fn mh_client_register_meeting_injects_active_span_traceparent() {
             expected_handler_id: TEST_HANDLER_ID,
             meeting_id: "meeting-otel",
             mc_id: "mc-test-001",
-            mc_grpc_endpoint: "http://mc:50052",
+            mc_grpc_endpoint: "https://mc:50052",
             assignment: &assignment,
             policy_generation: std::num::NonZeroU64::MIN,
             heartbeat_interval_ms: 2_000,

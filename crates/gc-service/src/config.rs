@@ -369,28 +369,23 @@ pub const MH_REGISTRY_KEYS: [&str; 5] = [
 // RegisterMH endpoint allowlists (ADR-0039 §7, arm 0 of the registration rule;
 // typed parse in `crate::mh_endpoint_policy`)
 //
-// All five keys are REQUIRED, with no Rust default: missing = `MissingEnvVar`,
+// Both keys are REQUIRED, with no Rust default: missing = `MissingEnvVar`,
 // malformed or EMPTY = `InvalidMhEndpointAllowlist` naming the key (an empty
 // allowlist would reject every MH while GC reports healthy, so it fails at
 // startup instead). The base `infra/services/gc-service/config.env` carries
-// the four topology keys EMPTY; every deploy path renders them (Kind:
+// them EMPTY; every deploy path renders them (Kind:
 // `infra/kind/scripts/deploy.sh:render_env_overlay`, derived from the MH slot
-// table and the kind podSubnet). `GC_MH_GRPC_ALLOWED_SCHEMES` is `grpc` in
-// the base, which means CLEARTEXT h2c, UNAUTHENTICATED: no TLS and no peer
-// authentication of the MH server, so MC's bearer crosses that channel in
-// cleartext (S6). It flips by config only to a TLS scheme when S6 mTLS lands.
+// table). They cover the CLIENT-FACING endpoint only. The internal gRPC
+// endpoint has no list: it must be `https` and MC verifies the MH service's
+// certificate when it dials (ADR-0041, amending ADR-0039 §7).
 // =============================================================================
 
-/// The five REQUIRED RegisterMH endpoint allowlist keys. (Presence checks are
+/// The two REQUIRED RegisterMH endpoint allowlist keys (the client-facing
+/// zone; the internal endpoint has no list — ADR-0041). (Presence checks are
 /// spelled out per key in [`mh_endpoint_allowlist_from_vars`] for `dt-guard
 /// env-config`; this list is for consumers that enumerate them, e.g. tests.)
-pub const MH_ENDPOINT_ALLOWLIST_KEYS: [&str; 5] = [
-    "GC_MH_WT_ALLOWED_HOSTS",
-    "GC_MH_WT_ALLOWED_PORTS",
-    "GC_MH_GRPC_ALLOWED_SCHEMES",
-    "GC_MH_GRPC_ALLOWED_CIDRS",
-    "GC_MH_GRPC_ALLOWED_PORTS",
-];
+pub const MH_ENDPOINT_ALLOWLIST_KEYS: [&str; 2] =
+    ["GC_MH_WT_ALLOWED_HOSTS", "GC_MH_WT_ALLOWED_PORTS"];
 
 /// The ONE format site for allowlist config errors: every message starts with
 /// the key.
@@ -398,7 +393,7 @@ fn allowlist_err(key: &str, detail: String) -> ConfigError {
     ConfigError::InvalidMhEndpointAllowlist(format!("{key}: {detail}"))
 }
 
-/// Parse the five REQUIRED RegisterMH endpoint allowlist keys.
+/// Parse the two REQUIRED RegisterMH endpoint allowlist keys.
 ///
 /// # Errors
 ///
@@ -416,22 +411,9 @@ pub fn mh_endpoint_allowlist_from_vars(
     let wt_ports = vars
         .get("GC_MH_WT_ALLOWED_PORTS")
         .ok_or_else(|| ConfigError::MissingEnvVar("GC_MH_WT_ALLOWED_PORTS".to_string()))?;
-    let grpc_schemes = vars
-        .get("GC_MH_GRPC_ALLOWED_SCHEMES")
-        .ok_or_else(|| ConfigError::MissingEnvVar("GC_MH_GRPC_ALLOWED_SCHEMES".to_string()))?;
-    let grpc_cidrs = vars
-        .get("GC_MH_GRPC_ALLOWED_CIDRS")
-        .ok_or_else(|| ConfigError::MissingEnvVar("GC_MH_GRPC_ALLOWED_CIDRS".to_string()))?;
-    let grpc_ports = vars
-        .get("GC_MH_GRPC_ALLOWED_PORTS")
-        .ok_or_else(|| ConfigError::MissingEnvVar("GC_MH_GRPC_ALLOWED_PORTS".to_string()))?;
     Ok(MhEndpointAllowlist::new(
         p::parse_wt_hosts(wt_hosts).map_err(|d| allowlist_err("GC_MH_WT_ALLOWED_HOSTS", d))?,
         p::parse_port_set(wt_ports).map_err(|d| allowlist_err("GC_MH_WT_ALLOWED_PORTS", d))?,
-        p::parse_scheme_set(grpc_schemes)
-            .map_err(|d| allowlist_err("GC_MH_GRPC_ALLOWED_SCHEMES", d))?,
-        p::parse_cidr_set(grpc_cidrs).map_err(|d| allowlist_err("GC_MH_GRPC_ALLOWED_CIDRS", d))?,
-        p::parse_port_set(grpc_ports).map_err(|d| allowlist_err("GC_MH_GRPC_ALLOWED_PORTS", d))?,
     ))
 }
 
@@ -706,6 +688,11 @@ pub struct Config {
     /// Its private key (`tls.key`). REQUIRED.
     pub internal_tls_key_path: String,
 
+    /// The DNS name every MC gRPC endpoint GC dials must present a certificate
+    /// for (ADR-0041 §2). MC endpoints are registered pod IPs; the name is what
+    /// makes an endpoint an MC. REQUIRED.
+    pub mc_grpc_tls_name: String,
+
     /// How often the mounted internal TLS files are checked for a renewal
     /// (ADR-0041 §2). REQUIRED.
     pub internal_tls_reload_interval: std::time::Duration,
@@ -804,6 +791,7 @@ impl fmt::Debug for Config {
             .field("internal_ca_bundle_path", &self.internal_ca_bundle_path)
             .field("internal_tls_cert_path", &self.internal_tls_cert_path)
             .field("internal_tls_key_path", &self.internal_tls_key_path)
+            .field("mc_grpc_tls_name", &self.mc_grpc_tls_name)
             .field(
                 "internal_tls_reload_interval",
                 &self.internal_tls_reload_interval,
@@ -1075,6 +1063,13 @@ impl Config {
             .ok_or_else(|| ConfigError::MissingEnvVar("INTERNAL_TLS_KEY_PATH".to_string()))?
             .clone();
 
+        // REQUIRED (ADR-0041 §2): the service a registered MC endpoint must
+        // prove to be. Never derived from the endpoint itself.
+        let mc_grpc_tls_name = vars
+            .get("MC_GRPC_TLS_NAME")
+            .ok_or_else(|| ConfigError::MissingEnvVar("MC_GRPC_TLS_NAME".to_string()))?
+            .clone();
+
         // REQUIRED (ADR-0041 §2): how often the mounted TLS files are checked
         // for a renewal.
         let internal_tls_reload_interval = common::tls::parse_reload_interval(
@@ -1250,6 +1245,7 @@ impl Config {
             internal_ca_bundle_path,
             internal_tls_cert_path,
             internal_tls_key_path,
+            mc_grpc_tls_name,
             internal_tls_reload_interval,
             jwt_clock_skew_seconds,
             rate_limit_rpm,
@@ -1358,6 +1354,10 @@ mod tests {
                 "/etc/internal-tls/tls.key".to_string(),
             ),
             (
+                "MC_GRPC_TLS_NAME".to_string(),
+                "mc-service.dark-tower.svc.cluster.local".to_string(),
+            ),
+            (
                 "INTERNAL_TLS_RELOAD_INTERVAL_SECONDS".to_string(),
                 "30".to_string(),
             ),
@@ -1444,12 +1444,6 @@ mod tests {
                 "GC_MH_WT_ALLOWED_PORTS".to_string(),
                 "4440,4441".to_string(),
             ),
-            ("GC_MH_GRPC_ALLOWED_SCHEMES".to_string(), "grpc".to_string()),
-            (
-                "GC_MH_GRPC_ALLOWED_CIDRS".to_string(),
-                "10.244.0.0/16".to_string(),
-            ),
-            ("GC_MH_GRPC_ALLOWED_PORTS".to_string(), "50053".to_string()),
         ])
     }
 
@@ -1494,16 +1488,6 @@ mod tests {
             ("GC_MH_WT_ALLOWED_PORTS", ""),
             ("GC_MH_WT_ALLOWED_PORTS", "0"),
             ("GC_MH_WT_ALLOWED_PORTS", "70000"),
-            ("GC_MH_GRPC_ALLOWED_SCHEMES", ""),
-            ("GC_MH_GRPC_ALLOWED_SCHEMES", "*"),
-            ("GC_MH_GRPC_ALLOWED_SCHEMES", "grpc,"),
-            ("GC_MH_GRPC_ALLOWED_CIDRS", ""),
-            ("GC_MH_GRPC_ALLOWED_CIDRS", "0.0.0.0/0"),
-            ("GC_MH_GRPC_ALLOWED_CIDRS", "::/0"),
-            ("GC_MH_GRPC_ALLOWED_CIDRS", "10.244.1.0/16"),
-            ("GC_MH_GRPC_ALLOWED_CIDRS", "10.244.0.0"),
-            ("GC_MH_GRPC_ALLOWED_PORTS", ""),
-            ("GC_MH_GRPC_ALLOWED_PORTS", "-1"),
         ];
         for (key, value) in cases {
             let mut vars = base_vars();
@@ -1684,6 +1668,7 @@ mod tests {
         "INTERNAL_CA_BUNDLE_PATH",
         "INTERNAL_TLS_CERT_PATH",
         "INTERNAL_TLS_KEY_PATH",
+        "MC_GRPC_TLS_NAME",
         "INTERNAL_TLS_RELOAD_INTERVAL_SECONDS",
         "JWT_CLOCK_SKEW_SECONDS",
         "RATE_LIMIT_RPM",

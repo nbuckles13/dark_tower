@@ -908,14 +908,14 @@ mod tests {
             vec![
                 EndMeetingCall {
                     handler_id: "mh-0".to_string(),
-                    mh_grpc_endpoint: "http://mh-0.example:50053".to_string(),
+                    mh_grpc_endpoint: "https://mh-0.example:50053".to_string(),
                     meeting_id: "meeting-7".to_string(),
                     mc_id: "mc-self".to_string(),
                     cause: ReleaseCause::MeetingEnded,
                 },
                 EndMeetingCall {
                     handler_id: "mh-1".to_string(),
-                    mh_grpc_endpoint: "http://mh-1.example:50053".to_string(),
+                    mh_grpc_endpoint: "https://mh-1.example:50053".to_string(),
                     meeting_id: "meeting-7".to_string(),
                     mc_id: "mc-self".to_string(),
                     cause: ReleaseCause::MeetingEnded,
@@ -942,7 +942,7 @@ mod tests {
                 end_meeting_removal("meeting-7", "mc-self", &removed, trigger, &quiesced),
                 EndMeetingCall {
                     handler_id: "mh-1".to_string(),
-                    mh_grpc_endpoint: "http://mh-1.example:50053".to_string(),
+                    mh_grpc_endpoint: "https://mh-1.example:50053".to_string(),
                     meeting_id: "meeting-7".to_string(),
                     mc_id: "mc-self".to_string(),
                     cause,

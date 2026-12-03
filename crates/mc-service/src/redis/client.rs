@@ -23,7 +23,7 @@
 //! let handlers = &[MhEndpointInfo {
 //!     mh_id: "mh-1".to_string(),
 //!     webtransport_endpoint: "wt://mh-1:4433".to_string(),
-//!     grpc_endpoint: "http://mh-1:50053".to_string(),
+//!     grpc_endpoint: "https://mh-1:50053".to_string(),
 //! }];
 //! client.store_mh_assignment("meeting-123", handlers).await?;
 //!
@@ -538,12 +538,12 @@ mod tests {
                 MhEndpointInfo {
                     mh_id: "mh-1".to_string(),
                     webtransport_endpoint: "wt://mh-1:4433".to_string(),
-                    grpc_endpoint: "http://mh-1:50053".to_string(),
+                    grpc_endpoint: "https://mh-1:50053".to_string(),
                 },
                 MhEndpointInfo {
                     mh_id: "mh-2".to_string(),
                     webtransport_endpoint: "wt://mh-2:4433".to_string(),
-                    grpc_endpoint: "http://mh-2:50053".to_string(),
+                    grpc_endpoint: "https://mh-2:50053".to_string(),
                 },
             ],
             assigned_at: "2024-01-23T00:00:00Z".to_string(),
@@ -554,9 +554,9 @@ mod tests {
 
         assert_eq!(parsed.handlers.len(), 2);
         assert_eq!(parsed.handlers[0].mh_id, "mh-1");
-        assert_eq!(parsed.handlers[0].grpc_endpoint, "http://mh-1:50053");
+        assert_eq!(parsed.handlers[0].grpc_endpoint, "https://mh-1:50053");
         assert_eq!(parsed.handlers[1].mh_id, "mh-2");
-        assert_eq!(parsed.handlers[1].grpc_endpoint, "http://mh-2:50053");
+        assert_eq!(parsed.handlers[1].grpc_endpoint, "https://mh-2:50053");
     }
 
     #[test]
@@ -565,7 +565,7 @@ mod tests {
             handlers: vec![MhEndpointInfo {
                 mh_id: "mh-1".to_string(),
                 webtransport_endpoint: "wt://mh-1:4433".to_string(),
-                grpc_endpoint: "http://mh-1:50053".to_string(),
+                grpc_endpoint: "https://mh-1:50053".to_string(),
             }],
             assigned_at: "2024-01-23T00:00:00Z".to_string(),
         };
@@ -584,12 +584,12 @@ mod tests {
                 MhEndpointInfo {
                     mh_id: "mh-1".to_string(),
                     webtransport_endpoint: "wt://mh-1:4433".to_string(),
-                    grpc_endpoint: "http://mh-1:50053".to_string(),
+                    grpc_endpoint: "https://mh-1:50053".to_string(),
                 },
                 MhEndpointInfo {
                     mh_id: "mh-2".to_string(),
                     webtransport_endpoint: "wt://mh-2:4433".to_string(),
-                    grpc_endpoint: "http://mh-2:50053".to_string(),
+                    grpc_endpoint: "https://mh-2:50053".to_string(),
                 },
             ],
             assigned_at: "2024-01-23T12:00:00Z".to_string(),
@@ -600,10 +600,10 @@ mod tests {
         // Verify JSON structure
         assert!(json.contains("\"mh_id\":\"mh-1\""));
         assert!(json.contains("\"webtransport_endpoint\":\"wt://mh-1:4433\""));
-        assert!(json.contains("\"grpc_endpoint\":\"http://mh-1:50053\""));
+        assert!(json.contains("\"grpc_endpoint\":\"https://mh-1:50053\""));
         assert!(json.contains("\"mh_id\":\"mh-2\""));
         assert!(json.contains("\"webtransport_endpoint\":\"wt://mh-2:4433\""));
-        assert!(json.contains("\"grpc_endpoint\":\"http://mh-2:50053\""));
+        assert!(json.contains("\"grpc_endpoint\":\"https://mh-2:50053\""));
         assert!(json.contains("\"assigned_at\":\"2024-01-23T12:00:00Z\""));
     }
 
@@ -614,12 +614,12 @@ mod tests {
                 MhEndpointInfo {
                     mh_id: "mh-1".to_string(),
                     webtransport_endpoint: "wt://mh-1:4433".to_string(),
-                    grpc_endpoint: "http://mh-1:50053".to_string(),
+                    grpc_endpoint: "https://mh-1:50053".to_string(),
                 },
                 MhEndpointInfo {
                     mh_id: "mh-2".to_string(),
                     webtransport_endpoint: "wt://mh-2:4433".to_string(),
-                    grpc_endpoint: "http://mh-2:50053".to_string(),
+                    grpc_endpoint: "https://mh-2:50053".to_string(),
                 },
             ],
             assigned_at: "2024-01-23T00:00:00Z".to_string(),

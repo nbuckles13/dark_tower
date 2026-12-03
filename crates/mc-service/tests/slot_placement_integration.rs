@@ -78,7 +78,7 @@ async fn pushes_caught_up(
 ) -> Vec<u64> {
     actor_drained(stack, meeting_id).await;
     let handler = HandlerId::new(handler_id);
-    let endpoint = format!("http://{handler_id}:50053");
+    let endpoint = format!("https://{handler_id}:50053");
     let deadline = tokio::time::Instant::now() + PUSH_DEADLINE;
     loop {
         let rendered = rig
@@ -192,7 +192,7 @@ fn edge_owner(calls: &[RegisterMeetingCall], subscriber: u32, source: u32) -> Op
 }
 
 fn endpoint_of(handler_id: &str) -> String {
-    format!("http://{handler_id}:50053")
+    format!("https://{handler_id}:50053")
 }
 
 // ============================================================================
@@ -1025,10 +1025,12 @@ async fn an_applied_echo_mismatch_on_a_re_push_is_loud() {
     let rig = AcceptLoopRig::start_with_media_config(
         Arc::clone(&stack.controller_handle),
         Arc::clone(&stack.jwt_validator),
-        Arc::new(MhClient::new(mc_test_utils::test_token_receiver()))
-            as Arc<dyn MhRegistrationClient>,
+        Arc::new(MhClient::new(
+            mc_test_utils::test_token_receiver(),
+            mc_test_utils::mock_mh::mh_tls().grpc_connector(),
+        )) as Arc<dyn MhRegistrationClient>,
         "mc-test".to_string(),
-        "http://mc-test:50052".to_string(),
+        "https://mc-test:50052".to_string(),
         32,
         client_media_config(),
     )

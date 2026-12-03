@@ -213,20 +213,15 @@ async fn arm0_grpc_zone(pool: PgPool) {
     let svc = service(&pool);
     let wt = test_wt_endpoint("a");
     let scheme = test_grpc_scheme();
+    // ADR-0041: the internal endpoint is TLS-only and canonical; there is no
+    // host or port list (the dial verifies the MH service's certificate).
     let rejects: Vec<(String, &str)> = vec![
-        // Cross-zone: the WT zone's address presented as a gRPC endpoint.
-        (
-            format!("{scheme}://{TEST_WT_EXACT_HOST}:{}", TEST_WT_PORTS[0]),
-            "host",
-        ),
-        (format!("{scheme}://10.9.0.1:{TEST_GRPC_PORT}"), "host"),
-        (format!("{scheme}://mh.mh.test:{TEST_GRPC_PORT}"), "host"),
-        (format!("https://10.244.0.1:{TEST_GRPC_PORT}"), "scheme"),
-        (
-            format!("{scheme}://10.244.0.1:{}", TEST_GRPC_PORT + 1),
-            "port",
-        ),
+        // Plaintext schemes, including the one this endpoint used to carry.
+        (format!("grpc://192.168.0.1:{TEST_GRPC_PORT}"), "scheme"),
+        (format!("http://192.168.0.1:{TEST_GRPC_PORT}"), "scheme"),
         (format!("{scheme}://10.244.0.1:{TEST_GRPC_PORT}/"), "syntax"),
+        // A DNS name: pod IPs only.
+        (format!("{scheme}://mh.mh.test:{TEST_GRPC_PORT}"), "host"),
         (
             format!("{scheme}://[::ffff:10.244.0.1]:{TEST_GRPC_PORT}"),
             "syntax",
@@ -256,6 +251,24 @@ async fn arm0_grpc_zone(pool: PgPool) {
         .await
         .unwrap();
     assert_outcome(&snap, MhRegistrationOutcome::Ok);
+
+    // Any canonical https IP endpoint is accepted, whatever address or port it
+    // names: an address list is no longer the bound.
+    for (i, grpc) in [
+        format!("{scheme}://10.9.0.1:{TEST_GRPC_PORT}"),
+        format!("{scheme}://10.244.0.1:{}", TEST_GRPC_PORT + 1),
+    ]
+    .iter()
+    .enumerate()
+    {
+        svc.register_mh(req(
+            &format!("mh-ok-{i}"),
+            &test_wt_endpoint(&format!("ok{i}")),
+            grpc,
+        ))
+        .await
+        .expect("a canonical https gRPC endpoint is accepted whatever its address");
+    }
 }
 
 // ---------------------------------------------------------------------------

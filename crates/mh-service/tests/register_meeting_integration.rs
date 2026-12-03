@@ -104,7 +104,7 @@ async fn register_meeting_happy_path_over_grpc_transport() {
             &token,
             "meeting-register-1",
             "mc-register-1",
-            "http://mc-register-1:50052",
+            "https://mc-register-1:50052",
         ))
         .await
         .expect("RegisterMeeting happy path must succeed over real gRPC transport");
@@ -126,7 +126,7 @@ async fn register_meeting_happy_path_over_grpc_transport() {
             .get_mc_endpoint("meeting-register-1")
             .await
             .as_deref(),
-        Some("http://mc-register-1:50052"),
+        Some("https://mc-register-1:50052"),
         "SessionManager stored the wrong mc_grpc_endpoint"
     );
 }
@@ -146,7 +146,7 @@ async fn register_meeting_empty_meeting_id_returns_invalid_argument_over_grpc() 
             &token,
             /* empty meeting_id */ "",
             "mc-register-1",
-            "http://mc-register-1:50052",
+            "https://mc-register-1:50052",
         ))
         .await
         .expect_err("empty meeting_id must produce an InvalidArgument status");

@@ -3047,12 +3047,12 @@ mod tests {
             HandlerEndpoint {
                 id: HandlerId::new("mh-0"),
                 webtransport_url: "https://mh-0.test:4434".to_string(),
-                grpc_endpoint: "http://mh-0.test:50053".to_string(),
+                grpc_endpoint: "https://mh-0.test:50053".to_string(),
             },
             HandlerEndpoint {
                 id: HandlerId::new("mh-1"),
                 webtransport_url: "https://mh-1.test:4434".to_string(),
-                grpc_endpoint: "http://mh-1.test:50053".to_string(),
+                grpc_endpoint: "https://mh-1.test:50053".to_string(),
             },
         ])
         .unwrap();

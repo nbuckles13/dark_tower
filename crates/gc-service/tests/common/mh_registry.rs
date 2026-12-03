@@ -33,7 +33,7 @@ pub async fn seed(pool: &PgPool, id: &str, region: &str, status: &str, age_ms: i
         id,
         region,
         &format!("https://{id}:443"),
-        &format!("grpc://{id}:50051"),
+        &format!("https://{id}:50051"),
         status,
         age_ms,
     )

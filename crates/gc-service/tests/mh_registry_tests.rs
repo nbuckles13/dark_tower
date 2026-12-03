@@ -32,7 +32,7 @@ async fn test_mh_registration_creates_handler(pool: PgPool) {
             handler_id: "test-mh-001",
             region: "us-east-1",
             webtransport_endpoint: "https://mh:443",
-            grpc_endpoint: "grpc://mh:50051",
+            grpc_endpoint: "https://mh:50051",
             max_streams: 1000,
         },
         shipped_bound(),
@@ -48,7 +48,7 @@ async fn test_mh_registration_creates_handler(pool: PgPool) {
     assert_eq!(handler.handler_id, "test-mh-001");
     assert_eq!(handler.region, "us-east-1");
     assert_eq!(handler.webtransport_endpoint, "https://mh:443");
-    assert_eq!(handler.grpc_endpoint, "grpc://mh:50051");
+    assert_eq!(handler.grpc_endpoint, "https://mh:50051");
     assert_eq!(handler.max_streams, 1000);
     assert_eq!(handler.current_streams, 0);
     assert_eq!(handler.health_status, HealthStatus::Pending);
@@ -73,7 +73,7 @@ async fn test_mh_reregistration_updates_handler(pool: PgPool) {
         &reg(
             "us-east-1",
             "https://mh-old:443",
-            "grpc://mh-old:50051",
+            "https://mh-old:50051",
             500,
         ),
         shipped_bound(),
@@ -101,7 +101,7 @@ async fn test_mh_reregistration_updates_handler(pool: PgPool) {
         &reg(
             "us-west-2",
             "https://mh-new:443",
-            "grpc://mh-new:50051",
+            "https://mh-new:50051",
             1000,
         ),
         shipped_bound(),
@@ -121,7 +121,7 @@ async fn test_mh_reregistration_updates_handler(pool: PgPool) {
         .expect("Handler should exist");
     assert_eq!(handler.region, "us-east-1");
     assert_eq!(handler.webtransport_endpoint, "https://mh-old:443");
-    assert_eq!(handler.grpc_endpoint, "grpc://mh-old:50051");
+    assert_eq!(handler.grpc_endpoint, "https://mh-old:50051");
     assert_eq!(handler.max_streams, 500);
     assert_eq!(handler.health_status, HealthStatus::Healthy);
 
@@ -131,7 +131,7 @@ async fn test_mh_reregistration_updates_handler(pool: PgPool) {
         &reg(
             "us-west-2",
             "https://mh-old:443",
-            "grpc://mh-old:50051",
+            "https://mh-old:50051",
             1000,
         ),
         shipped_bound(),
@@ -159,7 +159,7 @@ async fn test_load_report_updates_metrics(pool: PgPool) {
             handler_id: "test-mh-003",
             region: "us-east-1",
             webtransport_endpoint: "https://mh:443",
-            grpc_endpoint: "grpc://mh:50051",
+            grpc_endpoint: "https://mh:50051",
             max_streams: 1000,
         },
         shipped_bound(),
@@ -436,7 +436,7 @@ async fn test_get_candidate_mhs(pool: PgPool) {
                 handler_id: &format!("candidate-mh-{}", i),
                 region: "us-east-1",
                 webtransport_endpoint: &format!("https://mh{}:443", i),
-                grpc_endpoint: &format!("grpc://mh{}:50051", i),
+                grpc_endpoint: &format!("https://mh{}:50051", i),
                 max_streams: 100,
             },
             shipped_bound(),
@@ -628,7 +628,7 @@ async fn test_load_report_with_degraded_health_status(pool: PgPool) {
             handler_id: "degraded-mh",
             region: "us-east-1",
             webtransport_endpoint: "https://mh:443",
-            grpc_endpoint: "grpc://mh:50051",
+            grpc_endpoint: "https://mh:50051",
             max_streams: 1000,
         },
         shipped_bound(),
@@ -691,7 +691,7 @@ async fn test_get_candidate_mhs_all_at_max_capacity(pool: PgPool) {
                 handler_id: &format!("full-mh-{}", i),
                 region: "us-east-1",
                 webtransport_endpoint: &format!("https://mh{}:443", i),
-                grpc_endpoint: &format!("grpc://mh{}:50051", i),
+                grpc_endpoint: &format!("https://mh{}:50051", i),
                 max_streams: 100, // max_streams = 100
             },
             shipped_bound(),

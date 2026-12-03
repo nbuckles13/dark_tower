@@ -1,19 +1,19 @@
 //! The ONE home of the RegisterMH endpoint allowlist values GC's tests run
 //! with (ADR-0039 §7, arm 0).
 //!
-//! The shipped base (`infra/services/gc-service/config.env`) carries the four
+//! The shipped base (`infra/services/gc-service/config.env`) carries the two
 //! topology keys EMPTY (every deploy path renders them; GC refuses to start on
 //! an empty one), so there are no shipped values for tests to reuse. These
 //! are the test values, used by the server harness and every integration test
-//! that drives `MhService::register_mh`. `GC_MH_GRPC_ALLOWED_SCHEMES` IS a
-//! shipped policy value, so it is read from config.env, not retyped.
+//! that drives `MhService::register_mh`.
 //!
 //! Zones:
 //! - client-facing: host `127.0.0.1` (exact) or any name under `.mh.test`,
 //!   ports [`TEST_WT_PORTS`];
-//! - internal: the shipped scheme, hosts in [`TEST_GRPC_CIDR`], port
-//!   [`TEST_GRPC_PORT`].
+//! - internal: no list (ADR-0041) — any canonical `https` endpoint. The test
+//!   endpoints are `https://10.244.a.b:`[`TEST_GRPC_PORT`].
 
+#[cfg(test)]
 use crate::reference_config::{parse_env_file, GC_CONFIG_ENV};
 use gc_service::config::{mh_endpoint_allowlist_from_vars, MH_ENDPOINT_ALLOWLIST_KEYS};
 use gc_service::mh_endpoint_policy::MhEndpointAllowlist;
@@ -25,43 +25,17 @@ pub const TEST_WT_EXACT_HOST: &str = "127.0.0.1";
 pub const TEST_WT_SUFFIX: &str = ".mh.test";
 /// Client-facing ports.
 pub const TEST_WT_PORTS: [u16; 2] = [4440, 4441];
-/// Internal CIDR.
-pub const TEST_GRPC_CIDR: &str = "10.244.0.0/16";
-/// Internal port.
+/// The port the test internal endpoints use (not a policy value: the internal
+/// zone has no port list).
 pub const TEST_GRPC_PORT: u16 = 50053;
 
-/// The shipped `GC_MH_GRPC_ALLOWED_SCHEMES` (config.env).
-///
-/// # Panics
-///
-/// If config.env lacks the key or carries it empty.
-#[must_use]
-pub fn shipped_grpc_schemes() -> String {
-    let all = parse_env_file(GC_CONFIG_ENV);
-    let v = all
-        .get("GC_MH_GRPC_ALLOWED_SCHEMES")
-        .unwrap_or_else(|| {
-            panic!("infra/services/gc-service/config.env is missing GC_MH_GRPC_ALLOWED_SCHEMES")
-        })
-        .clone();
-    assert!(
-        !v.trim().is_empty(),
-        "config.env GC_MH_GRPC_ALLOWED_SCHEMES is empty"
-    );
-    v
-}
-
-/// The first shipped gRPC scheme (what a test endpoint uses).
+/// The internal scheme (TLS only).
 #[must_use]
 pub fn test_grpc_scheme() -> String {
-    shipped_grpc_schemes()
-        .split(',')
-        .next()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
+    gc_service::mh_endpoint_policy::GRPC_SCHEME.to_string()
 }
 
-/// The five allowlist keys with the test values.
+/// The allowlist keys with the test values.
 #[must_use]
 pub fn test_mh_endpoint_allowlist_vars() -> HashMap<String, String> {
     let ports = |p: &[u16]| p.iter().map(u16::to_string).collect::<Vec<_>>().join(",");
@@ -71,18 +45,6 @@ pub fn test_mh_endpoint_allowlist_vars() -> HashMap<String, String> {
             format!("{TEST_WT_EXACT_HOST},{TEST_WT_SUFFIX}"),
         ),
         ("GC_MH_WT_ALLOWED_PORTS".to_string(), ports(&TEST_WT_PORTS)),
-        (
-            "GC_MH_GRPC_ALLOWED_SCHEMES".to_string(),
-            shipped_grpc_schemes(),
-        ),
-        (
-            "GC_MH_GRPC_ALLOWED_CIDRS".to_string(),
-            TEST_GRPC_CIDR.to_string(),
-        ),
-        (
-            "GC_MH_GRPC_ALLOWED_PORTS".to_string(),
-            TEST_GRPC_PORT.to_string(),
-        ),
     ]);
     debug_assert!(MH_ENDPOINT_ALLOWLIST_KEYS
         .iter()
@@ -91,7 +53,7 @@ pub fn test_mh_endpoint_allowlist_vars() -> HashMap<String, String> {
 }
 
 /// Fill every REQUIRED GC config key a test has NOT set itself: the shipped
-/// config.env value for each key, except the four topology allowlist keys
+/// config.env value for each key, except the two topology allowlist keys
 /// (empty in config.env, rendered per deploy), which take the test allowlist.
 /// The one call for building a `Config::from_vars` map in tests: a test sets
 /// what it is ABOUT, then calls this, so its own values are never
@@ -141,7 +103,7 @@ mod tests {
         );
     }
 
-    /// The shipped base is fail-closed: its four topology keys are EMPTY, so
+    /// The shipped base is fail-closed: its two topology keys are EMPTY, so
     /// GC refuses to start until a deploy render supplies them.
     #[test]
     fn shipped_base_topology_keys_are_empty_and_rejected() {
@@ -150,14 +112,10 @@ mod tests {
             let v = all
                 .get(key)
                 .unwrap_or_else(|| panic!("config.env is missing REQUIRED key {key}"));
-            if key == "GC_MH_GRPC_ALLOWED_SCHEMES" {
-                assert!(!v.is_empty(), "{key} is a shipped policy value");
-            } else {
-                assert!(
-                    v.is_empty(),
-                    "{key} must be EMPTY in the base (rendered per environment)"
-                );
-            }
+            assert!(
+                v.is_empty(),
+                "{key} must be EMPTY in the base (rendered per environment)"
+            );
         }
         let shipped: HashMap<String, String> = MH_ENDPOINT_ALLOWLIST_KEYS
             .iter()

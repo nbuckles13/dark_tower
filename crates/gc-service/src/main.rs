@@ -204,8 +204,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Token manager started successfully");
 
     // Create MC client for GC->MC communication
+    // MC endpoints are registered pod IPs: each must prove to be an MC before GC
+    // sends it anything (ADR-0041 §2).
+    let mc_connector = trust.grpc_connector(&common::tls::VerifyName::Service(
+        config.mc_grpc_tls_name.clone(),
+    ))?;
     let mc_client: Arc<dyn services::McClientTrait> =
-        Arc::new(services::McClient::new(token_rx.clone()));
+        Arc::new(services::McClient::new(token_rx.clone(), mc_connector));
 
     // Build telemetry proxy state (per-user rate limiter + collector forwarder)
     // before `config` is moved into AppState.

@@ -270,8 +270,9 @@ from the service account token (§3) into the issued token, are both additive to
   server (§3).
 - ADR-0039 §7's internal MH endpoint allowlists (`GC_MH_GRPC_ALLOWED_SCHEMES`, `_CIDRS`,
   `_PORTS`) are deleted. The scheme is no longer a choice (§4: registered internal endpoints
-  are TLS-only), and the certificate check replaces the address lists as the bound on bearer
-  harvest: an MC sends nothing to an address that does not present the `mh-service`
+  are TLS-only; the host must still be an IP literal, so a registrant cannot steer MC's dials
+  through a resolver), and the certificate check replaces the address lists as the bound on
+  bearer harvest: an MC sends nothing to an address that does not present the `mh-service`
   certificate. What the lists additionally stopped — a compromised MH causing MCs to attempt
   TLS handshakes to arbitrary addresses, which fail and carry no data — is accepted, in
   exchange for not maintaining per-zone pod-subnet config in every region.
@@ -291,14 +292,14 @@ listener's probes and Prometheus scrape config, manifests, tests, runbooks and T
 | 2b | Plaintext guard with the shrinking list (§7) | ✅ Done | `dt-guard plaintext-links`, `scripts/guards/simple/plaintext-links.yaml`. It sees explicit plaintext settings only; an implicit default (a scrape job or probe with no `scheme`) is caught when its listener flips |
 | 3 | AC listener (8082) on TLS: JWKS and token clients in GC/MC/MH; AC probes and scrape; AC TLS metrics, alerts, dashboard and runbook; Vite proxy, Playwright harness, env-tests, `deploy.sh` and `layer7.sh` verify the AC service at its forwarded address; `iterate.sh` host-run loads its service's certificate and the bundle | ✅ Done | Closes threats 1–2 for AC. Host-side rule in one place per language: `infra/kind/scripts/lib/internal-tls.sh`, `crates/env-tests/src/cluster.rs`, `packages/web-app/vite/internalTls.ts`. GC, MC and MH load the CA bundle here but record no TLS metrics yet: each service's TLS metrics land with its own listener (rows 4–6) |
 | 4 | GC listeners (HTTP 8080, gRPC 50051) on TLS: MC/MH → GC gRPC clients; GC probes and scrape; GC TLS metrics, alerts, dashboard and runbook; Vite proxy, Playwright harness, env-tests, `deploy.sh` and `layer7.sh` verify the GC service | ✅ Done | GC → MC stays plaintext until row 5. Also here: `INTERNAL_TLS_RELOAD_INTERVAL_SECONDS` is a required config key in all four services (it was a constant) |
-| 5 | MC and MH gRPC listeners (50052, 50053) on TLS: GC → MC, MC → MH and MH → MC dials with the expected service name; TLS-only registered endpoints; delete GC's internal MH endpoint allowlists (`GC_MH_GRPC_ALLOWED_*`: config, policy, tests, slot-model guard) and mark ADR-0039 §7 amended | ❌ Pending | S6 encryption half |
+| 5 | MC and MH gRPC listeners (50052, 50053) on TLS: GC → MC, MC → MH and MH → MC dials verify the expected service class at a pod IP (`MC_GRPC_TLS_NAME`, `MH_GRPC_TLS_NAME`); registered gRPC endpoints are `https` only; GC's internal MH endpoint allowlists (`GC_MH_GRPC_ALLOWED_*`) deleted and ADR-0039 §7 amended; MC and MH TLS metrics, alerts, dashboards and runbooks; S6 and RegisterMC TODO entries updated | ✅ Done | S6: encryption and class authentication closed; instance identity stays deferred. The env-tests reach MH gRPC with their own verifying connector (`cluster::connect_internal_grpc`) |
 | 6 | MC and MH health/metrics listeners (8081, 8083) on TLS; probes; scrape | ❌ Pending | |
 | 7 | One token per recipient (§3) in GC, MC, MH; AC refuses a service token with more than one `service.write.*` scope | ❌ Pending | |
 | 8 | Service account authentication (§3): per-service ServiceAccounts; AC assertion path, TokenReview RBAC and API-server egress; client record subject; projected token mounts; GC/MC/MH token managers; delete their client secrets and seeded hashes; `iterate.sh` host-run uses `kubectl create token` | ❌ Pending | after row 3 |
 | 9 | Postgres: server TLS and key permissions; clients on `verify-full`; db-migrate image with a TLS backend; reload sidecar | ❌ Pending | |
 | 10 | Redis | ❌ Pending | |
 | 11 | OTLP, Prometheus/Grafana/Loki/Promtail, node-exporter, kube-state-metrics | ❌ Pending | |
-| 12 | Delete the guard's list mechanism; mark ADR-0003/0012 amendments in place; update the S6 and RegisterMC TODO entries to what is and is not closed | ❌ Pending | |
+| 12 | Delete the guard's list mechanism; mark ADR-0003/0012 amendments in place | ❌ Pending | |
 
 ## Alternatives Considered
 

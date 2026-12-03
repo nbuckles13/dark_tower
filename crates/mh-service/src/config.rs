@@ -1710,7 +1710,8 @@ pub struct Config {
     pub tls_key_path: String,
 
     /// Advertised gRPC address for GC registration.
-    /// This is the address GC uses to reach this MH pod (e.g., `grpc://10.244.0.5:50053`).
+    /// This is the address GC uses to reach this MH pod (e.g., `https://10.244.0.5:50053`;
+    /// TLS only, ADR-0041).
     /// Required environment variable: `MH_GRPC_ADVERTISE_ADDRESS`.
     pub grpc_advertise_address: String,
 
@@ -1727,6 +1728,20 @@ pub struct Config {
     /// (ADR-0041): the mounted `internal-ca-bundle` `ConfigMap`'s `ca-bundle.pem`.
     /// REQUIRED.
     pub internal_ca_bundle_path: String,
+
+    /// The server certificate MH presents on its gRPC listener (ADR-0041):
+    /// the mounted `mh-service-internal-tls` Secret's `tls.crt`. REQUIRED —
+    /// there is no plaintext listener. (Not the WebTransport certificate,
+    /// which browsers pin: that is `tls_cert_path`.)
+    pub internal_tls_cert_path: String,
+
+    /// Its private key (`tls.key`). REQUIRED.
+    pub internal_tls_key_path: String,
+
+    /// The DNS name every MC gRPC endpoint MH dials must present a certificate
+    /// for (ADR-0041 §2). MC endpoints arrive in `RegisterMeeting`; the name is
+    /// what makes an endpoint an MC. REQUIRED.
+    pub mc_grpc_tls_name: String,
 
     /// How often the mounted internal TLS files are checked for a renewal
     /// (ADR-0041 §2). REQUIRED.
@@ -1886,6 +1901,9 @@ impl fmt::Debug for Config {
             )
             .field("ac_jwks_url", &self.ac_jwks_url)
             .field("internal_ca_bundle_path", &self.internal_ca_bundle_path)
+            .field("internal_tls_cert_path", &self.internal_tls_cert_path)
+            .field("internal_tls_key_path", &self.internal_tls_key_path)
+            .field("mc_grpc_tls_name", &self.mc_grpc_tls_name)
             .field(
                 "internal_tls_reload_interval",
                 &self.internal_tls_reload_interval,
@@ -2255,6 +2273,7 @@ impl Config {
             ("AC_ENDPOINT", &self.ac_endpoint),
             ("AC_JWKS_URL", &self.ac_jwks_url),
             ("GC_GRPC_URL", &self.gc_grpc_url),
+            ("MH_GRPC_ADVERTISE_ADDRESS", &self.grpc_advertise_address),
         ] {
             common::tls::require_https(key, url).map_err(ConfigError::PlaintextInternalUrl)?;
         }
@@ -2362,6 +2381,24 @@ impl Config {
         let internal_ca_bundle_path = vars
             .get("INTERNAL_CA_BUNDLE_PATH")
             .ok_or_else(|| ConfigError::MissingEnvVar("INTERNAL_CA_BUNDLE_PATH".to_string()))?
+            .clone();
+
+        // REQUIRED (ADR-0041 §4): the gRPC listener serves TLS or the process
+        // does not start. The files are read, and must be usable, at startup.
+        let internal_tls_cert_path = vars
+            .get("INTERNAL_TLS_CERT_PATH")
+            .ok_or_else(|| ConfigError::MissingEnvVar("INTERNAL_TLS_CERT_PATH".to_string()))?
+            .clone();
+        let internal_tls_key_path = vars
+            .get("INTERNAL_TLS_KEY_PATH")
+            .ok_or_else(|| ConfigError::MissingEnvVar("INTERNAL_TLS_KEY_PATH".to_string()))?
+            .clone();
+
+        // REQUIRED (ADR-0041 §2): the service a dialled pod-IP endpoint must
+        // prove to be. Never derived from the endpoint itself.
+        let mc_grpc_tls_name = vars
+            .get("MC_GRPC_TLS_NAME")
+            .ok_or_else(|| ConfigError::MissingEnvVar("MC_GRPC_TLS_NAME".to_string()))?
             .clone();
 
         // REQUIRED (ADR-0041 §2): how often the mounted TLS files are checked
@@ -2927,6 +2964,9 @@ impl Config {
             webtransport_advertise_address,
             ac_jwks_url,
             internal_ca_bundle_path,
+            internal_tls_cert_path,
+            internal_tls_key_path,
+            mc_grpc_tls_name,
             internal_tls_reload_interval,
             media_dial_clock_skew_seconds,
             max_pending_connections_per_participant,
@@ -3002,10 +3042,19 @@ mod tests {
             "GC_GRPC_URL".to_string(),
             "https://gc-service.dark-tower:50051".to_string(),
         );
+        vars.insert(
+            "MH_GRPC_ADVERTISE_ADDRESS".to_string(),
+            "https://10.0.0.5:5005".to_string(),
+        );
         let config = Config::from_vars(&vars).expect("config");
         config.require_tls_internal_urls().expect("https passes");
 
-        for key in ["AC_ENDPOINT", "AC_JWKS_URL", "GC_GRPC_URL"] {
+        for key in [
+            "AC_ENDPOINT",
+            "AC_JWKS_URL",
+            "GC_GRPC_URL",
+            "MH_GRPC_ADVERTISE_ADDRESS",
+        ] {
             let mut vars = vars.clone();
             vars.insert(
                 key.to_string(),
@@ -3041,7 +3090,7 @@ mod tests {
             ("MH_TLS_KEY_PATH".to_string(), "/dev/null".to_string()),
             (
                 "MH_GRPC_ADVERTISE_ADDRESS".to_string(),
-                "grpc://localhost:50053".to_string(),
+                "https://localhost:50053".to_string(),
             ),
             (
                 "MH_WEBTRANSPORT_ADVERTISE_ADDRESS".to_string(),
@@ -3054,6 +3103,18 @@ mod tests {
             (
                 "INTERNAL_CA_BUNDLE_PATH".to_string(),
                 "/etc/internal-ca/ca-bundle.pem".to_string(),
+            ),
+            (
+                "INTERNAL_TLS_CERT_PATH".to_string(),
+                "/etc/internal-tls/tls.crt".to_string(),
+            ),
+            (
+                "INTERNAL_TLS_KEY_PATH".to_string(),
+                "/etc/internal-tls/tls.key".to_string(),
+            ),
+            (
+                "MC_GRPC_TLS_NAME".to_string(),
+                "mc-service.dark-tower.svc.cluster.local".to_string(),
             ),
             (
                 "INTERNAL_TLS_RELOAD_INTERVAL_SECONDS".to_string(),
@@ -3859,7 +3920,7 @@ mod tests {
             config.client_secret.expose_secret(),
             "media-handler-secret-dev-003"
         );
-        assert_eq!(config.grpc_advertise_address, "grpc://localhost:50053");
+        assert_eq!(config.grpc_advertise_address, "https://localhost:50053");
         assert_eq!(
             config.webtransport_advertise_address,
             "https://localhost:4434"

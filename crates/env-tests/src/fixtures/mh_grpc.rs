@@ -35,9 +35,10 @@
 //! created on a short-lived runtime thread.
 //!
 //! kubectl port-forward reaches the pod through the API server and kubelet, so it
-//! BYPASSES the MH NetworkPolicy (which admits only MC to 50053) — dev-only, and a
-//! separate fact from the channel being PLAINTEXT h2c (docs/TODO.md, §Media Path
-//! Obligations). It is bound to 127.0.0.1 only.
+//! BYPASSES the MH NetworkPolicy (which admits only MC to 50053) — dev-only. The
+//! channel itself is TLS (ADR-0041): the forward is dialled at 127.0.0.1 and MH's
+//! certificate is verified for the MH service
+//! (`cluster::connect_internal_grpc`). It is bound to 127.0.0.1 only.
 //!
 //! Hoisted from `tests/29_mh_meeting_teardown.rs` at story 2 task 10, when
 //! `tests/26_mh_quic.rs` (server-mute S4, edge churn) became its second
@@ -83,7 +84,7 @@ use proto_gen::dark_tower::internal::v1::{
     EndMeetingRequest, GetMeetingRegistrationRequest, RegisterMeetingRequest, ReleaseCause,
 };
 use tonic::metadata::MetadataValue;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 use tonic::Request;
 
 /// Where MC's own AC client credentials are deployed. The test READS them from
@@ -447,7 +448,7 @@ pub async fn handlers_for(pods: Vec<LivePod>) -> Vec<Handler> {
             took.as_millis()
         );
         handlers.push(Handler {
-            grpc_url: format!("http://127.0.0.1:{port}"),
+            grpc_url: format!("https://127.0.0.1:{port}"),
             name: pod.name,
             pod_ip: pod.ip,
             forward: Arc::new(forward),
@@ -488,21 +489,22 @@ pub async fn connect(handler: &Handler) -> MediaHandlerServiceClient<Channel> {
 /// # Errors
 /// PRECONDITION: the gRPC handshake through the forward failed.
 pub async fn try_connect(handler: &Handler) -> Result<MediaHandlerServiceClient<Channel>, String> {
-    let channel = Endpoint::from_shared(handler.grpc_url.clone())
-        .expect("the forward URL parses")
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .connect()
-        .await
-        .map_err(|e| {
-            format!(
-                "PRECONDITION: cannot connect to pod {}'s gRPC through this test's forward at {} \
+    let channel = crate::cluster::connect_internal_grpc(
+        &handler.grpc_url,
+        crate::cluster::MH_TLS_NAME,
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    )
+    .await
+    .map_err(|e| {
+        format!(
+            "PRECONDITION: cannot connect to pod {}'s gRPC through this test's forward at {} \
                  ({e}). The forward accepted TCP, which only proves kubectl is listening; the \
                  handshake is the real readiness check. A forward dies with its pod: an MH \
                  restart during the suite lands here",
-                handler.name, handler.grpc_url
-            )
-        })?;
+            handler.name, handler.grpc_url
+        )
+    })?;
     Ok(MediaHandlerServiceClient::new(channel))
 }
 
@@ -580,7 +582,7 @@ pub async fn try_holding(
 /// fails and is counted `mh_mc_heartbeats_total{outcome="error"}` (or
 /// `timeout`), and MH takes NO action on it — MH never ends a meeting because
 /// MC is unreachable. So a probe stays held until its own `EndMeeting`.
-pub const NEVER_DIALLED_MC_ENDPOINT: &str = "http://env-test-mc.invalid:50052";
+pub const NEVER_DIALLED_MC_ENDPOINT: &str = "https://env-test-mc.invalid:50052";
 
 /// The `heartbeat_interval_ms` a PROBE registration carries (story 4 MH-2: 0
 /// is a record reject). Probes name [`NEVER_DIALLED_MC_ENDPOINT`], so nothing
@@ -722,13 +724,13 @@ impl Drop for ReleaseOnDrop {
             runtime.block_on(async move {
                 for o in owned {
                     let result = async {
-                        let channel = Endpoint::from_shared(o.grpc_url.clone())
-                            .map_err(|e| e.to_string())?
-                            .connect_timeout(Duration::from_secs(5))
-                            .timeout(Duration::from_secs(10))
-                            .connect()
-                            .await
-                            .map_err(|e| e.to_string())?;
+                        let channel = crate::cluster::connect_internal_grpc(
+                            &o.grpc_url,
+                            crate::cluster::MH_TLS_NAME,
+                            Duration::from_secs(5),
+                            Duration::from_secs(10),
+                        )
+                        .await?;
                         MediaHandlerServiceClient::new(channel)
                             .end_meeting(authed(
                                 &token,

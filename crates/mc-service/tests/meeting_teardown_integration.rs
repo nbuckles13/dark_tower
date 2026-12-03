@@ -49,10 +49,12 @@ async fn stack_with_timers(
     let rig = AcceptLoopRig::start_with_media_config(
         Arc::clone(&stack.controller_handle),
         Arc::clone(&stack.jwt_validator),
-        Arc::new(MhClient::new(mc_test_utils::test_token_receiver()))
-            as Arc<dyn MhRegistrationClient>,
+        Arc::new(MhClient::new(
+            mc_test_utils::test_token_receiver(),
+            mc_test_utils::mock_mh::mh_tls().grpc_connector(),
+        )) as Arc<dyn MhRegistrationClient>,
         "mc-test".to_string(),
-        "http://mc-test:50052".to_string(),
+        "https://mc-test:50052".to_string(),
         32,
         client_media_config(),
     )

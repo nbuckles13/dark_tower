@@ -250,15 +250,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config
         .require_tls_internal_urls()
         .map_err(|e| McError::Config(e.to_string()))?;
+    let on_tls_event: common::tls::TlsEventCallback =
+        Arc::new(mc_service::observability::metrics::record_tls_event);
     let trust = common::tls::TrustBundle::load(
         &config.internal_ca_bundle_path,
         config.internal_tls_reload_interval,
-        None,
+        Some(Arc::clone(&on_tls_event)),
     )
     .map_err(|e| {
         error!(error = %e, "Failed to load the internal CA bundle");
         McError::Config(format!("internal CA bundle: {e}"))
     })?;
+    // MH endpoints are pod IPs: each must prove to be an MH (ADR-0041 §2). Built
+    // HERE, before anything is served or registered, so a bad MH_GRPC_TLS_NAME
+    // stops startup instead of killing an MC that GC already knows about.
+    let mh_connector = trust
+        .grpc_connector(&common::tls::VerifyName::Service(
+            config.mh_grpc_tls_name.clone(),
+        ))
+        .map_err(|e| McError::Config(format!("MH_GRPC_TLS_NAME: {e}")))?;
 
     let token_config = TokenManagerConfig::new_secure(
         config.ac_endpoint.clone(),
@@ -505,6 +515,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mc_auth_layer =
         McAuthLayer::new(Arc::clone(&jwks_client), config.clock_skew_seconds as i64);
 
+    // ADR-0041: the gRPC listener serves TLS with this service's class
+    // certificate, re-read from its mounted files on renewal. There is no
+    // plaintext listener; missing or unusable certificate files stop startup.
+    let identity = common::tls::ServerIdentity::load(
+        &config.internal_tls_cert_path,
+        &config.internal_tls_key_path,
+        config.internal_tls_reload_interval,
+        Some(Arc::clone(&on_tls_event)),
+    )
+    .map_err(|e| {
+        error!(error = %e, "Failed to load the internal TLS certificate");
+        McError::Config(format!("internal TLS certificate: {e}"))
+    })?;
+    let grpc_listener = common::tls::TlsListener::bind(
+        grpc_addr,
+        identity
+            .server_config(common::tls::ALPN_H2)
+            .map_err(|e| McError::Config(format!("internal TLS: {e}")))?,
+        Some(Arc::clone(&on_tls_event)),
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, addr = %grpc_addr, "Failed to bind the gRPC listener");
+        McError::Config(format!("gRPC listener {grpc_addr}: {e}"))
+    })?;
+
     let grpc_shutdown_token = shutdown_token.child_token();
     let grpc_server = tonic::transport::Server::builder()
         // R-56: `TraceLayer::new_for_grpc()` creates the per-request tracing span
@@ -527,7 +563,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .layer(mc_service::grpc::server_layers(mc_auth_layer))
         .add_service(MeetingControllerServiceServer::new(mc_assignment_service))
         .add_service(MediaCoordinationServiceServer::new(media_coord_service))
-        .serve_with_shutdown(grpc_addr, async move {
+        .serve_with_incoming_shutdown(grpc_listener.into_incoming(), async move {
             grpc_shutdown_token.cancelled().await;
             info!("gRPC server shutting down");
         });
@@ -596,7 +632,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Meeting Controller Phase 6c: GC integration complete");
 
     // Create MH registration client for async RegisterMeeting RPCs (R-12)
-    let mh_client: Arc<dyn MhRegistrationClient> = Arc::new(MhClient::new(token_rx.clone()));
+    let mh_client: Arc<dyn MhRegistrationClient> =
+        Arc::new(MhClient::new(token_rx.clone(), mh_connector));
 
     // Start WebTransport server (R-5: HTTP/3 over QUIC with TLS 1.3 on port 4433)
     let wt_server = WebTransportServer::new(

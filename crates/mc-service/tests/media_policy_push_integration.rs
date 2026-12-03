@@ -59,14 +59,17 @@ async fn push_with(
 ) -> Result<(), McError> {
     let endpoint = stub.endpoint();
     let assignment = two_party_assignment();
-    let client = MhClient::new(test_token_receiver());
+    let client = MhClient::new(
+        test_token_receiver(),
+        mc_test_utils::mock_mh::mh_tls().grpc_connector(),
+    );
     client
         .register_meeting(&MeetingProgramming {
             mh_grpc_endpoint: &endpoint,
             expected_handler_id: TEST_HANDLER_ID,
             meeting_id,
             mc_id: "mc-test",
-            mc_grpc_endpoint: "http://mc-test:50052",
+            mc_grpc_endpoint: "https://mc-test:50052",
             assignment: &assignment,
             policy_generation: NonZeroU64::new(generation).unwrap(),
             heartbeat_interval_ms: 2_000,
@@ -441,20 +444,23 @@ async fn an_empty_snapshot_at_a_non_zero_generation_confirms_match() {
         .await;
     let empty = mc_service::media_routing::HandlerAssignment::default();
     let snap = MetricAssertion::snapshot();
-    let result = MhClient::new(test_token_receiver())
-        .register_meeting(&MeetingProgramming {
-            mh_grpc_endpoint: &stub.endpoint(),
-            expected_handler_id: TEST_HANDLER_ID,
-            meeting_id: "meeting-empty",
-            mc_id: "mc-test",
-            mc_grpc_endpoint: "http://mc:50052",
-            assignment: &empty,
-            policy_generation: NonZeroU64::new(3).unwrap(),
-            heartbeat_interval_ms: 2_000,
-            media_dial_public_key: [0x5a; 32],
-            restart_floor_adoptable: false,
-        })
-        .await;
+    let result = MhClient::new(
+        test_token_receiver(),
+        mc_test_utils::mock_mh::mh_tls().grpc_connector(),
+    )
+    .register_meeting(&MeetingProgramming {
+        mh_grpc_endpoint: &stub.endpoint(),
+        expected_handler_id: TEST_HANDLER_ID,
+        meeting_id: "meeting-empty",
+        mc_id: "mc-test",
+        mc_grpc_endpoint: "https://mc:50052",
+        assignment: &empty,
+        policy_generation: NonZeroU64::new(3).unwrap(),
+        heartbeat_interval_ms: 2_000,
+        media_dial_public_key: [0x5a; 32],
+        restart_floor_adoptable: false,
+    })
+    .await;
     assert!(
         result.is_ok(),
         "an empty snapshot must confirm, got {result:?}"

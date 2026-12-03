@@ -37,7 +37,7 @@ use proto_gen::dark_tower::signaling::v1::TransportMode;
 pub const TEST_MC_ID: &str = "mc-1";
 
 /// The MC gRPC endpoint every fixture registration claims.
-pub const TEST_MC_ENDPOINT: &str = "http://mc:50052";
+pub const TEST_MC_ENDPOINT: &str = "https://mc:50052";
 
 /// The heartbeat interval every fixture registration carries (story 4 MH-2:
 /// 0 is a record reject). A realistic value — the deployed N/3 at MC's default

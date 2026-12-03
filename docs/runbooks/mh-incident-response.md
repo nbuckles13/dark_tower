@@ -1117,10 +1117,10 @@ The endpoint MH holds is on the decline log line. Read it.
 > reaching the same benign conclusion.)
 
 **Expect this to be near-zero.** MH's `RegisterMeeting` already validates
-`mc_grpc_endpoint` at push time — non-empty, length-bounded, scheme in
-`{http://, https://, grpc://}` — so the obvious defects are rejected loudly and
+`mc_grpc_endpoint` at push time — non-empty, length-bounded, scheme `https://`
+(ADR-0041: TLS only) — so the obvious defects are rejected loudly and
 attributably at registration and never reach a connection. What squeezes through is
-narrow: a string that passes those checks and still will not parse (`"http://"`
+narrow: a string that passes those checks and still will not parse (`"https://"`
 *exactly*, or an embedded space), plus a `None` race. **If this fires, the endpoint in
 the log is almost certainly malformed in a way MH's own registration validation was too
 weak to catch** — do not spend the night hunting a plausible misconfiguration the
@@ -1890,9 +1890,9 @@ contract authorizes on **caller class alone**: the MC service credential, meanin
 `mc_id` is caller-supplied, and any validation-passing registration rebinds the meeting's owner and
 replaces its muted set. So a holder of the MC service credential can set or clear a mute. That
 set includes every MC instance in the fleet (one shared credential), a buggy or failed-over MC, and
-anyone else holding it. **It is not bounded to MC pods**, because the MC→MH channel is plaintext and the
-bearer crosses the pod network in cleartext (`docs/TODO.md` §Media Path Obligations, "The MC→MH
-control channel that now carries a ROUTING AUTHORITY is plaintext"). The open authorization gap is
+anyone else holding it. The MC→MH channel is TLS (ADR-0041), so the bearer no longer crosses the pod
+network in cleartext; what remains is that the token is a bearer shared by the MC class
+(`docs/TODO.md` §Media Path Obligations, the S6 entry: instance identity is deferred). The open authorization gap is
 tracked in one place: `docs/TODO.md` §Media Path Obligations, "MH does not verify meeting ownership".
 
 **Signature.** The likely entry point is **`MCMediaGenerationDivergence`**. MH holds a generation the
@@ -1908,9 +1908,9 @@ the generation signature shows it.
 **Remedy.**
 1. Identify the unexpected writer from the WARN and MC's logs. **If no MC failover or MC defect explains
    it, treat it as a security incident**: rotate or revoke the MC client credential in AC and involve
-   `security`. Rotation stops the current bearer's further use. It does not close on-path exposure of
-   the next one until the MC→MH channel is encrypted with mTLS peer authentication (the plaintext-channel
-   entry above). The channel does check the bearer's scope and service_type today.
+   `security`. Rotation stops the current bearer's further use. The MC→MH channel is TLS (ADR-0041),
+   so the next bearer is not exposed on the path; what the channel cannot tell is WHICH MC presented
+   it (instance identity is deferred). It checks the bearer's scope and service_type.
 2. **Rotating the credential does not restore the affected meeting.** MH's installed generation never
    moves back down, so a write at an inflated generation leaves the owning MC's pushes stale for that
    meeting on that handler. Recovering it has a counter-intuitive order, and its one home is
@@ -2669,6 +2669,40 @@ names a code maps to MH's cause like this:
   that bound (heavy loss) is lost, and the client then sees transport loss — safe.
 - The client acts on these codes from story 4 task C1. Before C1, every code reads as an
   ordinary close to it.
+
+---
+
+<a id="internal-tls"></a>
+
+### Internal TLS (certificate, reload, handshakes)
+
+MH's internal listeners (gRPC 50053) serve TLS only (ADR-0041): the certificate is Secret `mh-service-internal-tls`, issued by cert-manager from ClusterIssuer `internal-ca`, mounted at `/etc/internal-tls` and re-read by MH when it changes. Callers verify it against ConfigMap `internal-ca-bundle`, which MH also mounts (`/etc/internal-ca`) to verify the internal servers it dials.
+
+**Alerts** (`infra/docker/prometheus/rules/mh-alerts.yaml`):
+
+| Alert | Means |
+|---|---|
+| `MHTlsCertificateExpiringSoon` | A pod's loaded certificate has under 14 days left. Renewal (30 days ahead) or reload did not happen. |
+| `MHTlsReloadFailures` | Changed certificate or bundle files could not be loaded; the previous material is still in use. |
+| `MHTlsHandshakeFailures` | A steady rate of refused inbound handshakes, by `reason` (not `io` / `timeout`). |
+
+**Triage**:
+
+1. **Is the certificate being renewed?** `kubectl get certificate -n dark-tower mh-service-internal-tls` — `READY` must be `True`. Not Ready: `kubectl -n cert-manager logs deploy/cert-manager`, and check ClusterIssuer `internal-ca` is Ready.
+2. **Renewed but not loaded** (`MHTlsReloadFailures`, or the expiry alert with a Ready Certificate): MH logs `TLS reload failed` with the file and reason. A restart loads the new files at startup (replace the MH the supported way — `./infra/kind/scripts/mh.sh up`, then `mh.sh drain` the old slot; never `kubectl rollout restart` an `mh-s<k>` workload) — or fails loudly if they are genuinely unusable.
+3. **Inbound handshake failures** (`mh_tls_handshake_failures_total{side="server"}`):
+   - `not_tls`: a caller is speaking plaintext to a TLS port — a client or probe still configured with a plaintext URL.
+   - `peer_alert`: a caller refused MH's certificate — its CA bundle is stale, or it expects a different service name.
+   - `timeout` / `io`: connections opened and closed without a handshake (TCP reachability checks, scanners, a restarting caller). Expected background; the alert excludes them.
+4. **Outbound handshake failures** (`side="client"`): MH refused a server it dialled. `wrong_name` = the address answered with another service's certificate (a stale or wrong registered endpoint); `unknown_ca` = the server's certificate is not from a CA in MH's bundle (`kubectl get configmap -n dark-tower internal-ca-bundle`); `expired` = the server is serving an expired certificate (see its own TLS alerts).
+
+```bash
+kubectl get certificate,certificaterequest -n dark-tower
+kubectl get bundle internal-ca-bundle
+kubectl logs -n dark-tower -l app=mh-service --tail=500 --prefix | grep -i tls
+```
+
+**Escalation**: Infrastructure for cert-manager / trust-manager faults; Security if a certificate was issued that should not have been, or a `wrong_name` failure cannot be explained by a stale endpoint.
 
 ---
 

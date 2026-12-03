@@ -855,11 +855,11 @@ mod tests {
             policy_generations: generations,
             meeting_id: "m".to_string(),
             mc_id: "mc".to_string(),
-            mc_grpc_endpoint: "http://mc:50052".to_string(),
+            mc_grpc_endpoint: "https://mc:50052".to_string(),
             handler: HandlerEndpoint {
                 id: HandlerId::new("mh-0"),
                 webtransport_url: "https://mh-0:4434".to_string(),
-                grpc_endpoint: "http://mh-0:50053".to_string(),
+                grpc_endpoint: "https://mh-0:50053".to_string(),
             },
             heartbeat_interval_ms: 2_000,
             media_dial_public_key: [0x5a; 32],

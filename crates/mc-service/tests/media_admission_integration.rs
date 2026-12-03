@@ -54,7 +54,7 @@ impl Server {
             Arc::clone(&stack.jwt_validator),
             Arc::clone(&stack.mh_reg_client) as Arc<dyn MhRegistrationClient>,
             "mc-test".to_string(),
-            "http://mc-test:50052".to_string(),
+            "https://mc-test:50052".to_string(),
             32,
         )
         .await;

@@ -32,10 +32,9 @@
 //! * GC's RegisterMH allowlists as GC actually receives them (the rendered
 //!   ConfigMap carrying them, after deploy.sh's merge):
 //!   `GC_MH_WT_ALLOWED_PORTS` == the slot ports, `GC_MH_WT_ALLOWED_HOSTS` == the
-//!   slot hosts, `GC_MH_GRPC_ALLOWED_CIDRS` == `networking.podSubnet` of BOTH
-//!   kind-configs, `GC_MH_GRPC_ALLOWED_PORTS` == the port of the template's
-//!   `MH_GRPC_ADVERTISE_ADDRESS`, itself a declared TCP containerPort.
-//!   `GC_MH_GRPC_ALLOWED_SCHEMES` is policy (base config.env) and not compared.
+//!   slot hosts. (The internal gRPC endpoint has no allowlist to compare:
+//!   ADR-0041 replaced its scheme, CIDR and port lists with TLS verification
+//!   of the MH service at the dial.)
 //!
 //! An empty side never passes a comparison: emptiness is checked first, with its
 //! own token (`mh-slot-model-vacuous`).
@@ -81,18 +80,16 @@ pub const STATIC_KIND_CONFIG: &str = "infra/kind/kind-config.yaml";
 pub const KIND_CONFIG_TMPL: &str = "infra/kind/kind-config.yaml.tmpl";
 
 /// GC's allowlist keys compared here (ADR-0039 §7 "GC registration rule").
-/// `GC_MH_GRPC_ALLOWED_SCHEMES` is deliberately absent: policy, not derived.
 pub const GC_WT_PORTS: &str = "GC_MH_WT_ALLOWED_PORTS";
 pub const GC_WT_HOSTS: &str = "GC_MH_WT_ALLOWED_HOSTS";
-pub const GC_GRPC_CIDRS: &str = "GC_MH_GRPC_ALLOWED_CIDRS";
-pub const GC_GRPC_PORTS: &str = "GC_MH_GRPC_ALLOWED_PORTS";
-const GC_KEYS: &[&str] = &[GC_WT_HOSTS, GC_WT_PORTS, GC_GRPC_CIDRS, GC_GRPC_PORTS];
+const GC_KEYS: &[&str] = &[GC_WT_HOSTS, GC_WT_PORTS];
+
+/// The template env var carrying the MH's advertised gRPC endpoint.
+pub const GRPC_ADVERTISE_ENV: &str = "MH_GRPC_ADVERTISE_ADDRESS";
 
 /// Slot ConfigMap keys (deploy.sh:render_env_overlay; mh.sh's interface).
 pub const SLOT_HOST_PORT_KEY: &str = "MH_HOST_PORT";
 pub const SLOT_ADDRESS_KEY: &str = "MH_WEBTRANSPORT_ADVERTISE_ADDRESS";
-/// The template env var whose port GC's gRPC port allowlist carries.
-pub const GRPC_ADVERTISE_ENV: &str = "MH_GRPC_ADVERTISE_ADDRESS";
 
 /// The probe: deploy.sh's own derivations over the static kind-config.
 /// `$1` = deploy.sh (cleared before sourcing: deploy.sh parses its own
@@ -137,8 +134,7 @@ static PLACEHOLDER_VAR_RE: Lazy<Regex> = Lazy::new(|| {
         load-time or binary fails — ADR-0034 §6 + ADR-0002 §expect-over-allow"
 )]
 static GRPC_ADVERTISE_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^[a-z][a-z0-9+]*://\$\(POD_IP\):([1-9][0-9]{0,4})$")
-        .expect("static pattern compiles")
+    Regex::new(r"^https://\$\(POD_IP\):([1-9][0-9]{0,4})$").expect("static pattern compiles")
 });
 
 /// One finding.
@@ -411,31 +407,6 @@ fn url_host_port(url: &str) -> Option<(String, u64)> {
         return None;
     }
     Some((host.to_string(), port.parse().ok()?))
-}
-
-/// The one `podSubnet:` value of a kind-config (text, so a template with
-/// `${...}` placeholders reads too).
-fn pod_subnet(text: &str) -> Result<String, String> {
-    let vals: Vec<String> = text
-        .lines()
-        .map(str::trim_start)
-        .filter_map(|l| l.strip_prefix("podSubnet:"))
-        .map(|v| {
-            v.split('#')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches('"')
-                .to_string()
-        })
-        .collect();
-    match vals.as_slice() {
-        [v] if !v.is_empty() => Ok(v.clone()),
-        _ => Err(format!(
-            "expected exactly one non-empty networking.podSubnet, found {}",
-            vals.len()
-        )),
-    }
 }
 
 /// Slot ids the marker lines of `text` name.
@@ -850,13 +821,8 @@ fn gc_env_ref_drift(out: &mut Vec<SlotFinding>, render: &[Value], cm_name: &str)
     }
 }
 
-/// GC's allowlists as GC receives them vs the slot table and the kind-configs.
-fn gc_allowlist_drift(
-    out: &mut Vec<SlotFinding>,
-    tree: &TreeInputs,
-    probe: &ProbeOutput,
-    gc: &Value,
-) {
+/// GC's client-facing allowlists as GC receives them vs the slot table.
+fn gc_allowlist_drift(out: &mut Vec<SlotFinding>, probe: &ProbeOutput, gc: &Value) {
     let gc_name = name_of(gc);
     let gc_set = |key: &str| split_set(cm_data(gc, key));
     let slot_hosts: BTreeSet<String> = probe
@@ -884,41 +850,14 @@ fn gc_allowlist_drift(
             drift(out, key, &g_name, &g, &side_name, side);
         }
     }
-    let cidrs = gc_set(GC_GRPC_CIDRS);
-    let c_name = format!("{gc_name} {GC_GRPC_CIDRS}");
-    if nonempty(out, &c_name, &cidrs) {
-        for (file, text) in [
-            (STATIC_KIND_CONFIG, &tree.static_kind_config),
-            (KIND_CONFIG_TMPL, &tree.kind_config_tmpl),
-        ] {
-            match pod_subnet(text) {
-                Ok(s) => drift(
-                    out,
-                    GC_GRPC_CIDRS,
-                    &c_name,
-                    &cidrs,
-                    &format!("{file} networking.podSubnet"),
-                    &BTreeSet::from([s]),
-                ),
-                Err(e) => out.push(finding(UNVERIFIABLE_RULE_ID, format!("{file}: {e}"))),
-            }
-        }
-    }
 }
 
-/// GC's gRPC port allowlist vs the port the template advertises, itself a
-/// declared TCP containerPort.
-fn grpc_port_drift(
-    out: &mut Vec<SlotFinding>,
-    probe: &ProbeOutput,
-    gc: &Value,
-    template_name: &str,
-) {
-    let g_name = format!("{} {GC_GRPC_PORTS}", name_of(gc));
-    let grpc = split_set(cm_data(gc, GC_GRPC_PORTS));
-    if !nonempty(out, &g_name, &grpc) {
-        return;
-    }
+/// The MH template's advertised gRPC address: exactly one
+/// `MH_GRPC_ADVERTISE_ADDRESS` of the form `https://$(POD_IP):<port>` (TLS only,
+/// ADR-0041; the pod's own IP, never a name), on a port the container declares.
+/// GC no longer has a port list to compare it with, so the template is the one
+/// place a wrong port or shape can be caught before MC dials it.
+fn grpc_advertise_drift(out: &mut Vec<SlotFinding>, probe: &ProbeOutput, template_name: &str) {
     let tpl = match the_template(&probe.render, template_name) {
         Ok(t) => t,
         Err(e) => return out.push(finding(VACUOUS_RULE_ID, e)),
@@ -948,19 +887,10 @@ fn grpc_port_drift(
             out,
             format!(
                 "Deployment/{template_name} must carry exactly one {GRPC_ADVERTISE_ENV} of the \
-                    form <scheme>://$(POD_IP):<port>, got {adv:?}"
+                    form https://$(POD_IP):<port>, got {adv:?}"
             ),
         );
     };
-    let side = format!("Deployment/{template_name} {GRPC_ADVERTISE_ENV} port");
-    drift(
-        out,
-        GC_GRPC_PORTS,
-        &g_name,
-        &grpc,
-        &side,
-        &BTreeSet::from([p.to_string()]),
-    );
     let declared = containers
         .iter()
         .filter_map(|c| c.get("ports").and_then(Value::as_array))
@@ -1010,9 +940,9 @@ pub fn check_slot_drift(
     slot_configmap_drift(&mut out, probe, &want_ids, slot_label);
     if let Some(gc) = gc_configmap(&mut out, &probe.render) {
         gc_env_ref_drift(&mut out, &probe.render, name_of(gc));
-        gc_allowlist_drift(&mut out, tree, probe, gc);
-        grpc_port_drift(&mut out, probe, gc, template_name);
+        gc_allowlist_drift(&mut out, probe, gc);
     }
+    grpc_advertise_drift(&mut out, probe, template_name);
     out
 }
 
@@ -1180,7 +1110,7 @@ mod tests {
                 "template": {"metadata": {"labels": {"app": "mh-service", "component": "media"}},
                     "spec": {"containers": [{"name": "mh-service", "image": "localhost/mh-service:sha-0000",
                         "ports": [{"name": "grpc", "containerPort": 50053, "protocol": "TCP"}],
-                        "env": [{"name": "MH_GRPC_ADVERTISE_ADDRESS", "value": "grpc://$(POD_IP):50053"}]}]}}}})
+                        "env": [{"name": "MH_GRPC_ADVERTISE_ADDRESS", "value": "https://$(POD_IP):50053"}]}]}}}})
     }
 
     fn slot_cm(k: u64, port: u64) -> Value {
@@ -1190,8 +1120,7 @@ mod tests {
 
     fn gc_cm() -> Value {
         json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "gc-service-config-h"},
-            "data": {"GC_MH_WT_ALLOWED_HOSTS": "127.0.0.1", "GC_MH_WT_ALLOWED_PORTS": "4440,4441",
-                "GC_MH_GRPC_ALLOWED_CIDRS": "192.168.0.0/16", "GC_MH_GRPC_ALLOWED_PORTS": "50053", "GC_MH_GRPC_ALLOWED_SCHEMES": "grpc"}})
+            "data": {"GC_MH_WT_ALLOWED_HOSTS": "127.0.0.1", "GC_MH_WT_ALLOWED_PORTS": "4440,4441"}})
     }
 
     fn input_cm() -> Value {
@@ -1409,23 +1338,6 @@ mod tests {
             SLOT_TABLE_DRIFT_RULE_ID,
             "GC_MH_WT_ALLOWED_HOSTS = {10.0.0.1} but slot hosts",
         );
-        let f = check(&tree(), &with_gc(GC_GRPC_CIDRS, "10.244.0.0/16"));
-        assert_finding(
-            &f,
-            SLOT_TABLE_DRIFT_RULE_ID,
-            "infra/kind/kind-config.yaml networking.podSubnet",
-        );
-        assert_finding(
-            &f,
-            SLOT_TABLE_DRIFT_RULE_ID,
-            "infra/kind/kind-config.yaml.tmpl networking.podSubnet",
-        );
-        let f = check(&tree(), &with_gc(GC_GRPC_PORTS, "50054"));
-        assert_finding(
-            &f,
-            SLOT_TABLE_DRIFT_RULE_ID,
-            "MH_GRPC_ADVERTISE_ADDRESS port",
-        );
     }
 
     fn with_gc_env(key: &str, entry: Value) -> ProbeOutput {
@@ -1478,11 +1390,11 @@ mod tests {
             SLOT_TABLE_DRIFT_RULE_ID,
             "must be a hard configMapKeyRef",
         );
-        let missing = with_gc_env(GC_GRPC_CIDRS, Value::Null);
+        let missing = with_gc_env(GC_WT_HOSTS, Value::Null);
         assert_finding(
             &check(&tree(), &missing),
             SLOT_TABLE_DRIFT_RULE_ID,
-            "expected exactly one env entry GC_MH_GRPC_ALLOWED_CIDRS",
+            "expected exactly one env entry GC_MH_WT_ALLOWED_HOSTS",
         );
         let mut dup = probe();
         let env = dup.render[5]["spec"]["template"]["spec"]["containers"][0]["env"]
@@ -1505,21 +1417,26 @@ mod tests {
         assert_eq!(check(&tree(), &with_gc(GC_WT_PORTS, " 4441 ,4440")), vec![]);
     }
 
+    /// The advertised gRPC address is `https://$(POD_IP):<port>` on a declared
+    /// port: a plaintext scheme, a hostname, a missing port or an undeclared
+    /// port each fail, naming the variable.
     #[test]
-    fn tmpl_and_static_pod_subnet_disagree() {
-        let t = TreeInputs {
-            kind_config_tmpl: TMPL.replace("192.168.0.0/16", "10.244.0.0/16"),
-            ..tree()
-        };
-        assert_finding(
-            &check(&t, &probe()),
-            SLOT_TABLE_DRIFT_RULE_ID,
-            "kind-config.yaml.tmpl networking.podSubnet = {10.244.0.0/16}",
-        );
-    }
-
-    #[test]
-    fn advertised_grpc_port_not_declared() {
+    fn advertised_grpc_address_shape_and_port() {
+        for bad in [
+            "grpc://$(POD_IP):50053",
+            "http://$(POD_IP):50053",
+            "https://mh.local:50053",
+            "https://$(POD_IP)",
+        ] {
+            let mut p = probe();
+            p.render[0]["spec"]["template"]["spec"]["containers"][0]["env"][0]["value"] =
+                json!(bad);
+            assert_finding(
+                &check(&tree(), &p),
+                SLOT_TABLE_DRIFT_RULE_ID,
+                "must carry exactly one MH_GRPC_ADVERTISE_ADDRESS of the form https://$(POD_IP):<port>",
+            );
+        }
         let mut p = probe();
         p.render[0]["spec"]["template"]["spec"]["containers"][0]["ports"][0]["containerPort"] =
             json!(50099);

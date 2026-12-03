@@ -367,10 +367,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config
         .require_tls_internal_urls()
         .map_err(|e| MhError::Config(e.to_string()))?;
+    let on_tls_event: common::tls::TlsEventCallback =
+        Arc::new(mh_service::observability::metrics::record_tls_event);
     let trust = common::tls::TrustBundle::load(
         &config.internal_ca_bundle_path,
         config.internal_tls_reload_interval,
-        None,
+        Some(Arc::clone(&on_tls_event)),
     )
     .map_err(|e| {
         error!(error = %e, "Failed to load the internal CA bundle");
@@ -468,6 +470,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             owner_silence_timeout: config.meeting_owner_silence_timeout,
         },
     );
+    // MC endpoints arrive in RegisterMeeting as pod IPs: each must prove to be
+    // an MC (ADR-0041 §2). One connector for heartbeats and notifications.
+    let mc_connector = trust
+        .grpc_connector(&common::tls::VerifyName::Service(
+            config.mc_grpc_tls_name.clone(),
+        ))
+        .map_err(|e| MhError::Config(format!("MC connector: {e}")))?;
     // The sender holds only a WEAK handle to the actor's mailbox, so it never
     // keeps the actor alive; it stops on shutdown (aborting in-flight beats,
     // so SIGTERM never waits on MC) or when the actor goes away.
@@ -477,6 +486,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mh_service::grpc::heartbeat_sender::TonicHeartbeatTransport::new(
                     token_rx.clone(),
                     config.policy_limits.max_registered_meetings,
+                    mc_connector.clone(),
                 ),
             ),
             heartbeat_rx,
@@ -493,7 +503,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Session manager actor spawned");
 
     // Create MC notification client for MH→MC participant notifications (R-16/R-17)
-    let mc_client = Arc::new(McClient::new(token_rx.clone()));
+    let mc_client = Arc::new(McClient::new(token_rx.clone(), mc_connector));
     info!("MC notification client created");
 
     // Start health HTTP server (MUST succeed - fail startup if it doesn't)
@@ -563,6 +573,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // span (see `grpc::span_layer` module docs — without it, the extracted
     // context is silently dropped and every inbound call becomes a fresh
     // root trace, verified empirically).
+    // ADR-0041: the gRPC listener serves TLS with this service's class
+    // certificate, re-read from its mounted files on renewal. There is no
+    // plaintext listener; missing or unusable certificate files stop startup.
+    let identity = common::tls::ServerIdentity::load(
+        &config.internal_tls_cert_path,
+        &config.internal_tls_key_path,
+        config.internal_tls_reload_interval,
+        Some(Arc::clone(&on_tls_event)),
+    )
+    .map_err(|e| {
+        error!(error = %e, "Failed to load the internal TLS certificate");
+        MhError::Config(format!("internal TLS certificate: {e}"))
+    })?;
+    let grpc_listener = common::tls::TlsListener::bind(
+        grpc_addr,
+        identity
+            .server_config(common::tls::ALPN_H2)
+            .map_err(|e| MhError::Config(format!("internal TLS: {e}")))?,
+        Some(Arc::clone(&on_tls_event)),
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, addr = %grpc_addr, "Failed to bind the gRPC listener");
+        MhError::Config(format!("gRPC listener {grpc_addr}: {e}"))
+    })?;
+
     let grpc_shutdown_token = shutdown_token.child_token();
     let grpc_server = tonic::transport::Server::builder()
         // Layer ORDER (SpanLayer → extraction → auth) is decided in one place:
@@ -581,7 +617,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             MediaHandlerServiceServer::new(mh_media_service)
                 .max_decoding_message_size(MAX_GRPC_DECODING_BYTES),
         )
-        .serve_with_shutdown(grpc_addr, async move {
+        .serve_with_incoming_shutdown(grpc_listener.into_incoming(), async move {
             grpc_shutdown_token.cancelled().await;
             info!("gRPC server shutting down");
         });

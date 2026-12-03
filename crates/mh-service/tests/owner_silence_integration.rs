@@ -297,7 +297,7 @@ async fn stale_verdict_case(inner: Reply, counted_as: &str) {
     let takeover_at = Instant::now() - t0;
     let mut takeover = plain(M);
     takeover.mc_id = "mc-b".to_string();
-    takeover.mc_grpc_endpoint = "http://mc-b:50052".to_string();
+    takeover.mc_grpc_endpoint = "https://mc-b:50052".to_string();
     register(&rig, takeover).await.unwrap();
     rig.mc.reply(M, TRANSPORT_ERROR);
     // Answer the in-flight beat 1 s AFTER the takeover (inside its 1.5 s

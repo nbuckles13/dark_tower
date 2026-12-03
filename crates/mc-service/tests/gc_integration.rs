@@ -375,10 +375,13 @@ fn test_config(gc_url: &str) -> Config {
         client_secret: SecretString::from("test-client-secret"),
         ac_jwks_url: "https://ac.example.com/.well-known/jwks.json".to_string(),
         internal_ca_bundle_path: String::new(),
+        internal_tls_cert_path: String::new(),
+        internal_tls_key_path: String::new(),
+        mh_grpc_tls_name: "mh-service.dark-tower.svc.cluster.local".to_string(),
         internal_tls_reload_interval: common::tls::DEFAULT_RELOAD_INTERVAL,
         tls_cert_path: "/dev/null".to_string(),
         tls_key_path: "/dev/null".to_string(),
-        grpc_advertise_address: "http://localhost:50052".to_string(),
+        grpc_advertise_address: "https://localhost:50052".to_string(),
         webtransport_advertise_address: "https://localhost:4433".to_string(),
         otel_enabled: false,
         otel_endpoint: String::new(),
@@ -593,7 +596,7 @@ async fn acquire_media_handler_request_and_status_classes() {
     let assignment = MhAssignment {
         mh_id: "mh-new".to_string(),
         webtransport_endpoint: "https://mh-new:4434".to_string(),
-        grpc_endpoint: "http://mh-new:50053".to_string(),
+        grpc_endpoint: "https://mh-new:50053".to_string(),
     };
     *reply.lock().unwrap() = AcquireReply::Ok(AcquireMediaHandlerResponse {
         assignment: Some(assignment.clone()),
@@ -614,7 +617,7 @@ async fn acquire_media_handler_request_and_status_classes() {
         AcquireResult::Granted(endpoint) => {
             assert_eq!(endpoint.id.as_str(), "mh-new");
             assert_eq!(endpoint.webtransport_url, "https://mh-new:4434");
-            assert_eq!(endpoint.grpc_endpoint, "http://mh-new:50053");
+            assert_eq!(endpoint.grpc_endpoint, "https://mh-new:50053");
         }
         other => panic!("expected a grant, got {other:?}"),
     }

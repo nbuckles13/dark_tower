@@ -298,6 +298,8 @@ fn build_source_streams(assignment: &HandlerAssignment) -> Vec<SourceStream> {
 pub struct MhClient {
     /// Token receiver for dynamically refreshed OAuth tokens.
     token_rx: TokenReceiver,
+    /// Dials an MH over TLS and verifies it is an MH (ADR-0041 §2).
+    connector: common::tls::GrpcTlsConnector,
 }
 
 impl MhClient {
@@ -306,9 +308,15 @@ impl MhClient {
     /// # Arguments
     ///
     /// * `token_rx` - Token receiver for dynamically refreshed OAuth tokens
+    /// * `connector` - the TLS connector that verifies the MH service
+    ///   (ADR-0041 §2): MH endpoints are pod IPs handed out by GC, so the
+    ///   certificate is checked for the MH service name, not for the address.
     #[must_use]
-    pub fn new(token_rx: TokenReceiver) -> Self {
-        Self { token_rx }
+    pub fn new(token_rx: TokenReceiver, connector: common::tls::GrpcTlsConnector) -> Self {
+        Self {
+            token_rx,
+            connector,
+        }
     }
 
     /// Program a meeting's forwarding policy onto an MH instance, and confirm it.
@@ -340,7 +348,8 @@ impl MhClient {
         programming: &MeetingProgramming<'_>,
     ) -> Result<(), McError> {
         let meeting_id = programming.meeting_id;
-        let channel = connect_handler(programming.mh_grpc_endpoint, meeting_id).await?;
+        let channel =
+            connect_handler(&self.connector, programming.mh_grpc_endpoint, meeting_id).await?;
 
         // R-56: inject the active W3C trace context into outbound MH metadata.
         let mut client = MediaHandlerServiceClient::with_interceptor(
@@ -531,7 +540,7 @@ impl MhClient {
     #[instrument(skip_all, fields(meeting_id = %call.meeting_id), target = "mc.grpc.mh_client")]
     pub async fn end_meeting(&self, call: &EndMeetingCall) -> Result<(), EndMeetingFailure> {
         // A connect failure provably released nothing, so it is retryable.
-        let channel = connect_handler(&call.mh_grpc_endpoint, &call.meeting_id)
+        let channel = connect_handler(&self.connector, &call.mh_grpc_endpoint, &call.meeting_id)
             .await
             .map_err(|e| EndMeetingFailure {
                 kind: EndMeetingFailureKind::Retryable,
@@ -570,7 +579,11 @@ impl MhClient {
 /// Open a channel to one MH — the ONE dial path both RPCs share, so the
 /// timeouts that the teardown's quiesce bound is derived from cannot diverge
 /// between them.
-async fn connect_handler(mh_grpc_endpoint: &str, meeting_id: &str) -> Result<Channel, McError> {
+async fn connect_handler(
+    connector: &common::tls::GrpcTlsConnector,
+    mh_grpc_endpoint: &str,
+    meeting_id: &str,
+) -> Result<Channel, McError> {
     Endpoint::from_shared(mh_grpc_endpoint.to_string())
         .map_err(|e| {
             error!(
@@ -582,7 +595,7 @@ async fn connect_handler(mh_grpc_endpoint: &str, meeting_id: &str) -> Result<Cha
         })?
         .connect_timeout(MH_CONNECT_TIMEOUT)
         .timeout(MH_RPC_TIMEOUT)
-        .connect()
+        .connect_with_connector(connector.clone())
         .await
         .map_err(|e| {
             warn!(
@@ -659,11 +672,11 @@ mod tests {
 
     fn programming<'a>(assignment: &'a HandlerAssignment) -> MeetingProgramming<'a> {
         MeetingProgramming {
-            mh_grpc_endpoint: "http://mh:50051",
+            mh_grpc_endpoint: "https://mh:50051",
             expected_handler_id: "mh-0",
             meeting_id: "meeting-1",
             mc_id: "mc-1",
-            mc_grpc_endpoint: "http://mc:50052",
+            mc_grpc_endpoint: "https://mc:50052",
             assignment,
             policy_generation: NonZeroU64::MIN,
             heartbeat_interval_ms: 2_000,
@@ -846,15 +859,18 @@ mod tests {
         assert_eq!(request.egress_streams.len(), 2);
     }
 
-    #[test]
-    fn test_mh_client_creation() {
+    #[tokio::test]
+    async fn test_mh_client_creation() {
         let token_rx = mc_test_utils::test_token_receiver();
-        let _client = MhClient::new(token_rx);
+        let _client = MhClient::new(token_rx, mc_test_utils::mock_mh::mh_tls().grpc_connector());
     }
 
     #[tokio::test]
     async fn test_register_meeting_invalid_endpoint() {
-        let client = MhClient::new(mc_test_utils::test_token_receiver());
+        let client = MhClient::new(
+            mc_test_utils::test_token_receiver(),
+            mc_test_utils::mock_mh::mh_tls().grpc_connector(),
+        );
         let assignment = two_party_assignment();
         let mut p = programming(&assignment);
         p.mh_grpc_endpoint = "";
@@ -869,7 +885,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_register_meeting_unreachable_endpoint() {
-        let client = MhClient::new(mc_test_utils::test_token_receiver());
+        let client = MhClient::new(
+            mc_test_utils::test_token_receiver(),
+            mc_test_utils::mock_mh::mh_tls().grpc_connector(),
+        );
         let assignment = two_party_assignment();
         let mut p = programming(&assignment);
         p.mh_grpc_endpoint = "http://127.0.0.1:59998";

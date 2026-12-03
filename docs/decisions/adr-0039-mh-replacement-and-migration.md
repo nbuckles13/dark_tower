@@ -412,7 +412,11 @@ never arrive. Each mechanism below covers one of those failures.
   internal: `GC_MH_GRPC_ALLOWED_SCHEMES` = `grpc` today — cleartext h2c, unauthenticated — switched by
   config only to a TLS scheme when internal mTLS lands, plus `GC_MH_GRPC_ALLOWED_CIDRS` and
   `GC_MH_GRPC_ALLOWED_PORTS`; Kind values derived from the slot table and kind-config podSubnet,
-  never retyped) else `INVALID_ARGUMENT`; endpoints are fixed for an
+  never retyped) else `INVALID_ARGUMENT`; **[Amended by ADR-0041, 2026-12-03: the internal zone's
+  three lists are removed. `grpc_endpoint` must be canonical `https` with an IP-literal host, and MC verifies the MH
+  service's certificate when it dials — an address an attacker controls cannot present it, which
+  bounds where MC's bearer goes more tightly than a pod-subnet CIDR did. The client-facing lists
+  are unchanged.]** endpoints are fixed for an
   incarnation's life (changed endpoint for an existing id → `FAILED_PRECONDITION`); against another
   id's row: both endpoints match → supersede; one matches and that row is draining/unhealthy/stale →
   supersede; one matches and that row is fresh and serving → reject `address_conflict` (MH retries

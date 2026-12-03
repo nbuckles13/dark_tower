@@ -280,7 +280,7 @@ async fn grpc_request_span_reparents_under_deployed_filter(pool: PgPool) {
     let mut request = tonic::Request::new(RegisterMcRequest {
         id: "test-mc-deployed-filter".to_string(),
         region: "us-east-1".to_string(),
-        grpc_endpoint: "http://mc-otel:50051".to_string(),
+        grpc_endpoint: "https://mc-otel:50051".to_string(),
         webtransport_endpoint: "https://mc-otel:443".to_string(),
         max_meetings: 100,
         max_participants: 1000,

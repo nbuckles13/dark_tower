@@ -113,7 +113,10 @@ impl WtSuite {
 /// Build an `McClient` pointed at the supplied endpoint (we do not actually
 /// need per-call routing for tests that do not care about notifications).
 fn make_mc_client() -> Arc<McClient> {
-    Arc::new(McClient::new(test_token_receiver()))
+    Arc::new(McClient::new(
+        test_token_receiver(),
+        test_common::mock_mc::mc_tls().grpc_connector(),
+    ))
 }
 
 /// Open a WT bi-stream and write the supplied token wrapped in the typed
@@ -511,7 +514,7 @@ async fn mc_notify_connected_fires_on_join_and_disconnected_fires_on_client_drop
         .register(
             "meeting-wt-notify",
             "mc-wt-notify",
-            &format!("http://{}", mc.addr),
+            &format!("https://{}", mc.addr),
         )
         .await;
 

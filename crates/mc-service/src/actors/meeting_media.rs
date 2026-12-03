@@ -518,7 +518,7 @@ pub(crate) fn test_handlers() -> MeetingHandlers {
     MeetingHandlers::from_handoff([crate::media_routing::HandlerEndpoint {
         id: crate::media_routing::HandlerId::new("mh-0"),
         webtransport_url: "https://mh-0.test:4434".to_string(),
-        grpc_endpoint: "http://mh-0.test:50053".to_string(),
+        grpc_endpoint: "https://mh-0.test:50053".to_string(),
     }])
     .unwrap()
 }
@@ -587,7 +587,7 @@ pub(crate) fn test_join_media() -> JoinMedia {
             mh_client: Arc::new(ConfirmingMh),
             policy_generations: Arc::new(PolicyGenerations::new()),
             mc_id: "mc-test".to_string(),
-            mc_grpc_endpoint: "http://mc-test:50052".to_string(),
+            mc_grpc_endpoint: "https://mc-test:50052".to_string(),
             stream_policy: MediaStreamPolicy::new(
                 AudioEncoding::new(Codec::Opus, 48_000, 50).unwrap(),
                 VideoEncoding::new(Codec::Vp8, 640, 360, 30, 800_000, 500).unwrap(),

@@ -34,20 +34,16 @@ pub const GC_CONTAINER: &str = "gc-service";
 pub const GC_CONFIGMAP: &str = "gc-service-config";
 
 /// The RegisterMH endpoint-allowlist keys (story 4 GC-2, R-25; ADR-0039 §7
-/// arm 0). All are REQUIRED in GC.
+/// arm 0, as amended by ADR-0041: the client-facing zone only). All are
+/// REQUIRED in GC.
 ///
 /// This is a MIRROR of `gc_service::config::MH_ENDPOINT_ALLOWLIST_KEYS`. The
 /// suite links no service crate (ADR-0028), so the list cannot be imported.
 /// The hermetic test
 /// `tests::allowlist_keys_match_gc_config` reads the reader's source and fails
 /// on drift in either direction.
-pub const MH_ENDPOINT_ALLOWLIST_KEYS: [&str; 5] = [
-    "GC_MH_WT_ALLOWED_HOSTS",
-    "GC_MH_WT_ALLOWED_PORTS",
-    "GC_MH_GRPC_ALLOWED_SCHEMES",
-    "GC_MH_GRPC_ALLOWED_CIDRS",
-    "GC_MH_GRPC_ALLOWED_PORTS",
-];
+pub const MH_ENDPOINT_ALLOWLIST_KEYS: [&str; 2] =
+    ["GC_MH_WT_ALLOWED_HOSTS", "GC_MH_WT_ALLOWED_PORTS"];
 
 /// The REQUIRED MH registry keys (story 4 GC-1 R-24/R-26, plus GC-3's
 /// `GC_MH_MAX_EXCLUDE_HANDLER_IDS`, R-23). Each is a positive integer.
@@ -686,7 +682,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         // Vacuity control: an extraction that went wrong (empty, or literals
         // carrying quotes/whitespace) must not compare equal to anything.
-        assert_eq!(keys.len(), 5, "extraction produced {keys:?}");
+        assert_eq!(keys.len(), 2, "extraction produced {keys:?}");
         assert!(
             keys.iter()
                 .all(|k| k.starts_with("GC_MH_") && !k.contains(['"', ' '])),

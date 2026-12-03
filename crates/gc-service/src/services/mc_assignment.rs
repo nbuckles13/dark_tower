@@ -681,30 +681,30 @@ mod tests {
         assert!(selection_is_malformed(&[handler("")]));
         // Malformed even if only one of several handlers is bad.
         assert!(selection_is_malformed(&[
-            handler("grpc://mh-1:50051"),
+            handler("https://mh-1:50051"),
             handler(""),
         ]));
     }
 
     #[test]
     fn selection_is_malformed_flags_empty_id_or_url_in_lockstep_with_mc() {
-        let mut no_id = handler("grpc://mh-1:50051");
+        let mut no_id = handler("https://mh-1:50051");
         no_id.mh_id = String::new();
         assert!(selection_is_malformed(&[no_id]));
-        let mut no_url = handler("grpc://mh-1:50051");
+        let mut no_url = handler("https://mh-1:50051");
         no_url.webtransport_endpoint = String::new();
         assert!(selection_is_malformed(&[
-            handler("grpc://mh-2:50051"),
+            handler("https://mh-2:50051"),
             no_url
         ]));
     }
 
     #[test]
     fn selection_is_malformed_accepts_well_formed_selection() {
-        assert!(!selection_is_malformed(&[handler("grpc://mh-1:50051")]));
+        assert!(!selection_is_malformed(&[handler("https://mh-1:50051")]));
         assert!(!selection_is_malformed(&[
-            handler("grpc://mh-1:50051"),
-            handler("grpc://mh-2:50051"),
+            handler("https://mh-1:50051"),
+            handler("https://mh-2:50051"),
         ]));
     }
 }

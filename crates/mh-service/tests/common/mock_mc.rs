@@ -290,6 +290,14 @@ impl Drop for MockMcHandle {
 ///
 /// The returned [`MockMcHandle`] must outlive the test; dropping it cancels
 /// and aborts the server task automatically.
+/// The TLS fixture every mock MC serves with and every MC client under test
+/// verifies against. Clients dial 127.0.0.1 and verify the service name. Call
+/// it from within a tokio runtime (the first call loads the fixture).
+pub fn mc_tls() -> &'static ::common::tls::testing::TestTls {
+    static TLS: std::sync::OnceLock<::common::tls::testing::TestTls> = std::sync::OnceLock::new();
+    TLS.get_or_init(|| ::common::tls::testing::TestTls::new("mc-service.test"))
+}
+
 pub async fn start_mock_mc_server(mock_mc: MockMcServer) -> MockMcHandle {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -303,13 +311,12 @@ pub async fn start_mock_mc_server(mock_mc: MockMcServer) -> MockMcHandle {
 
     let accepts = Arc::new(AtomicU32::new(0));
     let counted = Arc::clone(&accepts);
-    let incoming = tokio_stream::StreamExt::map(
-        tokio_stream::wrappers::TcpListenerStream::new(listener),
-        move |conn| {
-            counted.fetch_add(1, Ordering::SeqCst);
-            conn
-        },
-    );
+    // MH dials MC over TLS only (ADR-0041): the mock serves with the test CA.
+    // A counted connection is one whose TLS handshake completed.
+    let incoming = tokio_stream::StreamExt::map(mc_tls().grpc_incoming(listener), move |conn| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        conn
+    });
 
     let server = Server::builder()
         .add_service(MediaCoordinationServiceServer::new(mock_mc))

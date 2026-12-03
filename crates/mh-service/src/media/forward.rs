@@ -225,8 +225,9 @@ pub fn forward_one(
     //
     // WHO CAN SET IT: `RegisterMeeting` authorizes on scope alone, so any
     // holder of `service.write.mh` can set or clear a mute — bounded as
-    // recorded in `docs/TODO.md` §Media Path Obligations (MC instances plus
-    // any on-path position on the cleartext MC->MH hop), deliberately not
+    // recorded in `docs/TODO.md` §Media Path Obligations (any MC instance:
+    // the MC->MH hop is TLS since ADR-0041, the token is still a class-wide
+    // bearer), deliberately not
     // restated here. A mute from a DIFFERENT `mc_id` leaves the register-path
     // takeover WARN (`session::Ownership`); one set with the owning MC's own
     // credential leaves nothing but this counter.

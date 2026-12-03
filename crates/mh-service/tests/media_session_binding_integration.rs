@@ -168,7 +168,10 @@ impl BindingSuite {
     ) -> Self {
         let session_manager =
             SessionManagerHandle::new_for_tests(mh_test_utils::admission::never_binding());
-        let mc_client = Arc::new(McClient::new(test_token_receiver()));
+        let mc_client = Arc::new(McClient::new(
+            test_token_receiver(),
+            test_common::mock_mc::mc_tls().grpc_connector(),
+        ));
 
         let wt =
             AcceptLoopRig::start(session_manager.clone(), mc_client, HANDLER_ID.to_string()).await;
@@ -197,7 +200,7 @@ impl BindingSuite {
                 meeting_id.to_string(),
                 MeetingRegistration {
                     mc_id: "mc-binding-test".to_string(),
-                    mc_grpc_endpoint: format!("http://{}", self.mc.addr),
+                    mc_grpc_endpoint: format!("https://{}", self.mc.addr),
                     heartbeat_interval: mh_test_utils::media_policy::TEST_HEARTBEAT_INTERVAL,
                     registered_at: Instant::now(),
                     media_dial_key: mh_test_utils::media_dial::meeting_dial_key(),

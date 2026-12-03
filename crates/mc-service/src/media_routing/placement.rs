@@ -676,7 +676,7 @@ impl MeetingHandlers {
         HandlerEndpoint {
             id: HandlerId::new(id),
             webtransport_url: format!("https://{id}.example:4434"),
-            grpc_endpoint: format!("http://{id}.example:50053"),
+            grpc_endpoint: format!("https://{id}.example:50053"),
         }
     }
 
@@ -781,7 +781,7 @@ mod tests {
         HandlerEndpoint {
             id: HandlerId::new(id),
             webtransport_url: url.to_string(),
-            grpc_endpoint: format!("http://{id}.example:50053"),
+            grpc_endpoint: format!("https://{id}.example:50053"),
         }
     }
 

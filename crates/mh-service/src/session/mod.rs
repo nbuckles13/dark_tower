@@ -2993,7 +2993,7 @@ mod tests {
         handle
             .register_meeting(
                 meeting_id.to_string(),
-                make_registration("mc-1", "http://mc:50052"),
+                make_registration("mc-1", "https://mc:50052"),
                 None,
                 TEST_CAP,
             )
@@ -3011,7 +3011,7 @@ mod tests {
         handle
             .register_meeting(
                 "meeting-1".to_string(),
-                make_registration("mc-1", "http://mc:50052"),
+                make_registration("mc-1", "https://mc:50052"),
                 None,
                 TEST_CAP,
             )
@@ -3026,7 +3026,7 @@ mod tests {
         );
         assert_eq!(
             handle.get_mc_endpoint("meeting-1").await.unwrap(),
-            "http://mc:50052"
+            "https://mc:50052"
         );
     }
 
@@ -3044,7 +3044,7 @@ mod tests {
     #[tokio::test]
     async fn the_last_registration_key_wins_and_release_drops_it() {
         let handle = registered("meeting-1").await;
-        let mut second = make_registration("mc-1", "http://mc:50052");
+        let mut second = make_registration("mc-1", "https://mc:50052");
         second.media_dial_key = MediaDialKey::from_wire(&[9; 32]).unwrap();
         handle
             .register_meeting("meeting-1".to_string(), second, None, TEST_CAP)
@@ -3115,7 +3115,7 @@ mod tests {
         handle
             .register_meeting(
                 "meeting-2".to_string(),
-                make_registration("mc-1", "http://mc:50052"),
+                make_registration("mc-1", "https://mc:50052"),
                 None,
                 TEST_CAP,
             )
@@ -3174,7 +3174,7 @@ mod tests {
         handle
             .register_meeting(
                 "meeting-1".to_string(),
-                make_registration("mc-1", "http://mc:50052"),
+                make_registration("mc-1", "https://mc:50052"),
                 None,
                 TEST_CAP,
             )
@@ -3330,7 +3330,7 @@ mod tests {
         handle
             .register_meeting(
                 "meeting-1".to_string(),
-                make_registration("mc-1", "http://mc:50052"),
+                make_registration("mc-1", "https://mc:50052"),
                 None,
                 TEST_CAP,
             )
@@ -3341,7 +3341,7 @@ mod tests {
             "capture works"
         );
         assert!(!capture.contains("media_dial_key_changed"));
-        let mut changed = make_registration("mc-1", "http://mc:50052");
+        let mut changed = make_registration("mc-1", "https://mc:50052");
         changed.media_dial_key = MediaDialKey::from_wire(&[9; 32]).unwrap();
         handle
             .register_meeting("meeting-1".to_string(), changed, None, TEST_CAP)
@@ -3651,7 +3651,7 @@ mod tests {
         actor
             .handle_register_meeting(
                 "m-1".into(),
-                make_registration("mc-1", "http://mc"),
+                make_registration("mc-1", "https://mc"),
                 None,
                 1,
             )
@@ -3661,7 +3661,7 @@ mod tests {
         assert!(actor
             .handle_register_meeting(
                 "m-1".into(),
-                make_registration("mc-1", "http://mc"),
+                make_registration("mc-1", "https://mc"),
                 None,
                 1
             )
@@ -3671,7 +3671,7 @@ mod tests {
             actor
                 .handle_register_meeting(
                     "m-2".into(),
-                    make_registration("mc-1", "http://mc"),
+                    make_registration("mc-1", "https://mc"),
                     None,
                     1
                 )
@@ -3695,7 +3695,7 @@ mod tests {
             actor
                 .handle_register_meeting(
                     "m-1".into(),
-                    make_registration("mc-1", "http://mc"),
+                    make_registration("mc-1", "https://mc"),
                     None,
                     TEST_CAP,
                 )
@@ -3729,7 +3729,7 @@ mod tests {
         actor
             .handle_register_meeting(
                 "m-1".into(),
-                make_registration("mc-1", "http://mc"),
+                make_registration("mc-1", "https://mc"),
                 None,
                 TEST_CAP,
             )
@@ -3774,14 +3774,14 @@ mod tests {
         actor
             .handle_register_meeting(
                 "m-1".into(),
-                make_registration("mc-1", "http://mc"),
+                make_registration("mc-1", "https://mc"),
                 None,
                 TEST_CAP,
             )
             .unwrap();
         let k1 = test_dial_key();
         let k2 = MediaDialKey::from_wire(&[9; 32]).unwrap();
-        let mut rekeyed = make_registration("mc-1", "http://mc");
+        let mut rekeyed = make_registration("mc-1", "https://mc");
         rekeyed.media_dial_key = k2;
         actor
             .handle_register_meeting("m-1".into(), rekeyed, None, TEST_CAP)
@@ -3804,7 +3804,7 @@ mod tests {
         actor
             .handle_register_meeting(
                 "m-1".into(),
-                make_registration("mc-1", "http://mc"),
+                make_registration("mc-1", "https://mc"),
                 None,
                 TEST_CAP,
             )
@@ -3864,7 +3864,7 @@ mod tests {
         actor
             .handle_register_meeting(
                 "m-1".into(),
-                make_registration("mc-1", "http://mc"),
+                make_registration("mc-1", "https://mc"),
                 None,
                 TEST_CAP,
             )
@@ -3942,7 +3942,7 @@ mod tests {
         actor
             .handle_register_meeting(
                 "m-1".into(),
-                make_registration("mc-1", "http://mc"),
+                make_registration("mc-1", "https://mc"),
                 None,
                 TEST_CAP,
             )
@@ -4031,7 +4031,7 @@ mod tests {
         actor
             .handle_register_meeting(
                 "m-1".into(),
-                make_registration("mc-1", "http://mc"),
+                make_registration("mc-1", "https://mc"),
                 None,
                 TEST_CAP,
             )
@@ -4058,7 +4058,7 @@ mod tests {
         actor
             .handle_register_meeting(
                 "m-1".into(),
-                make_registration("mc-1", "http://mc"),
+                make_registration("mc-1", "https://mc"),
                 None,
                 TEST_CAP,
             )
@@ -4141,7 +4141,7 @@ mod tests {
             actor
                 .handle_register_meeting(
                     m.into(),
-                    make_registration("mc-1", "http://mc"),
+                    make_registration("mc-1", "https://mc"),
                     None,
                     TEST_CAP,
                 )

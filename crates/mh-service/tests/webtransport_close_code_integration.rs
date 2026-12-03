@@ -107,7 +107,10 @@ impl Suite {
     ) -> Self {
         let session_manager =
             SessionManagerHandle::new_for_tests(mh_test_utils::admission::never_binding());
-        let mc_client = Arc::new(McClient::new(test_token_receiver()));
+        let mc_client = Arc::new(McClient::new(
+            test_token_receiver(),
+            test_common::mock_mc::mc_tls().grpc_connector(),
+        ));
         let wt = AcceptLoopRig::start_with(
             session_manager.clone(),
             mc_client,
@@ -127,7 +130,7 @@ impl Suite {
                 MEETING.to_string(),
                 MeetingRegistration {
                     mc_id: MC_ID.to_string(),
-                    mc_grpc_endpoint: format!("http://{}", mc.addr),
+                    mc_grpc_endpoint: format!("https://{}", mc.addr),
                     heartbeat_interval: mh_test_utils::media_policy::TEST_HEARTBEAT_INTERVAL,
                     registered_at: Instant::now(),
                     media_dial_key: mh_test_utils::media_dial::meeting_dial_key(),
@@ -419,7 +422,7 @@ async fn a_dial_for_an_unheld_meeting_is_declined_at_once_with_nothing_parked() 
             MEETING.to_string(),
             MeetingRegistration {
                 mc_id: MC_ID.to_string(),
-                mc_grpc_endpoint: format!("http://{}", suite._mc.addr),
+                mc_grpc_endpoint: format!("https://{}", suite._mc.addr),
                 heartbeat_interval: mh_test_utils::media_policy::TEST_HEARTBEAT_INTERVAL,
                 registered_at: Instant::now(),
                 media_dial_key: mh_test_utils::media_dial::meeting_dial_key(),
@@ -463,7 +466,7 @@ async fn a_removal_closes_a_connection_awaiting_its_bind_with_handler_released()
             AWAITING.to_string(),
             MeetingRegistration {
                 mc_id: MC_ID.to_string(),
-                mc_grpc_endpoint: format!("http://{}", holding_mc.addr),
+                mc_grpc_endpoint: format!("https://{}", holding_mc.addr),
                 heartbeat_interval: mh_test_utils::media_policy::TEST_HEARTBEAT_INTERVAL,
                 registered_at: Instant::now(),
                 media_dial_key: mh_test_utils::media_dial::meeting_dial_key(),

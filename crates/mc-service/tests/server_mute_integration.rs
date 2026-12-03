@@ -46,7 +46,7 @@ use test_common::media_session::{
 };
 use test_common::{seed_meeting_with_mh, TestStackHandles};
 
-const MH: &str = "http://mh-test-1:50053";
+const MH: &str = "https://mh-test-1:50053";
 
 /// Every push MC has made for `meeting_id` to `endpoint`, in order.
 fn pushes_to(

@@ -768,7 +768,7 @@ async fn a_real_channel_is_reused_per_mc_endpoint() {
             .with_heartbeat_tx(beats_tx),
     )
     .await;
-    let endpoint = format!("http://{}", mc.addr);
+    let endpoint = format!("https://{}", mc.addr);
 
     let (tx, rx) = mpsc::channel(16);
     let (sm, actor) = SessionManagerHandle::new_with_heartbeat_for_tests(
@@ -780,6 +780,7 @@ async fn a_real_channel_is_reused_per_mc_endpoint() {
     let transport = Arc::new(TonicHeartbeatTransport::new(
         common::test_token_receiver(),
         8,
+        common::mock_mc::mc_tls().grpc_connector(),
     ));
     tokio::spawn(
         HeartbeatSender::new(Arc::clone(&transport), rx, sm.verdict_sink(), 8)
@@ -879,6 +880,7 @@ async fn a_disconnect_whose_notify_exhausted_its_retries_leaves_the_set() {
         Arc::new(McClient::with_retry_base_delay(
             common::test_token_receiver(),
             Duration::from_millis(1),
+            common::mock_mc::mc_tls().grpc_connector(),
         )),
         HANDLER_ID.to_string(),
     )
@@ -887,7 +889,7 @@ async fn a_disconnect_whose_notify_exhausted_its_retries_leaves_the_set() {
         MEETING.to_string(),
         mh_service::session::MeetingRegistration {
             mc_id: TEST_MC_ID.to_string(),
-            mc_grpc_endpoint: format!("http://{}", mc.addr),
+            mc_grpc_endpoint: format!("https://{}", mc.addr),
             heartbeat_interval: Duration::from_millis(50),
             registered_at: std::time::Instant::now(),
             media_dial_key: mh_test_utils::media_dial::meeting_dial_key(),
