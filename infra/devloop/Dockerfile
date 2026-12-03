@@ -88,8 +88,10 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
     rm -rf /var/lib/apt/lists/*
 
 # kubectl for Kind cluster access (ADR-0030)
-# Version pinned to match Kind's default K8s version; sha256 verified at build time.
-ARG KUBECTL_VERSION=v1.32.3
+# Version pinned to the cluster's Kubernetes minor (KIND_NODE_IMAGE in
+# infra/kind/scripts/provision.sh; scripts/setup.test.sh fails on drift); sha256
+# verified at build time.
+ARG KUBECTL_VERSION=v1.35.8
 RUN curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
         -o /usr/local/bin/kubectl \
     && curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256" \

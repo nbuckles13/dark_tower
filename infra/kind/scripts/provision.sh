@@ -6,7 +6,7 @@
 # The blueprint is a deterministic render (blueprint_render) of everything
 # provisioning consumes to build what cannot change in place: the kind
 # configuration (the helper's per-slug render via DT_KIND_CONFIG, else
-# infra/kind/kind-config.yaml), the kind version (which pins the node image),
+# infra/kind/kind-config.yaml), the kind version, the node image (KIND_NODE_IMAGE, pinned in this script),
 # the container provider, the provisioning implementation itself (every file in
 # PROVISION_INPUTS, hashed whole — this script, lib/common.sh, the secret/TLS
 # recipe scripts/generate-dev-certs.sh, the Postgres credential the AC Secret
@@ -92,15 +92,26 @@ dt_init_cluster_env
 
 # The kind configuration to build from (a blueprint section of its own).
 KIND_CONFIG="${DT_KIND_CONFIG:-${PROJECT_ROOT}/${DT_STATIC_KIND_CONFIG_REL}}"   # provision-input-accessor
-CALICO_VERSION="v3.27.0"
+# The Kubernetes version of the cluster: the node image, pinned by digest HERE
+# rather than left to whichever default the host's kind binary carries (this
+# file is a PROVISION_INPUT, so the pin is part of the blueprint). It must be an
+# image the host's kind release can run: KIND_MIN_VERSION is the oldest release
+# that lists it, checked as a prerequisite so an older kind fails by name rather
+# than as an opaque node-boot error. The platform components below (Calico) are
+# chosen to support this Kubernetes version, and the devloop image's kubectl
+# (infra/devloop/Dockerfile KUBECTL_VERSION) is the same minor
+# (scripts/setup.test.sh pins the two together).
+KIND_MIN_VERSION="0.33.0"
+KIND_NODE_IMAGE="kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0"
+CALICO_VERSION="v3.33.1"
 # sha256 of the manifest at CALICO_MANIFEST_URL, taken from the fetched artifact
-# (2026-09-29). Applied with cluster-admin, so it is verified before it is
+# (2026-12-03). Applied with cluster-admin, so it is verified before it is
 # applied: a moved tag or a substituted download fails loudly instead of changing
 # the platform with no change to the blueprint (the pin lives in this file, so
 # it IS part of the blueprint). Residual, accepted for a dev cluster: the
-# manifest itself names its images by tag (docker.io/calico/*:v3.27.0), not
+# manifest itself names its images by tag (quay.io/calico/*:v3.33.1), not
 # digest.
-CALICO_MANIFEST_SHA256="dbc4d6fdb5ca87978f6d67a43b09094852cd375398cad5c1650c1c462dd58d8b"
+CALICO_MANIFEST_SHA256="3368e62807b949438842e31f46c9b6df741731b4c755d0a622dd062b2cb20495"
 CALICO_MANIFEST_URL="https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/calico.yaml"
 
 # The TLS leaves provision turns into Secrets (<leaf>.crt/.key under
@@ -353,7 +364,7 @@ write_kubeconfig() {
 # a FRESH cluster: an existing one was deleted first (or never existed).
 create_cluster() {
     log_step "Creating kind cluster '${CLUSTER_NAME}' with Calico CNI..."
-    if ! kind create cluster --config="${KIND_CONFIG}" --name="${CLUSTER_NAME}"; then
+    if ! kind create cluster --config="${KIND_CONFIG}" --name="${CLUSTER_NAME}" --image="${KIND_NODE_IMAGE}"; then
         if node_runtime_incapable; then
             provision_failed runtime-incapable
             log_error "The container runtime answers but cannot start a kind node container here (a privileged container with its own hostname failed on the node image). Host-side fix — see docs/TODO.md §G (e.g. runc instead of crun, the nested provider's userns/capabilities, or kind on the host)."
@@ -545,18 +556,17 @@ destroy_for_rebuild() {
 # the node image kind just pulled, never the runtime's wording. True (0) only when
 # the probe RAN and FAILED; no local node image, or a hung probe (124 — the EXIT
 # trap's runtime probe names that), leaves the failure the tree's (`step-failed`).
-NODE_PROBE_IMAGE_RE='(^|/)kindest/node:'
 node_runtime_incapable() {
-    local runtime image rc=0
+    local runtime rc=0
     runtime="$(container_cmd)"
-    image="$("${runtime}" images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null \
-        | grep -m1 -E "${NODE_PROBE_IMAGE_RE}")" || image=""
-    if [[ -z "${image}" ]]; then
+    # The pinned image itself, by its digest reference: a digest-pulled image has
+    # no tag to list, and an older cached node image is not the one that failed.
+    if ! "${runtime}" image inspect "${KIND_NODE_IMAGE}" >/dev/null 2>&1; then
         log_warn "No local kind node image to probe the runtime with; not classifying the kind create failure."
         return 1
     fi
     timeout "${ENV_PROBE_TIMEOUT}" "${runtime}" run --rm --pull=never --privileged \
-        --hostname dt-node-probe --entrypoint /bin/true "${image}" >/dev/null 2>&1 || rc=$?
+        --hostname dt-node-probe --entrypoint /bin/true "${KIND_NODE_IMAGE}" >/dev/null 2>&1 || rc=$?
     (( rc != 0 && rc != 124 ))
 }
 
@@ -671,6 +681,13 @@ provision_check_prerequisites() {
     if ! missing="$(missing_prerequisite)"; then
         provision_failed prerequisite-missing
         log_error "${missing} is not installed on this host."
+        exit 1
+    fi
+    local have
+    have="$(kind version 2>/dev/null | sed -n -E 's/^kind v([0-9]+\.[0-9]+\.[0-9]+).*/\1/p')"
+    if [[ -z "${have}" || "$(printf '%s\n%s\n' "${KIND_MIN_VERSION}" "${have}" | sort -V | head -n1)" != "${KIND_MIN_VERSION}" ]]; then
+        provision_failed prerequisite-missing
+        log_error "kind v${KIND_MIN_VERSION} or newer is required on this host (found: ${have:-unreadable 'kind version'}); the pinned node image ${KIND_NODE_IMAGE%%@*} needs it. See docs/LOCAL_DEVELOPMENT.md."
         exit 1
     fi
     check_prerequisites

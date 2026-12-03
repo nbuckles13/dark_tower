@@ -736,7 +736,8 @@ assert_absent "orphan-scan-listing-prefix-only"      "other-cluster" "$os_out"
 #   STUB_RENEW_WRITES=1    a normal recipe run rewrites mc-webtransport.crt (a renewal)
 #   STUB_RUNTIME_INFO=fail|hang   `podman info` fails / hangs (the shared env classifier)
 #   STUB_READYZ=fail|hang  `kubectl get --raw /readyz` fails / hangs
-#   STUB_NODE_IMAGE        what `podman images` lists (default: nothing)
+#   STUB_NODE_IMAGE        non-empty = the pinned node image is in the local store
+#                          (`podman image inspect` succeeds); default: absent
 #   STUB_NODE_RUN=fail|hang  the node-container probe (`podman run … kindest/node…`) fails / hangs
 #   STUB_CALICO_BYTES      what the curl stub serves for the Calico manifest (the copy's pin is
 #                          the sha256 of the default, "CALICO FIXTURE v1")
@@ -783,7 +784,7 @@ cat > "${PBIN}/kind" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "${MARK}/kind.calls"
 case "\$1 \${2:-}" in
-  "version "*) printf '%s\n' "\${STUB_KIND_VERSION:-kind v0.23.0 go1.22 linux/amd64}" ;;
+  "version "*) printf '%s\n' "\${STUB_KIND_VERSION:-kind v0.33.0 go1.22 linux/amd64}" ;;
   "get clusters")
     [[ -z "\${STUB_KIND_LIST_FAIL:-}" ]] || { echo "kind stub: cannot list" >&2; exit 1; }
     cat "${PSTATE}/clusters" 2>/dev/null || true ;;
@@ -868,8 +869,8 @@ if [[ "\$1" == info ]]; then
     hang) sleep 30; exit 0 ;;
   esac
 fi
-if [[ "\$1" == images ]]; then
-  [[ -z "\${STUB_NODE_IMAGE:-}" ]] || printf 'docker.io/library/busybox:latest\n%s\n' "\${STUB_NODE_IMAGE}"
+if [[ "\$1 \${2:-}" == "image inspect" ]]; then
+  [[ -n "\${STUB_NODE_IMAGE:-}" && "\${3:-}" == "\${STUB_NODE_IMAGE}" ]] || exit 125
 fi
 if [[ "\$1" == run ]]; then
   : > "${MARK}/ran.node-probe"
@@ -1336,7 +1337,13 @@ udp_bound 127.0.0.1 8081; assert_rc "udp-table-other-port-not-held" 1 "$?"
 # the node image fails too -> the host. The probe keyed on exit status; every other outcome
 # stays `step-failed` (the tree's lane — the conservative direction). END TO END once (the
 # specific line + the trap's one-line invariant through main); the other outcomes directly.
-NODE_IMG="docker.io/kindest/node:v1.31.0"
+# The probe runs the PINNED image by its digest reference (a digest-pulled image has no tag).
+NODE_IMG="$(sed -n -E 's/^KIND_NODE_IMAGE="(.*)"$/\1/p' "${REPO_ROOT}/infra/kind/scripts/provision.sh")"
+assert_rc "prov-node-image-digest-pinned" 0 "$([[ "$NODE_IMG" =~ ^kindest/node:v[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$ ]] && echo 0 || echo 1)"
+# ONE Kubernetes minor: the devloop image's kubectl and the node image.
+node_minor="$(sed -E 's/^kindest\/node:v([0-9]+\.[0-9]+)\..*/\1/' <<< "$NODE_IMG")"
+kubectl_minor="$(sed -n -E 's/^ARG KUBECTL_VERSION=v([0-9]+\.[0-9]+)\..*/\1/p' "${REPO_ROOT}/infra/devloop/Dockerfile")"
+assert_status "prov-kubectl-minor-matches-node-image" "$node_minor" "$kubectl_minor"
 make_ptree; reset_marks
 STUB_FAIL_AT=create STUB_NODE_IMAGE="$NODE_IMG" STUB_NODE_RUN=fail prov --yes
 assert_status "prov-runtime-incapable-classified" "PROVISION_FAILED REASON=runtime-incapable STEP=create_cluster" "$P_OUT"
@@ -1364,6 +1371,13 @@ make_ptree; reset_marks
 STUB_NODE_IMAGE="$NODE_IMG" STUB_NODE_RUN=fail ptrap create_cluster
 assert_rc "prov-node-probe-create-ok-rc" 0 "$P_RC"
 assert_no_marker "prov-node-probe-only-on-create-failure" "$MARK" "ran.node-probe"
+assert_status "prov-create-passes-the-pinned-node-image" "--image=${NODE_IMG}" "$(cat "$MARK/kind.calls")"
+# A kind older than KIND_MIN_VERSION is a named prerequisite failure, before any build.
+reset_marks
+STUB_KIND_VERSION="kind v0.20.0 go1.20.4 linux/amd64" ptrap provision_check_prerequisites
+assert_status "prov-old-kind-prerequisite-missing" "PROVISION_FAILED REASON=prerequisite-missing STEP=provision_check_prerequisites" "$P_OUT"
+assert_status "prov-old-kind-names-the-version" "or newer is required on this host (found: 0.20.0)" "$P_OUT"
+assert_no_marker "prov-old-kind-never-creates" "$MARK" "ran.kind_create"
 # No `kind` on the host: a PATH of ONLY the plain tools (no stubs, no host kind/kubectl/
 # runtime), so a real host install cannot leak in and the case always runs.
 PNOKIND_BIN="${WORK}/pbin-nokind"; rm -rf "$PNOKIND_BIN"; mkdir -p "$PNOKIND_BIN"
