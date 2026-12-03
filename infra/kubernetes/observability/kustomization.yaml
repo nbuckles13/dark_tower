@@ -27,6 +27,10 @@ resources:
   # sources outside its own directory -- see the header of that file.
   - ../../docker/prometheus/
 
+# The internal certificate policy (ADR-0041 §1), applied to this base's Certificate(s).
+components:
+  - ../components/internal-tls
+
 # Prometheus server config and alert rules.
 #
 # GENERATED, NOT INLINE, AND THE HASH IS THE POINT. kustomize appends a content
@@ -41,9 +45,6 @@ resources:
 # `../../docker/prometheus/`, which has to live there because kustomize refuses
 # file sources outside its own directory.
 
-# The internal certificate policy (ADR-0041 §1), applied to this base's Certificate(s).
-components:
-  - ../components/internal-tls
 configMapGenerator:
   - name: prometheus-config
     # `namespace:` IS LOAD-BEARING, NOT DECORATION. This kustomization sets no

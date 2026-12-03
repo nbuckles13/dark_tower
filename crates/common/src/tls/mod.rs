@@ -1,0 +1,329 @@
+//! The one internal TLS stack (ADR-0041 §2).
+//!
+//! Every internal link is server-authenticated TLS 1.3: the server presents its
+//! service class's certificate, the client verifies it against the internal CA
+//! bundle **for the service it expects**, and there are no client certificates
+//! (clients authenticate with service tokens). Services do not build rustls
+//! configs themselves; they use the pieces here:
+//!
+//! - [`ServerIdentity`] — a service's certificate and key, re-read from their
+//!   files when they change. It builds the `rustls::ServerConfig`.
+//! - [`TrustBundle`] — the CA bundle, re-read likewise. It builds client
+//!   configs, the tonic connector and the reqwest builder.
+//! - [`VerifyName`] — which name a client checks the server's certificate for.
+//!   This is the heart of the design: the name is the **expected service**, not
+//!   necessarily the address dialled, which is what makes pod-IP dialling,
+//!   `hostNetwork` and port-forwards work without a certificate per address.
+//! - [`TlsListener`] — a TCP listener that completes the handshake before it
+//!   yields a connection; usable by axum (`axum::serve`) and tonic
+//!   (`serve_with_incoming`).
+//! - [`TlsEvent`] — what a service turns into metrics (`common` records none).
+//!
+//! # Invariants
+//!
+//! - TLS 1.3 only, ring provider only (ADR-0027). The `tls12` cargo feature is
+//!   on in the build graph (reqwest enables it), so the version is pinned in
+//!   code, in [`protocol_versions`], and nowhere else.
+//! - Verification is never switched off. There is no "insecure" mode.
+//! - A failed reload keeps the material already loaded and is reported
+//!   ([`TlsEvent::ReloadFailed`]); a missing or unusable file at startup is an
+//!   error.
+
+mod connect;
+mod identity;
+mod listener;
+mod trust;
+
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub use connect::{connect_tls, GrpcTlsConnector};
+pub use identity::ServerIdentity;
+pub use listener::{TlsIncoming, TlsIo, TlsListener, HANDSHAKE_TIMEOUT};
+pub use trust::{TrustBundle, VerifyName};
+
+/// ALPN for gRPC (HTTP/2 only).
+pub const ALPN_H2: &[&[u8]] = &[b"h2"];
+/// ALPN for an HTTP listener that serves both HTTP/2 and HTTP/1.1.
+pub const ALPN_HTTP: &[&[u8]] = &[b"h2", b"http/1.1"];
+
+/// How often loaded files are checked for a change when the caller has no
+/// configured value. A renewed certificate is mounted well before the old one
+/// expires (ADR-0041 §1: renewed 30 days early), so this only bounds how long a
+/// process keeps serving the previous one.
+pub const DEFAULT_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Errors loading or building TLS material.
+#[derive(Debug, thiserror::Error)]
+pub enum TlsError {
+    /// A certificate, key or bundle file could not be read.
+    #[error("cannot read {what} {}: {source}", path.display())]
+    Read {
+        /// What the file is ("certificate", "private key", "CA bundle").
+        what: &'static str,
+        /// The file.
+        path: PathBuf,
+        /// The underlying error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A file was read but its content is not usable.
+    #[error("{}: {reason}", path.display())]
+    Invalid {
+        /// The file.
+        path: PathBuf,
+        /// Why it is unusable. Never contains key material.
+        reason: String,
+    },
+    /// A rustls configuration could not be built.
+    #[error("TLS configuration: {0}")]
+    Config(String),
+}
+
+/// Which loaded material an event is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Material {
+    /// The service's own certificate and key.
+    Certificate,
+    /// The CA bundle.
+    CaBundle,
+}
+
+impl Material {
+    /// Bounded label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Certificate => "certificate",
+            Self::CaBundle => "ca_bundle",
+        }
+    }
+}
+
+/// Which end of a handshake this process was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// This process accepted the connection.
+    Server,
+    /// This process dialled.
+    Client,
+}
+
+impl Side {
+    /// Bounded label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Server => "server",
+            Self::Client => "client",
+        }
+    }
+}
+
+/// Why a handshake failed. A closed set, so it is safe as a metric label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeFailure {
+    /// The certificate is not signed by a CA in the bundle.
+    UnknownCa,
+    /// The certificate is valid but not for the expected service name.
+    WrongName,
+    /// The certificate is expired or not yet valid.
+    Expired,
+    /// Any other certificate problem (bad encoding, wrong usage, revoked).
+    BadCertificate,
+    /// The peer did not speak TLS (for example a plaintext client).
+    NotTls,
+    /// The peer rejected us with a TLS alert.
+    PeerAlert,
+    /// No common protocol version, cipher suite or ALPN protocol.
+    NoCommonParameters,
+    /// The handshake did not complete in time.
+    Timeout,
+    /// The connection failed or closed mid-handshake.
+    Io,
+    /// Anything else.
+    Other,
+}
+
+impl HandshakeFailure {
+    /// Bounded label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownCa => "unknown_ca",
+            Self::WrongName => "wrong_name",
+            Self::Expired => "expired",
+            Self::BadCertificate => "bad_certificate",
+            Self::NotTls => "not_tls",
+            Self::PeerAlert => "peer_alert",
+            Self::NoCommonParameters => "no_common_parameters",
+            Self::Timeout => "timeout",
+            Self::Io => "io",
+            Self::Other => "other",
+        }
+    }
+
+    /// Classify a rustls error.
+    #[must_use]
+    pub fn from_rustls(error: &rustls::Error) -> Self {
+        use rustls::{CertificateError, Error};
+        match error {
+            Error::InvalidCertificate(cert) => match cert {
+                // BadSignature: a CA with a trusted CA's name but another key.
+                CertificateError::UnknownIssuer | CertificateError::BadSignature => Self::UnknownCa,
+                CertificateError::NotValidForName
+                | CertificateError::NotValidForNameContext { .. } => Self::WrongName,
+                CertificateError::Expired
+                | CertificateError::ExpiredContext { .. }
+                | CertificateError::NotValidYet
+                | CertificateError::NotValidYetContext { .. } => Self::Expired,
+                _ => Self::BadCertificate,
+            },
+            Error::InvalidMessage(_) | Error::InappropriateMessage { .. } => Self::NotTls,
+            Error::AlertReceived(_) => Self::PeerAlert,
+            Error::NoApplicationProtocol | Error::PeerIncompatible(_) => Self::NoCommonParameters,
+            _ => Self::Other,
+        }
+    }
+
+    /// Classify the I/O error a tokio-rustls handshake returns: a rustls error
+    /// if one is inside it, otherwise an I/O failure.
+    #[must_use]
+    pub fn from_io(error: &std::io::Error) -> Self {
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+            .map_or(Self::Io, Self::from_rustls)
+    }
+}
+
+/// Something a service may want to count. `common` records no metrics; a
+/// service passes a [`TlsEventCallback`] and maps these to its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsEvent {
+    /// The service certificate was loaded (at startup, and after each change).
+    CertificateLoaded {
+        /// The leaf certificate's expiry, in seconds since the Unix epoch.
+        not_after_unix: i64,
+    },
+    /// The CA bundle was loaded (at startup, and after each change).
+    CaBundleLoaded {
+        /// How many CA certificates it holds.
+        ca_count: usize,
+    },
+    /// Changed files could not be loaded; the previous material stays in use.
+    ReloadFailed {
+        /// Which material.
+        material: Material,
+    },
+    /// A handshake failed.
+    HandshakeFailed {
+        /// Which end this process was.
+        side: Side,
+        /// Why.
+        reason: HandshakeFailure,
+    },
+}
+
+/// Receives [`TlsEvent`]s. Must be cheap and must not block.
+pub type TlsEventCallback = Arc<dyn Fn(TlsEvent) + Send + Sync>;
+
+/// Optional event sink shared by the pieces of this module.
+#[derive(Clone, Default)]
+pub(crate) struct Events(Option<TlsEventCallback>);
+
+impl Events {
+    pub(crate) fn new(callback: Option<TlsEventCallback>) -> Self {
+        Self(callback)
+    }
+
+    pub(crate) fn emit(&self, event: TlsEvent) {
+        if let Some(callback) = &self.0 {
+            callback(event);
+        }
+    }
+}
+
+impl std::fmt::Debug for Events {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Events(<callback>)"
+        } else {
+            "Events(none)"
+        })
+    }
+}
+
+/// The ring provider. The only one (ADR-0027).
+pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// TLS 1.3 only. The ONE place the protocol version is chosen.
+pub(crate) fn protocol_versions() -> &'static [&'static rustls::SupportedProtocolVersion] {
+    static VERSIONS: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
+    &VERSIONS
+}
+
+/// Material that is re-read from its files when they change.
+pub(crate) trait Reloadable: Send + Sync + 'static {
+    /// Re-read the files. `Ok(true)` if new material was loaded, `Ok(false)` if
+    /// nothing changed. Emits the matching [`TlsEvent`] itself.
+    fn reload(&self) -> Result<bool, TlsError>;
+}
+
+/// A zero reload interval would panic inside the spawned loop, after `load`
+/// returned `Ok`, and silently end reloading. Refuse it up front.
+pub(crate) fn check_reload_interval(interval: Duration) -> Result<(), TlsError> {
+    if interval.is_zero() {
+        return Err(TlsError::Config(
+            "the TLS reload interval must be greater than zero".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Check `target`'s files every `interval` (non-zero: [`check_reload_interval`])
+/// until it is dropped. A failed reload is logged and reported by `reload`
+/// itself; the loop carries on.
+pub(crate) fn spawn_reload_loop<T: Reloadable>(target: &Arc<T>, interval: Duration) {
+    let weak = Arc::downgrade(target);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await; // the first tick is immediate; the load just happened
+        loop {
+            ticker.tick().await;
+            let Some(target) = weak.upgrade() else {
+                return;
+            };
+            // Small files, but still file I/O: keep it off the async workers.
+            match tokio::task::spawn_blocking(move || target.reload()).await {
+                Ok(Ok(true)) => tracing::info!(target: "common.tls", "TLS material reloaded"),
+                Ok(Ok(false)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(target: "common.tls", %error, "TLS reload failed; keeping the loaded material");
+                }
+                Err(error) => {
+                    tracing::warn!(target: "common.tls", %error, "TLS reload task failed");
+                }
+            }
+        }
+    });
+}
+
+/// Read a file, naming it in the error.
+pub(crate) fn read_file(what: &'static str, path: &std::path::Path) -> Result<Vec<u8>, TlsError> {
+    std::fs::read(path).map_err(|source| TlsError::Read {
+        what,
+        path: path.to_path_buf(),
+        source,
+    })
+}

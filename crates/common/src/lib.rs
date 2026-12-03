@@ -31,6 +31,10 @@ pub mod jwt;
 /// Module for OAuth 2.0 token management with automatic refresh
 pub mod token_manager;
 
+/// The one internal TLS stack (ADR-0041 §2): server-authenticated TLS 1.3 for
+/// every internal link.
+pub mod tls;
+
 /// Shared types for internal meeting/guest token requests (GC <-> AC)
 pub mod meeting_token;
 

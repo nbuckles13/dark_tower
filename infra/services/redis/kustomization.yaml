@@ -7,6 +7,10 @@ resources:
   - network-policy.yaml
   - certificate.yaml
 
+# The internal certificate policy (ADR-0041 §1), applied to this base's Certificate(s).
+components:
+  - ../../kubernetes/components/internal-tls
+
 # Content-addressed configuration (ADR-0038 §2): generated, so kustomize
 # appends a hash of the data to the name and rewrites the volume reference;
 # editing the config file changes the pod template and rolls the pod.
@@ -20,9 +24,6 @@ resources:
 # The value must be URL-safe (it is embedded unencoded). Development password —
 # override in production via external-secrets or sealed-secrets.
 
-# The internal certificate policy (ADR-0041 §1), applied to this base's Certificate(s).
-components:
-  - ../../kubernetes/components/internal-tls
 secretGenerator:
   - name: redis-secrets
     namespace: dark-tower
