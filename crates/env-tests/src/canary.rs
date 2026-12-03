@@ -13,7 +13,7 @@
 //! let canary = CanaryPod::deploy("dark-tower").await?;
 //!
 //! // Test if the canary can reach a target URL
-//! let can_reach = canary.can_reach("http://ac-service:8082/health").await;
+//! let can_reach = canary.can_reach("ac-service", 8082).await;
 //!
 //! // Explicit, asserted cleanup (Drop is only a backstop)
 //! canary.cleanup().await?;
@@ -475,11 +475,30 @@ impl CanaryPod {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
 
-    /// Test if the canary pod can reach a target URL (wget `--spider`, 5s).
+    /// Test if the canary pod can open a TCP connection to `host:port`
+    /// (`nc -z`, 5s). `true` if it connects, `false` if blocked or timed out.
     ///
-    /// `true` if the target is reachable, `false` if blocked/timeout.
-    pub async fn can_reach(&self, target_url: &str) -> bool {
-        self.wget(target_url, true).await.is_some()
+    /// A TCP connect, not an HTTP request: what a `NetworkPolicy` decides is
+    /// whether the connection is allowed, and that does not depend on whether
+    /// the listener speaks TLS (ADR-0041) or on the canary trusting its
+    /// certificate.
+    pub async fn can_reach(&self, host: &str, port: u16) -> bool {
+        let port = port.to_string();
+        kubectl(&[
+            "exec",
+            &self.name,
+            "-n",
+            &self.namespace,
+            "--",
+            "nc",
+            "-z",
+            "-w",
+            "5",
+            host,
+            &port,
+        ])
+        .await
+        .is_ok_and(|o| o.status.success())
     }
 
     /// Full HTTP GET from inside the canary; `Some(body)` on success.

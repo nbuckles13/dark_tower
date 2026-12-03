@@ -5,6 +5,7 @@ use ac_service::config::{self, Config};
 use ac_service::handlers::auth_handler::AppState;
 use ac_service::services::{key_management_service, registration_service};
 use ac_service::{observability, routes};
+use axum::serve::ListenerExt;
 use common::secret::ExposeSecret;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -174,6 +175,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Parse bind address before moving config
     let bind_address = config.bind_address.clone();
+    let internal_tls_cert_path = config.internal_tls_cert_path.clone();
+    let internal_tls_key_path = config.internal_tls_key_path.clone();
     let drain_seconds = config.drain_seconds;
 
     // Create application state
@@ -197,9 +200,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Start server with graceful shutdown support
     // ADR-0012: 30s graceful shutdown drain period
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    // ADR-0041: the listener serves TLS with AC's class certificate, re-read
+    // from its mounted files on renewal. There is no plaintext listener; missing
+    // or unusable certificate files stop startup here.
+    let on_tls_event: common::tls::TlsEventCallback =
+        Arc::new(observability::metrics::record_tls_event);
+    let identity = common::tls::ServerIdentity::load(
+        &internal_tls_cert_path,
+        &internal_tls_key_path,
+        common::tls::DEFAULT_RELOAD_INTERVAL,
+        Some(Arc::clone(&on_tls_event)),
+    )
+    .map_err(|e| {
+        error!("Failed to load the TLS certificate: {}", e);
+        e
+    })?;
+    let listener = common::tls::TlsListener::bind(
+        addr,
+        identity.server_config(common::tls::ALPN_HTTP)?,
+        Some(on_tls_event),
+    )
+    .await?;
     axum::serve(
-        listener,
+        // `tap_io` is what gives a custom listener axum's `ConnectInfo<SocketAddr>`.
+        listener.tap_io(|_| {}),
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal(drain_seconds))

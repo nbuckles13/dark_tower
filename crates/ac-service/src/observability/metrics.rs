@@ -141,6 +141,39 @@ pub fn record_key_rotation(status: &str) {
     counter!("ac_key_rotation_total", "status" => status.to_string()).increment(1);
 }
 
+/// Record an internal-TLS event (ADR-0041 §7) from `common::tls`.
+///
+/// Metrics: `ac_tls_handshake_failures_total{side, reason}`,
+/// `ac_tls_reloads_total{material, outcome}`,
+/// `ac_tls_certificate_not_after_seconds`. Every label value comes from a
+/// closed enum in `common::tls`.
+pub fn record_tls_event(event: common::tls::TlsEvent) {
+    use common::tls::{Material, TlsEvent};
+    match event {
+        TlsEvent::CertificateLoaded { not_after_unix } => {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a Unix timestamp in seconds is far below f64's exact-integer range"
+            )]
+            gauge!("ac_tls_certificate_not_after_seconds").set(not_after_unix as f64);
+            counter!("ac_tls_reloads_total", "material" => Material::Certificate.as_str(), "outcome" => "success")
+                .increment(1);
+        }
+        TlsEvent::CaBundleLoaded { .. } => {
+            counter!("ac_tls_reloads_total", "material" => Material::CaBundle.as_str(), "outcome" => "success")
+                .increment(1);
+        }
+        TlsEvent::ReloadFailed { material } => {
+            counter!("ac_tls_reloads_total", "material" => material.as_str(), "outcome" => "error")
+                .increment(1);
+        }
+        TlsEvent::HandshakeFailed { side, reason } => {
+            counter!("ac_tls_handshake_failures_total", "side" => side.as_str(), "reason" => reason.as_str())
+                .increment(1);
+        }
+    }
+}
+
 /// Update signing key age gauge
 ///
 /// Metric: `ac_signing_key_age_days`
@@ -422,6 +455,8 @@ fn is_uuid(s: &str) -> bool {
 // are catalog-marked `Zero-init: exempt` and NOT touched here.
 // ============================================================================
 
+/// `ac_tls_reloads_total{outcome}`. Emit site: `record_tls_event`, fixed literals.
+const TLS_RELOAD_OUTCOMES: &[&str] = &["success", "error"];
 /// `status` on the success/error-shaped counters. Emit sites: fixed literals.
 const STATUS_SUCCESS_ERROR: &[&str] = &["success", "error"];
 /// `ac_token_issuance_total{grant_type}` — closed at emit site: all call sites
@@ -521,6 +556,18 @@ const AC_DB_QUERY_PAIRS: &[(&str, &str)] = &[
 /// `dt-guard:zero-init-entrypoint`.
 // dt-guard:zero-init-entrypoint
 pub fn zero_initialize_counters() {
+    for side in common::tls::Side::ALL {
+        for reason in common::tls::HandshakeFailure::ALL {
+            counter!("ac_tls_handshake_failures_total", "side" => side.as_str(), "reason" => reason.as_str())
+                .increment(0);
+        }
+    }
+    for material in common::tls::Material::ALL {
+        for outcome in TLS_RELOAD_OUTCOMES {
+            counter!("ac_tls_reloads_total", "material" => material.as_str(), "outcome" => *outcome)
+                .increment(0);
+        }
+    }
     for gt in GRANT_TYPES {
         for st in STATUS_SUCCESS_ERROR {
             counter!("ac_token_issuance_total", "grant_type" => *gt, "status" => *st).increment(0);

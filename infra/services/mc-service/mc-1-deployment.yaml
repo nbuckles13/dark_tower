@@ -95,6 +95,12 @@ spec:
             configMapKeyRef:
               name: mc-service-config
               key: AC_JWKS_URL
+        # ADR-0041: the internal CA bundle (the internal-ca volume).
+        - name: INTERNAL_CA_BUNDLE_PATH
+          valueFrom:
+            configMapKeyRef:
+              name: mc-service-config
+              key: INTERNAL_CA_BUNDLE_PATH
         # REDIS_URL is COMPOSED from the password's one owner, redis-secrets
         # (infra/services/redis/kustomization.yaml's secretGenerator; content-addressed, so a
         # password change rolls MC) — never a second literal copy. Dependent env
@@ -114,7 +120,7 @@ spec:
               key: MC_BINDING_TOKEN_SECRET
         # OAuth 2.0 client credentials for AC authentication (ADR-0010)
         - name: AC_ENDPOINT
-          value: "http://ac-service.dark-tower:8082"
+          value: "https://ac-service.dark-tower:8082"
         - name: MC_CLIENT_ID
           value: "meeting-controller"
         - name: MC_CLIENT_SECRET
@@ -465,6 +471,9 @@ spec:
         - name: mc-tls
           mountPath: /etc/mc-tls
           readOnly: true
+        - name: internal-ca
+          mountPath: /etc/internal-ca
+          readOnly: true
       volumes:
       - name: tmp
         emptyDir: {}
@@ -472,3 +481,9 @@ spec:
         secret:
           secretName: mc-service-tls
           defaultMode: 0400
+      # The internal CA bundle (ADR-0041 §1), published by trust-manager. Not a
+      # kustomize-generated ConfigMap: its content changes in place when a CA is
+      # added or rotated, and the service re-reads it without a restart.
+      - name: internal-ca
+        configMap:
+          name: internal-ca-bundle

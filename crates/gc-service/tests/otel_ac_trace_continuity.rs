@@ -60,8 +60,8 @@ async fn ac_client_meeting_token_request_carries_active_span_traceparent() {
         .await;
 
     let token_receiver = test_token_receiver("test-service-token");
-    let client =
-        AcClient::new(mock_server.uri(), token_receiver).expect("AcClient should construct");
+    let client = AcClient::new(mock_server.uri(), token_receiver, reqwest::Client::new())
+        .expect("AcClient should construct");
 
     let request = MeetingTokenRequest {
         subject_user_id: Uuid::from_u128(1),
@@ -136,8 +136,8 @@ async fn ac_client_guest_token_request_carries_active_span_traceparent() {
         .await;
 
     let token_receiver = test_token_receiver("test-service-token");
-    let client =
-        AcClient::new(mock_server.uri(), token_receiver).expect("AcClient should construct");
+    let client = AcClient::new(mock_server.uri(), token_receiver, reqwest::Client::new())
+        .expect("AcClient should construct");
 
     let request = gc_service::services::ac_client::GuestTokenRequest {
         guest_id: Uuid::from_u128(100),

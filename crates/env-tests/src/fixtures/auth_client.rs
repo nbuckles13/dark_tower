@@ -305,7 +305,9 @@ impl AuthClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
-            http_client: Client::new(),
+            http_client: crate::cluster::internal_http_client_builder()
+                .build()
+                .unwrap_or_else(|e| panic!("could not build the AC HTTP client: {e}")),
             calls: AtomicUsize::new(0),
         }
     }

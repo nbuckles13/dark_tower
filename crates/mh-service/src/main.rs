@@ -362,10 +362,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Spawning TokenManager for AC authentication..."
     );
 
-    let token_config = TokenManagerConfig::from_url(
+    // ADR-0041: internal links are TLS-only. A plaintext URL stops startup, and
+    // every client of an internal server is built from the CA bundle.
+    config
+        .require_tls_internal_urls()
+        .map_err(|e| MhError::Config(e.to_string()))?;
+    let trust = common::tls::TrustBundle::load(
+        &config.internal_ca_bundle_path,
+        common::tls::DEFAULT_RELOAD_INTERVAL,
+        None,
+    )
+    .map_err(|e| {
+        error!(error = %e, "Failed to load the internal CA bundle");
+        MhError::Config(format!("internal CA bundle: {e}"))
+    })?;
+
+    let token_config = TokenManagerConfig::new_secure(
         config.ac_endpoint.clone(),
         config.client_id.clone(),
         config.client_secret.clone(),
+        Arc::clone(&trust),
     )
     .map_err(|e| {
         error!(error = %e, "Failed to create TokenManager config");
@@ -400,10 +416,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ac_jwks_url = %config.ac_jwks_url,
         "Initializing JWKS client..."
     );
-    let jwks_client = Arc::new(JwksClient::new(config.ac_jwks_url.clone()).map_err(|e| {
-        error!(error = %e, "Failed to create JWKS client");
-        MhError::Config(format!("JWKS client creation failed: {e}"))
-    })?);
+    let jwks_http = trust
+        .http_client_builder(&common::tls::VerifyName::Dialled)
+        .map_err(|e| MhError::Config(format!("JWKS client creation failed: {e}")))?
+        .build()
+        .map_err(|e| {
+            error!(error = %e, "Failed to create JWKS client");
+            MhError::Config(format!("JWKS client creation failed: {e}"))
+        })?;
+    let jwks_client = Arc::new(JwksClient::with_http_client(
+        config.ac_jwks_url.clone(),
+        jwks_http,
+    ));
 
     info!("JWKS client initialized");
 

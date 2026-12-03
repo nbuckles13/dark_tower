@@ -1110,10 +1110,11 @@ kubectl exec -it deployment/gc-service -n dark-tower -- \
 |----------|----------|-------------|---------|---------|
 | `REDIS_URL` | **Yes** | Redis connection URL for session state. Supplied from the `mc-service-secrets` Secret. | None | `redis://:pw@redis.dark-tower:6379` |
 | `MC_BINDING_TOKEN_SECRET` | **Yes** | Base64 master secret for binding-token HMAC (ADR-0023). From `mc-service-secrets`. | None | `openssl rand -base64 32` |
-| `AC_ENDPOINT` | **Yes** | Auth Controller endpoint for OAuth token acquisition (ADR-0010). | None | `http://ac-service.dark-tower:8082` |
+| `AC_ENDPOINT` | **Yes** | Auth Controller endpoint for OAuth token acquisition (ADR-0010). Must be `https://` (ADR-0041): a plaintext URL stops startup. | None | `https://ac-service.dark-tower:8082` |
 | `MC_CLIENT_ID` | **Yes** | OAuth client ID for MC's client-credentials flow to AC. | None | `meeting-controller` |
 | `MC_CLIENT_SECRET` | **Yes** | OAuth client secret. From `mc-service-secrets`. | None | `<secret>` |
-| `AC_JWKS_URL` | **Yes** | AC JWKS endpoint for meeting-token validation. Validated at load: must start `http://` or `https://`. | None | `http://ac-service.dark-tower:8082/.well-known/jwks.json` |
+| `AC_JWKS_URL` | **Yes** | AC JWKS endpoint for meeting-token validation. Must be `https://` (ADR-0041): a plaintext URL stops startup. | None | `https://ac-service.dark-tower:8082/.well-known/jwks.json` |
+| `INTERNAL_CA_BUNDLE_PATH` | **Yes** | The internal CA bundle MC verifies internal servers against (ADR-0041): the mounted `internal-ca-bundle` ConfigMap. Re-read when it changes. | None | `/etc/internal-ca/ca-bundle.pem` |
 | `MC_TLS_CERT_PATH` | **Yes** | PEM cert for the WebTransport server. File existence is checked at startup, so a *malformed or empty* Secret is a load failure rather than a runtime error. A **missing** `mc-service-tls` never reaches this check — the mount blocks first (`FailedMount`, no logs). | None | `/etc/mc-tls/tls.crt` |
 | `MC_TLS_KEY_PATH` | **Yes** | PEM private key for the WebTransport server. Existence checked at startup, with the same caveat as `MC_TLS_CERT_PATH` above. | None | `/etc/mc-tls/tls.key` |
 | `MC_GRPC_ADVERTISE_ADDRESS` | **Yes** | Address GC uses to reach this pod's gRPC. Built from the downward-API `POD_IP`. | None | `http://$(POD_IP):50052` |
@@ -1399,7 +1400,8 @@ data:
   MC_WEBTRANSPORT_BIND_ADDRESS: "0.0.0.0:4433"
   MC_REGION: "local"
   GC_GRPC_URL: "http://gc-service.dark-tower:50051"
-  AC_JWKS_URL: "http://ac-service.dark-tower:8082/.well-known/jwks.json"
+  AC_JWKS_URL: "https://ac-service.dark-tower:8082/.well-known/jwks.json"
+  INTERNAL_CA_BUNDLE_PATH: "/etc/internal-ca/ca-bundle.pem"
   MC_TLS_CERT_PATH: "/etc/mc-tls/tls.crt"
   MC_TLS_KEY_PATH: "/etc/mc-tls/tls.key"
   OTEL_ENABLED: "false"

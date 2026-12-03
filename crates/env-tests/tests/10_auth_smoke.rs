@@ -139,7 +139,9 @@ async fn test_rate_limiting_enabled() {
     // The AC service should expose rate limit metrics via the /metrics endpoint
     let metrics_url = format!("{}/metrics", cluster.ac_base_url);
 
-    let client = reqwest::Client::new();
+    let client = env_tests::cluster::internal_http_client_builder()
+        .build()
+        .expect("AC HTTP client");
     let metrics_response = client.get(&metrics_url).send().await;
 
     match metrics_response {

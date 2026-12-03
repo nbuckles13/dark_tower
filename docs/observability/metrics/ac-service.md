@@ -68,6 +68,40 @@ All AC service metrics follow ADR-0011 naming conventions with the `ac_` prefix.
 
 ---
 
+## Internal TLS Metrics (ADR-0041 §7)
+
+Recorded by `observability::metrics::record_tls_event` from the events of the shared TLS
+stack (`common::tls`). Every label value is a variant of a closed enum there.
+
+### `ac_tls_handshake_failures_total`
+- **Type**: Counter
+- **Description**: TLS handshakes on an internal link that failed
+- **Labels**:
+  - `side`: which end AC was (`server` = an inbound connection to AC's listener, `client` = AC dialling)
+  - `reason`: `unknown_ca`, `wrong_name`, `expired`, `bad_certificate`, `not_tls`, `peer_alert`, `no_common_parameters`, `timeout`, `io`, `other`
+- **Cardinality**: Low (2 sides × 10 reasons = 20 series)
+- **Usage**: `side="server", reason="not_tls"` is a plaintext client of AC (a caller or probe not yet on TLS); `reason="peer_alert"` on the server side is a caller refusing AC's certificate (wrong CA bundle or expected name). Alert: `ACTlsHandshakeFailures`
+- **Call Sites**: `common::tls::TlsListener` (server side)
+
+### `ac_tls_reloads_total`
+- **Type**: Counter
+- **Description**: Loads of TLS material from its mounted files: once at startup and once per change
+- **Labels**:
+  - `material`: `certificate` (AC's server certificate and key), `ca_bundle`
+  - `outcome`: `success`, `error` (the changed files could not be loaded; the previous material stays in use)
+- **Cardinality**: Low (2 × 2 = 4 series)
+- **Usage**: `outcome="error"` means a renewed certificate is not being served. Alert: `ACTlsReloadFailures`
+- **Call Sites**: `common::tls::ServerIdentity`
+
+### `ac_tls_certificate_not_after_seconds`
+- **Type**: Gauge
+- **Description**: Expiry of the server certificate this process has loaded, in seconds since the Unix epoch
+- **Labels**: None
+- **Usage**: `ac_tls_certificate_not_after_seconds - time()` is the time left. cert-manager renews 30 days before expiry, so less than 14 days left means renewal or reload is broken. Alert: `ACTlsCertificateExpiringSoon`
+- **Call Sites**: `common::tls::ServerIdentity` (startup and each reload)
+
+---
+
 ## Key Management Metrics
 
 ### `ac_key_rotation_total`

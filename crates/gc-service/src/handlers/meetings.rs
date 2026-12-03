@@ -942,6 +942,7 @@ fn create_ac_client(state: &AppState) -> Result<AcClient, GcError> {
     AcClient::new(
         state.config.ac_internal_url.clone(),
         state.token_receiver.clone(),
+        state.ac_http.clone(),
     )
 }
 

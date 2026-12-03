@@ -448,7 +448,13 @@ pub fn generate_port_map(
     };
 
     let mut container_urls = HashMap::new();
-    container_urls.insert("ac".to_string(), format!("http://{host}:{}", ports.ac_http));
+    // AC serves TLS only (ADR-0041). The scheme's home is the tree-side consumers
+    // (scripts/layer7.sh, infra/devloop/dev-cluster), which apply it whatever this
+    // prints; `https` here keeps the map honest for anyone reading it directly.
+    container_urls.insert(
+        "ac".to_string(),
+        format!("https://{host}:{}", ports.ac_http),
+    );
     container_urls.insert("gc".to_string(), format!("http://{host}:{}", ports.gc_http));
     container_urls.insert(
         "prometheus".to_string(),
@@ -463,7 +469,7 @@ pub fn generate_port_map(
     let mut host_urls = HashMap::new();
     host_urls.insert(
         "ac".to_string(),
-        format!("http://localhost:{}", ports.ac_http),
+        format!("https://localhost:{}", ports.ac_http),
     );
     host_urls.insert(
         "gc".to_string(),

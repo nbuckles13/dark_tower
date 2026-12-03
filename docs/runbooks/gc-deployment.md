@@ -653,8 +653,9 @@ possibly the "hit its per-tick batch cap" WARN. This is expected, not a bug.
 | Variable | Required | Description | Default | Example |
 |----------|----------|-------------|---------|---------|
 | `DATABASE_URL` | **Yes** | PostgreSQL connection string with TLS | None | `postgresql://gc_user:password@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full` |
-| `AC_JWKS_URL` | **Yes** | Authentication Controller JWKS endpoint | None | `http://ac-service.dark-tower.svc.cluster.local:8082/.well-known/jwks.json` |
-| `AC_INTERNAL_URL` | **Yes** | Authentication Controller base URL (service token + meeting/guest token requests) | None | `http://ac-service.dark-tower:8082` |
+| `AC_JWKS_URL` | **Yes** | Authentication Controller JWKS endpoint. Must be `https://` (ADR-0041): a plaintext URL stops startup. | None | `https://ac-service.dark-tower:8082/.well-known/jwks.json` |
+| `AC_INTERNAL_URL` | **Yes** | Authentication Controller base URL (service token + meeting/guest token requests). Must be `https://` (ADR-0041). | None | `https://ac-service.dark-tower:8082` |
+| `INTERNAL_CA_BUNDLE_PATH` | **Yes** | The internal CA bundle GC verifies internal servers against (ADR-0041): the mounted `internal-ca-bundle` ConfigMap. Re-read when it changes. | None | `/etc/internal-ca/ca-bundle.pem` |
 | `GC_CLIENT_ID` | **Yes** | OAuth client ID for GC service | None | `gc-service` |
 | `GC_CLIENT_SECRET` | **Yes** | OAuth client secret for GC service | None | Secret value |
 | `BIND_ADDRESS` | **Yes** | TCP bind address for the HTTP server | Reference `0.0.0.0:8080` (config.env) | `0.0.0.0:8080` |
@@ -804,7 +805,7 @@ metadata:
   name: gc-service-config
   namespace: dark-tower
 data:
-  AC_JWKS_URL: "http://ac-service.dark-tower.svc.cluster.local:8082/.well-known/jwks.json"
+  AC_JWKS_URL: "https://ac-service.dark-tower:8082/.well-known/jwks.json"
   AC_TOKEN_URL: "http://ac-service.dark-tower.svc.cluster.local:8082/api/v1/auth/service/token"
   GC_CLIENT_ID: "gc-service"
   JWT_CLOCK_SKEW_SECONDS: "60"
@@ -909,7 +910,7 @@ kubectl describe networkpolicy gc-service -n dark-tower
 kubectl get pods -n dark-tower -l app=ac-service
 
 # Test JWKS endpoint directly
-kubectl exec -it <gc-pod> -n dark-tower -- curl -i $AC_JWKS_URL
+kubectl exec -it <gc-pod> -n dark-tower -- curl -i --cacert /etc/internal-ca/ca-bundle.pem $AC_JWKS_URL
 
 # Check GC logs for JWKS errors
 kubectl logs deployment/gc-service -n dark-tower --tail=100 | grep -i "jwks"

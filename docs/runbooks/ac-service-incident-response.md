@@ -596,11 +596,47 @@ kubectl logs -n dark-tower -l app=ac-service --tail=2000 | grep -i "failed to lo
 
 **Deploy/revert note (registration limiter)**: during a rollout or a revert across the 2026-10-04 web-stack/OTel upgrade, the per-IP registration limiter undercounts for up to one `registration_rate_limit_window_minutes`: the old binary counts `user_login` rows, the new one counts `user_registered` + `user_registration_failed`, and each ignores the other's rows. A short burst of registrations passing right after a deploy or revert is expected, not an incident.
 
+<a id="internal-tls"></a>
+
+### Scenario 8: Internal TLS (certificate, reload, handshakes)
+
+AC's listener serves TLS only (ADR-0041): its certificate is Secret `ac-service-internal-tls`, issued by cert-manager from ClusterIssuer `internal-ca`, mounted at `/etc/internal-tls` and re-read by AC when it changes. Callers (GC, MC, MH, Prometheus, probes) verify it against ConfigMap `internal-ca-bundle`.
+
+**Alerts** (`infra/docker/prometheus/rules/ac-alerts.yaml`):
+
+| Alert | Means |
+|---|---|
+| `ACTlsCertificateExpiringSoon` | A pod's loaded certificate has under 14 days left. Renewal (30 days ahead) or reload did not happen. |
+| `ACTlsReloadFailures` | Changed certificate or bundle files could not be loaded; the previous material is still served. |
+| `ACTlsHandshakeFailures` | A steady rate of refused inbound handshakes, by `reason` (not `io` / `timeout`). |
+
+**Triage**:
+
+1. **Is the certificate being renewed?** `kubectl get certificate -n dark-tower ac-service-internal-tls` — `READY` must be `True` and `kubectl describe` shows the renewal time. Not Ready: check `kubectl -n cert-manager logs deploy/cert-manager` and that ClusterIssuer `internal-ca` is Ready.
+2. **Renewed but not loaded** (`ACTlsReloadFailures`, or expiry alert with a Ready Certificate): AC logs `TLS reload failed` with the file and reason. A pod that cannot load the new files is fixed by a restart (`kubectl rollout restart statefulset/ac-service -n dark-tower`), which loads them at startup — or fails loudly if they are genuinely unusable.
+3. **Handshake failures by reason** (`ac_tls_handshake_failures_total{side="server"}`):
+   - `not_tls`: a caller is speaking plaintext to 8082 — a client or probe still configured with `http://`.
+   - `peer_alert`: a caller refused AC's certificate — its CA bundle is stale (`kubectl get configmap -n <ns> internal-ca-bundle`) or it expects a different service name.
+   - `timeout` / `io`: connections opened and closed without a handshake — TCP reachability checks (load balancer health checks, test port probes), scanners, a restarting caller. Expected background; the alert excludes them.
+4. **Callers failing** show it on their side as JWKS-fetch or token-refresh errors; the handshake reason on AC's side names the cause.
+
+```bash
+kubectl get certificate,certificaterequest -n dark-tower
+kubectl get bundle internal-ca-bundle
+# What a client sees (from a pod with the bundle mounted):
+openssl s_client -connect ac-service.dark-tower:8082 -servername ac-service.dark-tower \
+  -CAfile /etc/internal-ca/ca-bundle.pem </dev/null
+```
+
+**Escalation**: Infrastructure for cert-manager / trust-manager faults; Security if a certificate was issued that should not have been.
+
 ---
 
 ## Diagnostic Commands
 
 ### Quick Health Check
+
+> **AC serves TLS only (ADR-0041), on port 8082** — health, readiness, metrics and the API alike. From a pod that mounts the internal CA bundle: `curl --cacert /etc/internal-ca/ca-bundle.pem https://ac-service.dark-tower:8082/health`. From a host with a port-forward or the Kind host port, dial the forwarded address and verify the AC service: `curl --cacert ca-bundle.pem --connect-to ac-service.dark-tower.svc.cluster.local:8082:localhost:8082 https://ac-service.dark-tower.svc.cluster.local:8082/health` (bundle: `kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\.pem}'`). The `curl http://ac-service:8080|9090/...` examples elsewhere in this runbook predate this and also name ports AC does not listen on; read them as that command against `https://…:8082` (`docs/TODO.md` §Documentation Hygiene).
 
 ```bash
 # Check service health

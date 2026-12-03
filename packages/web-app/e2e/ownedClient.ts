@@ -31,7 +31,7 @@
 // are handed in, so the node tier (`tests/ownedClient.test.ts`) drives the whole
 // exchange hermetically. `gcFleet.ts` wires the real ones.
 
-import type { BootstrapAdminCredential } from './env.js';
+import type { BootstrapAdminCredential, InternalFetch } from './env.js';
 
 /** A service client this process created and owns. Never print `clientSecret`. */
 export interface OwnedClient {
@@ -54,7 +54,7 @@ export interface AcAdminDeps {
   /** AC's bootstrap admin credential (`env.ts:bootstrapAdminCredential`). */
   readonly admin: BootstrapAdminCredential;
   /** `fetch` (a seam for the node tier). */
-  readonly fetch: typeof fetch;
+  readonly fetch: InternalFetch;
 }
 
 const AC_TIMEOUT_MS = 10_000;

@@ -187,6 +187,12 @@ case "$args" in
     esac
     printf '{"items":[%s]}\n' "$items"
     ;;
+  # ADR-0041: the internal CA bundle host tooling verifies AC against. FAKE_CA_BUNDLE=absent
+  # = the ConfigMap is not there (kubectl NotFound).
+  *"get configmap internal-ca-bundle "*)
+    [[ "${FAKE_CA_BUNDLE:-present}" == "present" ]] || { echo 'Error from server (NotFound)' >&2; exit 1; }
+    printf -- '-----BEGIN CERTIFICATE-----\nRklYVFVSRQ==\n-----END CERTIFICATE-----\n'
+    ;;
   *" get configmap media-codec-profile-"*)
     [[ "${FAKE_PROFILE_CM_RC:-0}" == "0" ]] || { echo 'Error from server (NotFound)' >&2; exit 1; }
     printf '{"data":{"MEDIA_VIDEO_CODEC":"vp8","MEDIA_VIDEO_WIDTH":"320","MEDIA_VIDEO_HEIGHT":"180","MEDIA_AUDIO_CODEC":"opus"}}\n'
@@ -335,6 +341,7 @@ FAKE_ORG_PROBE_BIN="${WORK}/org-probe"
 cat > "$FAKE_ORG_PROBE_BIN" <<EOF
 #!/usr/bin/env bash
 touch "${MARKERS}/ran.org-probe"
+printf '%s\n' "\$*" >> "${WORK}/org-probe.argv"
 prev=""
 for a in "\$@"; do
   if [[ "\$prev" == "-H" && "\$a" == Host:* ]]; then printf '%s\n' "\${a#Host: }" >> "${PROBED_HOSTS}"; fi
@@ -353,6 +360,7 @@ cat > "$SUITE_STUB" <<EOF
 #!/usr/bin/env bash
 touch "${MARKERS}/ran.env-suite"
 printf '%s\n' "\${ENV_TEST_ORG_SUBDOMAIN-<unset>}" > "${WORK}/seen-env-test-subdomain"
+printf '%s\n' "\${ENV_TEST_AC_URL-<unset>}" > "${WORK}/seen-env-test-ac-url"
 printf '%s\n' "\${ENV_TEST_ADMIN_CLIENT_ID-<unset>}" > "${WORK}/seen-env-test-admin-id"
 printf '%s\n' "\${ENV_TEST_ADMIN_CLIENT_SECRET-<unset>}" > "${WORK}/seen-env-test-admin-secret"
 exit "\${FAKE_SUITE_RC:-0}"
@@ -483,6 +491,7 @@ run_layer7() {
       FAKE_AC_SWEEP_CODE="${FAKE_AC_SWEEP_CODE:-200}" \
       FAKE_AC_CURL_RC="${FAKE_AC_CURL_RC:-}" \
       FAKE_ADMIN_SECRET="${FAKE_ADMIN_SECRET:-present}" \
+      FAKE_CA_BUNDLE="${FAKE_CA_BUNDLE:-present}" \
       FAKE_PROFILE_GENERATIONS="${FAKE_PROFILE_GENERATIONS:-1}" \
       FAKE_PROFILE_CM_RC="${FAKE_PROFILE_CM_RC:-0}" \
       FAKE_PROFILE_PODS_RC="${FAKE_PROFILE_PODS_RC:-0}" \
@@ -503,7 +512,7 @@ reset_case() {
         ENVCMD CI_FLAG SUITE_SEL FMT_CHECK_ONLY BROWSER_CMD FP_JSON PW_DIR \
         BINARY_BUDGET SUITE_TIMEOUT \
         FAKE_PROVISION_RC FAKE_PROVISION_TOKEN FAKE_PROVISION_SLEEP FAKE_PROBE_CODE \
-        FAKE_AC_READY FAKE_SUITE_RC PORTS_JSON_OVERRIDE SETUP_SH_OVERRIDE \
+        FAKE_AC_READY FAKE_SUITE_RC PORTS_JSON_OVERRIDE SETUP_SH_OVERRIDE FAKE_CA_BUNDLE \
         ORG_PROBE_OVERRIDE PROVISION_TIMEOUT \
         FAKE_STATUS_SLEEP FAKE_APISERVER_REACHABLE FAKE_PODS_FLIP_AFTER FAKE_RECREATE_OUTCOME \
         FAKE_RECREATE_NO_FLIP FAKE_RECREATE_RC FAKE_RECREATE_EVIDENCE FAKE_RECREATE_ATTEMPT \
@@ -1273,7 +1282,8 @@ rm -rf "$DIFFREPO" "$GITSTUB"; mkdir -p "$DIFFREPO" "$GITSTUB"
 cp -r "${REPO_ROOT}/scripts" "$DIFFREPO/"
 mkdir -p "${DIFFREPO}/crates/env-tests"  # layer7.sh runs each test executable from the crate dir
 # layer7.sh sources the AC-client lib it shares with deploy.sh from the tree it runs in.
-mkdir -p "${DIFFREPO}/infra/kind/scripts/lib" && cp "$AC_CLIENTS_LIB" "${DIFFREPO}/infra/kind/scripts/lib/"
+mkdir -p "${DIFFREPO}/infra/kind/scripts/lib" \
+  && cp "$AC_CLIENTS_LIB" "$(dirname "$AC_CLIENTS_LIB")/internal-tls.sh" "${DIFFREPO}/infra/kind/scripts/lib/"
 REAL_GIT="$(command -v git)"
 cat > "${GITSTUB}/git" <<EOF
 #!/usr/bin/env bash
@@ -1641,6 +1651,32 @@ assert_org_precondition_lane "org-ac-unreachable" "ac-unreachable"
 # Ordering proof: the org-resolution probe was never reached, so its result cannot be the
 # thing being reported.
 assert_no_marker "org-ac-unreachable-probe-not-reached" "$MARKERS" 'ran.org-probe'
+reset_case
+
+# (P9b, ADR-0041) AC serves TLS only. The helper's ports.json still carries the ADDRESS with
+#      whatever scheme the helper wrote (the fixture says http://ac:8082); layer7 applies the
+#      scheme the TREE knows, dials that address and verifies the AC SERVICE — for its own
+#      probes, and the suites get the https address.
+reset_case; rm -f "${WORK}/org-probe.argv"
+SOCK="$PRESENT_SOCK"; export ENVCMD="$SUITE_STUB"
+run_layer7 "$OUT" "$ERR"
+assert_exit   "ac-tls-exit0" 0 "$RC"
+assert_status "ac-tls-suite-gets-the-https-address" "https://ac:8082" "$(cat "${WORK}/seen-env-test-ac-url" 2>/dev/null)"
+assert_status "ac-tls-probe-verifies-the-service" "--connect-to ac-service.dark-tower.svc.cluster.local:8082:ac:8082 https://ac-service.dark-tower.svc.cluster.local:8082/api/v1/auth/user/token" "$(cat "${WORK}/org-probe.argv" 2>/dev/null)"
+assert_status "ac-tls-probe-has-the-bundle" "--cacert /dev/fd/" "$(cat "${WORK}/org-probe.argv" 2>/dev/null)"
+if grep -qE -- '(^| )(-k|--insecure)( |$)' "${WORK}/org-probe.argv" 2>/dev/null; then
+  FAIL=$((FAIL+1)); FAILURES+=("[ac-tls-probe-never-unverified] the AC probe was run with verification off")
+else PASS=$((PASS+1)); fi
+reset_case
+
+# (P9c) No CA bundle: nothing can be asked of AC. Its OWN token, before the health probe —
+#      not ac-unreachable (AC may be perfectly healthy), and no unverified request is made.
+reset_case; rm -f "${WORK}/org-probe.argv"
+SOCK="$PRESENT_SOCK"; export ENVCMD="$SUITE_STUB" FAKE_CA_BUNDLE=absent
+run_layer7 "$OUT" "$ERR"
+assert_org_precondition_lane "ac-tls-no-bundle" "internal-ca-bundle-unreadable"
+assert_status "ac-tls-no-bundle-names-it" "could not read the internal CA bundle (ConfigMap dark-tower/internal-ca-bundle, key ca-bundle.pem)" "$(cat "$ERR")"
+assert_no_marker "ac-tls-no-bundle-probe-not-reached" "$MARKERS" 'ran.org-probe'
 reset_case
 
 # (P10) LANE: AC healthy but returns 404 for the new subdomain's Host →

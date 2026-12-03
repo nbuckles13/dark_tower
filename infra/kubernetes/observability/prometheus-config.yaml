@@ -116,6 +116,11 @@ spec:
             - name: rules
               mountPath: /etc/prometheus/rules
               readOnly: true
+            # The internal CA bundle (ADR-0041): scrapes of TLS targets verify
+            # the target's service certificate against it.
+            - name: internal-ca
+              mountPath: /etc/internal-ca
+              readOnly: true
             - name: data
               mountPath: /prometheus
       volumes:
@@ -142,6 +147,11 @@ spec:
                   name: prometheus-rules-mh
               - configMap:
                   name: prometheus-rules-otel
+        # Published by trust-manager (ADR-0041 §1); not kustomize-generated: it
+        # changes in place on a CA rotation and Prometheus re-reads the file.
+        - name: internal-ca
+          configMap:
+            name: internal-ca-bundle
         - name: data
           emptyDir: {}
 ---

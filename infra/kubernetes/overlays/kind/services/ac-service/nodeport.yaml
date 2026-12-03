@@ -1,5 +1,7 @@
 # NodePort service for AC in Kind clusters.
-# Exposes AC HTTP on nodePort 30082, matching kind-config.yaml.tmpl containerPort.
+# Exposes AC's TLS listener (ADR-0041) on nodePort 30082, matching
+# kind-config.yaml.tmpl containerPort. The port NAME is the scheme host tooling
+# uses for it (deploy.sh:service_host_url): `https` here.
 # hostPort (from kind-config) -> nodePort 30082 -> AC pod port 8082
 apiVersion: v1
 kind: Service
@@ -15,7 +17,7 @@ spec:
     app: ac-service
     component: auth
   ports:
-  - name: http
+  - name: https
     protocol: TCP
     port: 8082
     targetPort: 8082

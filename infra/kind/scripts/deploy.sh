@@ -1520,10 +1520,13 @@ service_host_url() {
                | select(any($w[]; . as $x | $x.ns == $s.metadata.namespace
                         and (($s.spec.selector // {}) | length) > 0
                         and all($s.spec.selector | to_entries[]; $x.labels[.key] == .value)))
-               | .spec.ports[] | select(.name == "http") | .nodePort]
-        | unique | map(tostring) | join(" ")')" || return 1
-    if [[ ! "${np}" =~ ^[1-9][0-9]{0,4}$ ]]; then
-        log_error "service_host_url: expected exactly one NodePort Service with an 'http' port selecting the ${repo} workload in the root render, got nodePort(s): '${np}'"
+               | .spec.ports[] | select(.name == "http" or .name == "https") | "\(.name) \(.nodePort)"]
+        | unique | join(";")')" || return 1
+    # The port's NAME is its scheme: `https` once the listener is on TLS (ADR-0041).
+    local scheme="${np%% *}"
+    np="${np#* }"
+    if [[ ! "${scheme}" =~ ^https?$ || ! "${np}" =~ ^[1-9][0-9]{0,4}$ ]]; then
+        log_error "service_host_url: expected exactly one NodePort Service with one 'http' or 'https' port selecting the ${repo} workload in the root render, got: '${scheme} ${np}'"
         return 1
     fi
     if [[ ! -f "${cfg}" ]] || kind_config_unrendered_line "${cfg}" >/dev/null; then
@@ -1545,7 +1548,7 @@ service_host_url() {
         log_error "service_host_url: ${cfg} does not publish node port ${np} (${repo}) on exactly one TCP hostPort with a bound IPv4 listenAddress (got: '${row//$'\n'/; }'). Recreate the cluster ($(remedy "'dev-cluster recreate'" "'./infra/kind/scripts/setup.sh'"))."
         return 1
     fi
-    printf 'http://%s:%s\n' "${la}" "${hp}"
+    printf '%s://%s:%s\n' "${scheme}" "${la}" "${hp}"
 }
 
 # GC's MH staleness bound B in whole seconds (rounded up): multiplier x
@@ -1764,6 +1767,12 @@ wait_removed_mh_unselectable() {
     local removed="$1" ac_url gc_url bound rc=0
     if ! ac_url="$(service_host_url localhost/ac-service)" || ! gc_url="$(service_host_url localhost/gc-service)" \
         || ! bound="$(gc_mh_staleness_bound_seconds)"; then
+        mh_settle_failed
+        return 1
+    fi
+    # AC is reached at a forwarded address and verified as the AC service
+    # (lib/internal-tls.sh).
+    if ! internal_tls_expect "${ac_url}" "${AC_TLS_NAME}"; then
         mh_settle_failed
         return 1
     fi

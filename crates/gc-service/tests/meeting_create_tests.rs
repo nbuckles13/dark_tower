@@ -95,6 +95,10 @@ impl TestCreateMeetingServer {
             ("BIND_ADDRESS".to_string(), "127.0.0.1:0".to_string()),
             ("GC_REGION".to_string(), "test-region".to_string()),
             (
+                "INTERNAL_CA_BUNDLE_PATH".to_string(),
+                "/etc/internal-ca/ca-bundle.pem".to_string(),
+            ),
+            (
                 "AC_JWKS_URL".to_string(),
                 format!("{}/.well-known/jwks.json", mock_server.uri()),
             ),
@@ -123,6 +127,7 @@ impl TestCreateMeetingServer {
             mc_client: mock_mc_client,
             token_receiver,
             telemetry,
+            ac_http: reqwest::Client::new(),
         });
 
         let metrics_handle = get_test_metrics_handle();

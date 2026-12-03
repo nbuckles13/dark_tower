@@ -10,6 +10,7 @@ import {
   resolveOptInTestDefine,
 } from './vite/testDefines.js';
 import { DEV_SERVER_HOST, DEV_SERVER_PORT } from './vite/devServer.js';
+import { AC_TLS_NAME, internalTlsAgent } from './vite/internalTls.js';
 
 // R-30: web-app dev/build config.
 //
@@ -21,11 +22,13 @@ import { DEV_SERVER_HOST, DEV_SERVER_PORT } from './vite/devServer.js';
 const pkgVersion: string = (createRequire(import.meta.url)('./package.json') as { version: string })
   .version;
 
-// AC/GC dev proxy upstream targets — plain HTTP (AC/GC bind plain TcpListeners in
-// dev-Kind; @operations). Env-overridable; documented defaults host 8443/8444 on
-// loopback. `https` is reserved for the prod bundle only. MC/MH WebTransport is
-// NOT proxied (direct https/QUIC with serverCertificateHashes).
-const AC_PROXY_TARGET = process.env['VITE_AC_PROXY_TARGET'] ?? 'http://127.0.0.1:8443';
+// AC/GC dev proxy upstream targets. Env-overridable; documented defaults host 8443/8444
+// on loopback. AC serves TLS only (ADR-0041): the proxy dials AC's forwarded address and
+// verifies its certificate for the AC service against the internal CA bundle
+// (vite/internalTls.ts) — this proxy is the dev stand-in for whatever terminates browser
+// TLS in front of AC. GC is still plain HTTP until its ADR-0041 row. MC/MH WebTransport
+// is NOT proxied (direct https/QUIC with serverCertificateHashes).
+const AC_PROXY_TARGET = process.env['VITE_AC_PROXY_TARGET'] ?? 'https://127.0.0.1:8443';
 const GC_PROXY_TARGET = process.env['VITE_GC_PROXY_TARGET'] ?? 'http://127.0.0.1:8444';
 
 // Dev cert fingerprints for MC/MH WebTransport pinning (graceful if absent).
@@ -97,7 +100,11 @@ export default defineConfig(({ mode }) => ({
     // (`http://${orgSubdomain}.localhost:5173`). Hardcoding `demo` anywhere on that path
     // re-creates the cross-run meeting-cap exhaustion the per-run org removes.
     proxy: {
-      '/api/v1/auth': { target: AC_PROXY_TARGET, changeOrigin: false, secure: false },
+      '/api/v1/auth': {
+        target: AC_PROXY_TARGET,
+        changeOrigin: false,
+        agent: internalTlsAgent(AC_TLS_NAME),
+      },
       '/api/v1/meetings': { target: GC_PROXY_TARGET, changeOrigin: true, secure: false },
       '/api/v1/telemetry': { target: GC_PROXY_TARGET, changeOrigin: true, secure: false },
     },

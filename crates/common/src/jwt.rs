@@ -942,16 +942,35 @@ pub struct JwksClient {
     cache_ttl: Duration,
 }
 
+/// Bound on one JWKS fetch.
+const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl JwksClient {
-    /// Create a new JWKS client.
+    /// Create a JWKS client that fetches over `http_client`.
     ///
-    /// # Arguments
-    ///
-    /// * `jwks_url` - URL to the Auth Controller's JWKS endpoint
+    /// This is the production constructor (ADR-0041): the caller builds the
+    /// client from the internal CA bundle
+    /// ([`crate::tls::TrustBundle::http_client_builder`]), so the keys every
+    /// token is checked against can only come from a verified Auth Controller.
+    /// The fetch carries its own timeout; the client needs none.
+    #[must_use]
+    pub fn with_http_client(jwks_url: String, http_client: reqwest::Client) -> Self {
+        Self {
+            jwks_url,
+            http_client,
+            cache: Arc::new(RwLock::new(None)),
+            cache_ttl: Duration::from_secs(DEFAULT_CACHE_TTL_SECONDS),
+        }
+    }
+
+    /// Create a JWKS client with its own default HTTP client, which will fetch
+    /// over plaintext if the URL says so. TESTS ONLY (a wiremock server);
+    /// production uses [`Self::with_http_client`].
     ///
     /// # Errors
     ///
     /// Returns `JwtError::ServiceUnavailable` if the HTTP client cannot be built.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn new(jwks_url: String) -> Result<Self, JwtError> {
         Self::with_ttl(jwks_url, Duration::from_secs(DEFAULT_CACHE_TTL_SECONDS))
     }
@@ -966,14 +985,12 @@ impl JwksClient {
     /// # Errors
     ///
     /// Returns `JwtError::ServiceUnavailable` if the HTTP client cannot be built.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn with_ttl(jwks_url: String, cache_ttl: Duration) -> Result<Self, JwtError> {
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| {
-                tracing::error!(target: "common.jwt.jwks", error = %e, "Failed to build HTTP client"); // guard:ignore(logs http client build error not a secret)
-                JwtError::ServiceUnavailable("Failed to initialize JWKS client".to_string())
-            })?;
+        let http_client = reqwest::Client::builder().build().map_err(|e| {
+            tracing::error!(target: "common.jwt.jwks", error = %e, "Failed to build HTTP client"); // guard:ignore(logs http client build error not a secret)
+            JwtError::ServiceUnavailable("Failed to initialize JWKS client".to_string())
+        })?;
 
         Ok(Self {
             jwks_url,
@@ -1037,6 +1054,7 @@ impl JwksClient {
         let response = self
             .http_client
             .get(&self.jwks_url)
+            .timeout(JWKS_FETCH_TIMEOUT)
             .send()
             .await
             .map_err(|e| {

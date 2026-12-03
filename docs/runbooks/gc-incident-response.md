@@ -746,7 +746,7 @@ kubectl logs -n dark-tower -l app=gc-service --tail=200 | grep -i "error\|failed
 kubectl rollout history deployment/gc-service -n dark-tower
 
 # 5. Check dependency health
-curl http://ac-service.dark-tower.svc.cluster.local:8082/ready
+curl --cacert /etc/internal-ca/ca-bundle.pem https://ac-service.dark-tower.svc.cluster.local:8082/ready
 # MC is NOT checkable this way: its health port is 8081, and its NetworkPolicy
 # admits 8081 from Prometheus only, so a curl from here is DROPPED and times out
 # -- which reads as "MC is down" when it may be perfectly healthy. The AC line
@@ -811,7 +811,7 @@ kubectl rollout undo deployment/gc-service -n dark-tower
 kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c "SELECT 1"
 
 # AC Service
-curl http://ac-service.dark-tower.svc.cluster.local:8082/ready
+curl --cacert /etc/internal-ca/ca-bundle.pem https://ac-service.dark-tower.svc.cluster.local:8082/ready
 
 # MC Service -- NOT checkable by curl from a GC pod. Health is 8081 and MC's
 # NetworkPolicy admits it from Prometheus only, so this DROPS and times out,
@@ -963,7 +963,7 @@ kubectl logs deployment/gc-service -n dark-tower --tail=100 | grep -i "token"
 
 # 3. Check AC service health
 kubectl get pods -n dark-tower -l app=ac-service
-curl http://ac-service.dark-tower.svc.cluster.local:8082/ready
+curl --cacert /etc/internal-ca/ca-bundle.pem https://ac-service.dark-tower.svc.cluster.local:8082/ready
 
 # 4. Test token endpoint directly from GC pod
 kubectl exec -it deployment/gc-service -n dark-tower -- curl -X POST $AC_TOKEN_URL \

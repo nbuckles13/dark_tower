@@ -17,7 +17,7 @@
 // The waits built on it live in `mhLeg.ts` and are scoped to the addresses the
 // leg itself added or removed (operator ruling): never a fleet-wide condition.
 
-import { bootstrapAdminCredential, e2eEnv } from './env.js';
+import { acFetch, bootstrapAdminCredential, e2eEnv } from './env.js';
 import { createOwnedClient, issueOwnedClientToken, type AcAdminDeps } from './ownedClient.js';
 
 /** The fleet-reader client: the ONE scope GC's handler requires, a `media-handler` default. */
@@ -28,7 +28,7 @@ const GC_TIMEOUT_MS = 10_000;
 const MAX_ERROR_BODY_LEN = 256;
 
 function acAdminDeps(): AcAdminDeps {
-  return { acUrl: e2eEnv.acUrl, admin: bootstrapAdminCredential(), fetch };
+  return { acUrl: e2eEnv.acUrl, admin: bootstrapAdminCredential(), fetch: acFetch };
 }
 
 /** PURE: the `webtransportEndpoint`s of a selectable-handlers response body, or a loud failure. */

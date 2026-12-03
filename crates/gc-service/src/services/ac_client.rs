@@ -47,22 +47,19 @@ impl AcClient {
     ///
     /// # Arguments
     ///
-    /// * `base_url` - Base URL for AC internal API (e.g., "http://localhost:8082")
+    /// * `base_url` - Base URL for AC internal API
+    /// * `client` - the shared AC HTTP client (`AppState::ac_http`); each request
+    ///   carries its own timeout
     /// * `token_receiver` - Receiver for dynamically refreshed OAuth tokens
     ///
     /// # Errors
     ///
     /// Returns `GcError::Internal` if the HTTP client cannot be built.
-    pub fn new(base_url: String, token_receiver: TokenReceiver) -> Result<Self, GcError> {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(AC_REQUEST_TIMEOUT_SECS))
-            .connect_timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|e| {
-                error!(target: "gc.services.ac_client", error = %e, "Failed to build HTTP client");
-                GcError::Internal(format!("Failed to build HTTP client: {}", e))
-            })?;
-
+    pub fn new(
+        base_url: String,
+        token_receiver: TokenReceiver,
+        client: Client,
+    ) -> Result<Self, GcError> {
         Ok(Self {
             client,
             base_url,
@@ -92,6 +89,7 @@ impl AcClient {
         let response = self
             .client
             .post(&url)
+            .timeout(Duration::from_secs(AC_REQUEST_TIMEOUT_SECS))
             .header(
                 "Authorization",
                 format!("Bearer {}", self.token_receiver.token().expose_secret()),
@@ -143,6 +141,7 @@ impl AcClient {
         let response = self
             .client
             .post(&url)
+            .timeout(Duration::from_secs(AC_REQUEST_TIMEOUT_SECS))
             .header(
                 "Authorization",
                 format!("Bearer {}", self.token_receiver.token().expose_secret()),
@@ -343,7 +342,11 @@ mod tests {
     #[test]
     fn test_ac_client_creation_success() {
         let token_receiver = test_token_receiver("test-service-token");
-        let client = AcClient::new("http://localhost:8082".to_string(), token_receiver);
+        let client = AcClient::new(
+            "http://localhost:8082".to_string(),
+            token_receiver,
+            reqwest::Client::new(),
+        );
         assert!(client.is_ok());
     }
 
@@ -369,7 +372,8 @@ mod tests {
             .await;
 
         let token_receiver = test_token_receiver("test-service-token");
-        let client = AcClient::new(mock_server.uri(), token_receiver).unwrap();
+        let client =
+            AcClient::new(mock_server.uri(), token_receiver, reqwest::Client::new()).unwrap();
 
         let request = MeetingTokenRequest {
             subject_user_id: Uuid::from_u128(1),
@@ -393,7 +397,12 @@ mod tests {
     async fn test_request_meeting_token_network_error() {
         // Point to a non-existent server
         let token_receiver = test_token_receiver("test-token");
-        let client = AcClient::new("http://127.0.0.1:1".to_string(), token_receiver).unwrap();
+        let client = AcClient::new(
+            "http://127.0.0.1:1".to_string(),
+            token_receiver,
+            reqwest::Client::new(),
+        )
+        .unwrap();
 
         let request = MeetingTokenRequest {
             subject_user_id: Uuid::from_u128(1),
@@ -426,7 +435,8 @@ mod tests {
             .await;
 
         let token_receiver = test_token_receiver("test-service-token");
-        let client = AcClient::new(mock_server.uri(), token_receiver).unwrap();
+        let client =
+            AcClient::new(mock_server.uri(), token_receiver, reqwest::Client::new()).unwrap();
 
         let request = MeetingTokenRequest {
             subject_user_id: Uuid::from_u128(1),
@@ -459,7 +469,8 @@ mod tests {
             .await;
 
         let token_receiver = test_token_receiver("test-service-token");
-        let client = AcClient::new(mock_server.uri(), token_receiver).unwrap();
+        let client =
+            AcClient::new(mock_server.uri(), token_receiver, reqwest::Client::new()).unwrap();
 
         let request = MeetingTokenRequest {
             subject_user_id: Uuid::from_u128(1),
@@ -492,7 +503,8 @@ mod tests {
             .await;
 
         let token_receiver = test_token_receiver("test-service-token");
-        let client = AcClient::new(mock_server.uri(), token_receiver).unwrap();
+        let client =
+            AcClient::new(mock_server.uri(), token_receiver, reqwest::Client::new()).unwrap();
 
         let request = MeetingTokenRequest {
             subject_user_id: Uuid::from_u128(1),
@@ -525,7 +537,8 @@ mod tests {
             .await;
 
         let token_receiver = test_token_receiver("invalid-token");
-        let client = AcClient::new(mock_server.uri(), token_receiver).unwrap();
+        let client =
+            AcClient::new(mock_server.uri(), token_receiver, reqwest::Client::new()).unwrap();
 
         let request = MeetingTokenRequest {
             subject_user_id: Uuid::from_u128(1),
@@ -557,7 +570,8 @@ mod tests {
             .await;
 
         let token_receiver = test_token_receiver("test-service-token");
-        let client = AcClient::new(mock_server.uri(), token_receiver).unwrap();
+        let client =
+            AcClient::new(mock_server.uri(), token_receiver, reqwest::Client::new()).unwrap();
 
         let request = MeetingTokenRequest {
             subject_user_id: Uuid::from_u128(1),
@@ -589,7 +603,8 @@ mod tests {
             .await;
 
         let token_receiver = test_token_receiver("test-service-token");
-        let client = AcClient::new(mock_server.uri(), token_receiver).unwrap();
+        let client =
+            AcClient::new(mock_server.uri(), token_receiver, reqwest::Client::new()).unwrap();
 
         let request = MeetingTokenRequest {
             subject_user_id: Uuid::from_u128(1),
@@ -631,7 +646,8 @@ mod tests {
             .await;
 
         let token_receiver = test_token_receiver("test-service-token");
-        let client = AcClient::new(mock_server.uri(), token_receiver).unwrap();
+        let client =
+            AcClient::new(mock_server.uri(), token_receiver, reqwest::Client::new()).unwrap();
 
         let request = GuestTokenRequest {
             guest_id: Uuid::from_u128(100),
@@ -653,7 +669,12 @@ mod tests {
     async fn test_request_guest_token_network_error() {
         // Point to a non-existent server
         let token_receiver = test_token_receiver("test-token");
-        let client = AcClient::new("http://127.0.0.1:1".to_string(), token_receiver).unwrap();
+        let client = AcClient::new(
+            "http://127.0.0.1:1".to_string(),
+            token_receiver,
+            reqwest::Client::new(),
+        )
+        .unwrap();
 
         let request = GuestTokenRequest {
             guest_id: Uuid::from_u128(100),
@@ -684,7 +705,8 @@ mod tests {
             .await;
 
         let token_receiver = test_token_receiver("test-service-token");
-        let client = AcClient::new(mock_server.uri(), token_receiver).unwrap();
+        let client =
+            AcClient::new(mock_server.uri(), token_receiver, reqwest::Client::new()).unwrap();
 
         let request = GuestTokenRequest {
             guest_id: Uuid::from_u128(100),
@@ -714,7 +736,8 @@ mod tests {
             .await;
 
         let token_receiver = test_token_receiver("test-service-token");
-        let client = AcClient::new(mock_server.uri(), token_receiver).unwrap();
+        let client =
+            AcClient::new(mock_server.uri(), token_receiver, reqwest::Client::new()).unwrap();
 
         let request = GuestTokenRequest {
             guest_id: Uuid::from_u128(100),
@@ -744,7 +767,8 @@ mod tests {
             .await;
 
         let token_receiver = test_token_receiver("test-service-token");
-        let client = AcClient::new(mock_server.uri(), token_receiver).unwrap();
+        let client =
+            AcClient::new(mock_server.uri(), token_receiver, reqwest::Client::new()).unwrap();
 
         let request = GuestTokenRequest {
             guest_id: Uuid::from_u128(100),

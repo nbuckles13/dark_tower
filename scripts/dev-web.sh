@@ -450,10 +450,10 @@ probe_bundler
 # ─── AC / GC host ports ─────────────────────────────────────────
 check_port() {
     local name="$1" port="$2"
-    # A refused connection => cluster/NodePort down. Any HTTP reply (even 4xx)
-    # means the listener is up, which is all we need to confirm here.
-    if curl -sS -o /dev/null --max-time 3 "http://127.0.0.1:${port}/" 2>/dev/null \
-       || curl -sS -o /dev/null --max-time 3 "http://127.0.0.1:${port}/" 2>&1 | grep -qv 'Connection refused'; then
+    # A refused connection => cluster/NodePort down.
+    # A TCP connect, not an HTTP request: it answers "is the listener up" for a
+    # plain listener (GC) and a TLS one (AC) alike, with nothing to verify.
+    if timeout 3 bash -c ": < /dev/tcp/127.0.0.1/${port}" 2>/dev/null; then
         pass "${name} reachable on 127.0.0.1:${port}"
     else
         fail "${name} not answering on 127.0.0.1:${port} — is the Kind cluster up? (./infra/kind/scripts/setup.sh)"
@@ -461,6 +461,25 @@ check_port() {
 }
 check_port "AC" "$AC_PORT"
 check_port "GC" "$GC_PORT"
+
+# ─── Internal CA bundle (HARD FAIL — AC serves TLS only, ADR-0041) ──────────
+# The Vite dev proxy verifies AC's certificate for the AC service against this
+# bundle (packages/web-app/vite/internalTls.ts). Read from the cluster on every
+# run (a rebuilt cluster has a new CA); a public certificate list, not a secret.
+# In a PRIVATE directory (mktemp -d, mode 0700): this file is the trust anchor of
+# the sign-in proxy, so it must not sit at a predictable path another local user
+# could pre-create.
+DT_INTERNAL_CA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dt-internal-ca.XXXXXX")"
+# Not removed on exit: this script `exec`s the dev server, which reads the file
+# for as long as it runs. One small private directory per run.
+DT_INTERNAL_CA_BUNDLE="${DT_INTERNAL_CA_DIR}/ca-bundle.pem"
+if kubectl get configmap internal-ca-bundle -n dark-tower -o 'jsonpath={.data.ca-bundle\.pem}' \
+       > "$DT_INTERNAL_CA_BUNDLE" 2>/dev/null && grep -q 'BEGIN CERTIFICATE' "$DT_INTERNAL_CA_BUNDLE"; then
+    export DT_INTERNAL_CA_BUNDLE
+    pass "internal CA bundle read from the cluster (${DT_INTERNAL_CA_BUNDLE})"
+else
+    fail "could not read the internal CA bundle (kubectl get configmap internal-ca-bundle -n dark-tower) — sign-in would fail at the dev proxy. Is the cluster up and deployed? (./infra/kind/scripts/setup.sh)"
+fi
 
 # ─── Cert fingerprints (HARD FAIL — the demonstrated audio path needs these) ──
 # Was a WARN when the demo's success criterion was sign-up/create. It is now

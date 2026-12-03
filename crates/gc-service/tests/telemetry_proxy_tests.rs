@@ -179,6 +179,7 @@ impl TestTelemetryServer {
             mc_client: Arc::new(MockMcClient::accepting()),
             token_receiver,
             telemetry,
+            ac_http: reqwest::Client::new(),
         });
 
         let app = routes::build_routes(state, get_test_metrics_handle())?;
@@ -608,6 +609,7 @@ async fn telemetry_collector_timeout_returns_502(pool: PgPool) -> Result<()> {
         mc_client: Arc::new(MockMcClient::accepting()),
         token_receiver: TokenReceiver::from_watch_receiver(rx),
         telemetry,
+        ac_http: reqwest::Client::new(),
     });
     let app = routes::build_routes(state, get_test_metrics_handle())?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -717,6 +719,7 @@ async fn telemetry_drops_pii_but_forwards_filtered_bytes(pool: PgPool) -> Result
         mc_client: Arc::new(MockMcClient::accepting()),
         token_receiver: TokenReceiver::from_watch_receiver(rx),
         telemetry,
+        ac_http: reqwest::Client::new(),
     });
     let app = routes::build_routes(state, get_test_metrics_handle())?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

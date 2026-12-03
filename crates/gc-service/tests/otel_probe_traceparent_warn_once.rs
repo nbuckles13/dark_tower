@@ -53,6 +53,7 @@ fn router() -> axum::Router {
         mc_client: Arc::new(MockMcClient::accepting()),
         token_receiver: TokenReceiver::from_watch_receiver(rx),
         telemetry,
+        ac_http: reqwest::Client::new(),
     });
     let metrics_handle = metrics_exporter_prometheus::PrometheusBuilder::new()
         .build_recorder()

@@ -87,6 +87,12 @@ scrape_configs:
   # Scrape AC service pods running in-cluster
   - job_name: 'ac-service'
     scrape_interval: 5s
+    # ADR-0041: AC serves /metrics over TLS. The target is a pod IP, so the
+    # certificate is verified for the service it must be, not for the address.
+    scheme: https
+    tls_config:
+      ca_file: /etc/internal-ca/ca-bundle.pem
+      server_name: ac-service.dark-tower.svc.cluster.local
     kubernetes_sd_configs:
       - role: pod
         namespaces:

@@ -45,6 +45,12 @@ pub struct AppState {
 
     /// Telemetry proxy state (per-user rate limiter + collector forwarder).
     pub telemetry: TelemetryState,
+
+    /// The HTTP client for every call to the Auth Controller (JWKS, meeting
+    /// tokens). In production it is HTTPS-only and verified against the
+    /// internal CA bundle (ADR-0041); tests supply a plain client for their
+    /// in-process mock servers.
+    pub ac_http: reqwest::Client,
 }
 
 /// Build the CORS layer from the configured allowlist (R-1).
@@ -93,7 +99,10 @@ pub fn build_routes(
     metrics_handle: PrometheusHandle,
 ) -> Result<Router, common::jwt::JwtError> {
     // Create JWKS client and JWT validator
-    let jwks_client = Arc::new(JwksClient::new(state.config.ac_jwks_url.clone())?);
+    let jwks_client = Arc::new(JwksClient::with_http_client(
+        state.config.ac_jwks_url.clone(),
+        state.ac_http.clone(),
+    ));
     let jwt_validator = Arc::new(JwtValidator::new(
         jwks_client,
         state.config.jwt_clock_skew_seconds,

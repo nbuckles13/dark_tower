@@ -81,6 +81,10 @@ impl TestAuthServer {
         let config = Config {
             database_url: String::new(), // Not used after connection established
             bind_address: "127.0.0.1:0".to_string(),
+            // The harness serves the router over a plain listener in-process; the
+            // TLS listener is `main`'s (ADR-0041) and is exercised by the env-tests.
+            internal_tls_cert_path: String::new(),
+            internal_tls_key_path: String::new(),
             master_key: SecretBox::new(Box::new(master_key.clone())),
             hash_secret: SecretBox::new(Box::new(master_key.clone())), // Use same as master_key for tests
             otel_enabled: false,

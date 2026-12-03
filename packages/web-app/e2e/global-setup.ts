@@ -50,7 +50,7 @@ import {
   serviceConfigEnvPath,
   type VideoCodecProfile,
 } from './configEnv.js';
-import { describeEnv, e2eEnv } from './env.js';
+import { acFetch, describeEnv, e2eEnv, type InternalFetch } from './env.js';
 import { registerCohort } from './fixtures.js';
 import {
   runVp8ProbeInBrowser,
@@ -126,9 +126,14 @@ const FINGERPRINTS_JSON = fileURLToPath(
 const AC_CONFIG_ENV = serviceConfigEnvPath('ac-service');
 
 /** Probe one HTTP endpoint with a bounded timeout; return an error line or null. */
-async function probe(label: string, url: string, remediation: string): Promise<string | null> {
+async function probe(
+  label: string,
+  url: string,
+  remediation: string,
+  fetcher: InternalFetch = fetch,
+): Promise<string | null> {
   try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    const response = await fetcher(url, { signal: AbortSignal.timeout(5000) });
     if (!response.ok) {
       return `${label}: ${url} responded ${response.status}. ${remediation}`;
     }
@@ -173,7 +178,7 @@ export default async function globalSetup(): Promise<void> {
     "(host: kubectl -n dark-tower-observability get pods; devloop: 'dev-cluster status').";
   const failures = (
     await Promise.all([
-      probe('AC health', `${e2eEnv.acUrl}/health`, clusterFix),
+      probe('AC health', `${e2eEnv.acUrl}/health`, clusterFix, acFetch),
       probe('GC health', `${e2eEnv.gcUrl}/health`, clusterFix),
       probe('Prometheus health', `${e2eEnv.prometheusUrl}/-/healthy`, prometheusFix),
     ])
