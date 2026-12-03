@@ -10,7 +10,7 @@
 # the container provider, the provisioning implementation itself (every file in
 # PROVISION_INPUTS, hashed whole — this script, lib/common.sh, the secret/TLS
 # recipe scripts/generate-dev-certs.sh, the Postgres credential the AC Secret
-# is derived from) and the PUBLIC MC/MH WebTransport leaf certificates the TLS
+# is derived from, the platform manifests under infra/kind/platform/) and the PUBLIC MC/MH WebTransport leaf certificates the TLS
 # Secrets carry (a renewal — 14-day leaves — must reach the cluster). Never key
 # bytes, never a Secret value. RULE: anything provision reads is a render
 # input — sourced/executed/read files only through provision_input.
@@ -71,7 +71,11 @@ PROVISION_SH_REL="infra/kind/scripts/provision.sh"
 LIB_COMMON_REL="infra/kind/scripts/lib/common.sh"
 CERTS_RECIPE_REL="scripts/generate-dev-certs.sh"
 PG_SECRET_REL="infra/services/postgres/secret.yaml"
-PROVISION_INPUTS=("${PROVISION_SH_REL}" "${LIB_COMMON_REL}" "${CERTS_RECIPE_REL}" "${PG_SECRET_REL}")
+# Platform manifests provision applies (ADR-0041 §1): the vendored trust-manager render
+# and the Kind internal CA with its ClusterIssuer.
+TRUST_MANAGER_REL="infra/kind/platform/trust-manager.yaml"
+INTERNAL_CA_REL="infra/kind/platform/internal-ca.yaml"
+PROVISION_INPUTS=("${PROVISION_SH_REL}" "${LIB_COMMON_REL}" "${CERTS_RECIPE_REL}" "${PG_SECRET_REL}" "${TRUST_MANAGER_REL}" "${INTERNAL_CA_REL}")
 
 # Absolute path of a PROVISION_INPUT; any other path is refused.
 provision_input() {
@@ -113,6 +117,16 @@ CALICO_VERSION="v3.33.1"
 # digest.
 CALICO_MANIFEST_SHA256="3368e62807b949438842e31f46c9b6df741731b4c755d0a622dd062b2cb20495"
 CALICO_MANIFEST_URL="https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/calico.yaml"
+
+# cert-manager (ADR-0041 §1): issues and renews every internal certificate. The
+# upstream static manifest, verified against this pin before it is applied with
+# cluster-admin (same posture and same residual as Calico: images by tag).
+# trust-manager publishes no static manifest; its vendored render is
+# TRUST_MANAGER_REL.
+CERT_MANAGER_VERSION="v1.21.3"
+CERT_MANAGER_MANIFEST_SHA256="c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74"
+CERT_MANAGER_MANIFEST_URL="https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml"
+CERT_MANAGER_NS="cert-manager"
 
 # The TLS leaves provision turns into Secrets (<leaf>.crt/.key under
 # infra/docker/certs/, written by the recipe). Only the PUBLIC .crt enters the
@@ -379,22 +393,31 @@ create_cluster() {
 }
 
 # Install Calico CNI
-install_calico() {
-    log_step "Installing Calico CNI for NetworkPolicy enforcement..."
-
-    local manifest actual
-    manifest="$(mktemp "${TMPDIR:-/tmp}/dt-calico.XXXXXX")"
-    if ! curl -fsSL --proto '=https' --tlsv1.2 -o "${manifest}" "${CALICO_MANIFEST_URL}"; then
+# Download a pinned third-party manifest and verify its sha256 BEFORE anything
+# applies it. Prints the path of the verified temp file (the caller removes it).
+# Usage: fetch_verified_manifest <name> <url> <sha256> <pin-variable-names>
+fetch_verified_manifest() {
+    local name="$1" url="$2" want="$3" pins="$4" manifest actual
+    manifest="$(mktemp "${TMPDIR:-/tmp}/dt-manifest.XXXXXX")"
+    if ! curl -fsSL --proto '=https' --tlsv1.2 -o "${manifest}" "${url}"; then
         rm -f "${manifest}"
-        log_error "Could not download the Calico manifest (${CALICO_MANIFEST_URL})."
+        log_error "Could not download the ${name} manifest (${url})."
         return 1
     fi
     actual="$(sha256sum < "${manifest}" | cut -d' ' -f1)"
-    if [[ "${actual}" != "${CALICO_MANIFEST_SHA256}" ]]; then
+    if [[ "${actual}" != "${want}" ]]; then
         rm -f "${manifest}"
-        log_error "Calico manifest integrity check FAILED: expected sha256 ${CALICO_MANIFEST_SHA256}, got ${actual} (${CALICO_MANIFEST_URL}). Refusing to apply it. A deliberate Calico change updates CALICO_VERSION and CALICO_MANIFEST_SHA256 together."
+        log_error "${name} manifest integrity check FAILED: expected sha256 ${want}, got ${actual} (${url}). Refusing to apply it. A deliberate ${name} change updates ${pins} together."
         return 1
     fi
+    printf '%s\n' "${manifest}"
+}
+
+install_calico() {
+    log_step "Installing Calico CNI for NetworkPolicy enforcement..."
+
+    local manifest
+    manifest="$(fetch_verified_manifest Calico "${CALICO_MANIFEST_URL}" "${CALICO_MANIFEST_SHA256}" "CALICO_VERSION and CALICO_MANIFEST_SHA256")" || return 1
     if ! ${KUBECTL} create -f "${manifest}"; then
         rm -f "${manifest}"
         return 1
@@ -427,6 +450,56 @@ install_calico() {
     # Now wait for nodes to be Ready (requires CNI to be installed first)
     log_info "Waiting for nodes to be ready..."
     ${KUBECTL} wait --for=condition=Ready nodes --all --timeout=120s
+}
+
+# Apply a manifest whose admission depends on a webhook that has only just become
+# Available: the webhook's CA is injected a moment after its pod is Ready, so the
+# first applies can be refused. ONLY a webhook refusal is retried (bounded); any
+# other failure — a bad manifest, a conflict — fails at once with its error.
+# Usage: apply_when_admitted <what> <file>
+APPLY_ADMISSION_ATTEMPTS=30
+apply_when_admitted() {
+    local what="$1" file="$2" attempt err
+    err="$(mktemp "${TMPDIR:-/tmp}/dt-apply-err.XXXXXX")"
+    for (( attempt = 1; attempt <= APPLY_ADMISSION_ATTEMPTS; attempt++ )); do
+        if ${KUBECTL} apply -f "${file}" 2>"${err}"; then
+            rm -f "${err}"
+            return 0
+        fi
+        grep -qiE 'webhook|admission' "${err}" || break
+        sleep 2
+    done
+    (( attempt <= APPLY_ADMISSION_ATTEMPTS )) || attempt="${APPLY_ADMISSION_ATTEMPTS}"
+    log_error "Could not apply ${what} (attempt ${attempt} of ${APPLY_ADMISSION_ATTEMPTS}):"
+    cat "${err}" >&2
+    rm -f "${err}"
+    return 1
+}
+
+# cert-manager, trust-manager and the internal CA (ADR-0041 §1): the platform that
+# issues every internal certificate. The per-service Certificates and the CA bundle
+# are delivery (the environment root); they only reference ClusterIssuer
+# `internal-ca`, which this step leaves Ready.
+install_cert_manager() {
+    log_step "Installing cert-manager ${CERT_MANAGER_VERSION}, trust-manager and the internal CA..."
+
+    local manifest
+    manifest="$(fetch_verified_manifest cert-manager "${CERT_MANAGER_MANIFEST_URL}" "${CERT_MANAGER_MANIFEST_SHA256}" "CERT_MANAGER_VERSION and CERT_MANAGER_MANIFEST_SHA256")" || return 1
+    if ! ${KUBECTL} create -f "${manifest}"; then
+        rm -f "${manifest}"
+        return 1
+    fi
+    rm -f "${manifest}"
+    ${KUBECTL} wait --for=condition=Available deployment --all -n "${CERT_MANAGER_NS}" --timeout=300s
+
+    apply_when_admitted "trust-manager" "$(provision_input "${TRUST_MANAGER_REL}")"
+    ${KUBECTL} wait --for=condition=Available deployment/trust-manager -n "${CERT_MANAGER_NS}" --timeout=300s
+
+    apply_when_admitted "the internal CA" "$(provision_input "${INTERNAL_CA_REL}")"
+    ${KUBECTL} wait --for=condition=Ready certificate/internal-ca -n "${CERT_MANAGER_NS}" --timeout=120s
+    ${KUBECTL} wait --for=condition=Ready clusterissuer/internal-ca --timeout=120s
+
+    log_info "cert-manager, trust-manager and the internal CA are ready."
 }
 
 # Create namespaces
@@ -561,12 +634,15 @@ node_runtime_incapable() {
     runtime="$(container_cmd)"
     # The pinned image itself, by its digest reference: a digest-pulled image has
     # no tag to list, and an older cached node image is not the one that failed.
-    if ! "${runtime}" image inspect "${KIND_NODE_IMAGE}" >/dev/null 2>&1; then
+    # Digest-only (`kindest/node@sha256:...`): kind's podman provider drops the tag
+    # when it pulls a tag+digest reference, and older podman refuses the combined form.
+    local image="${KIND_NODE_IMAGE%%:*}@${KIND_NODE_IMAGE##*@}"
+    if ! "${runtime}" image inspect "${image}" >/dev/null 2>&1; then
         log_warn "No local kind node image to probe the runtime with; not classifying the kind create failure."
         return 1
     fi
     timeout "${ENV_PROBE_TIMEOUT}" "${runtime}" run --rm --pull=never --privileged \
-        --hostname dt-node-probe --entrypoint /bin/true "${KIND_NODE_IMAGE}" >/dev/null 2>&1 || rc=$?
+        --hostname dt-node-probe --entrypoint /bin/true "${image}" >/dev/null 2>&1 || rc=$?
     (( rc != 0 && rc != 124 ))
 }
 
@@ -750,6 +826,7 @@ main() {
     pstep create_cluster
     PROVISION_CLUSTER_CREATED=true
     pstep install_calico
+    pstep install_cert_manager
     pstep create_namespaces
     pstep create_ac_secrets
     pstep create_ac_bootstrap_admin_secret

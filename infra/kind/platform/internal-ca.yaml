@@ -1,0 +1,43 @@
+# The internal CA for the Kind environment (ADR-0041 §1) and the ClusterIssuer every
+# internal certificate is issued from. Applied by provision.sh (a PROVISION_INPUT): the
+# CA key is created IN the cluster by cert-manager, lives in Secret cert-manager/internal-ca
+# and dies with the cluster. It is never in git and never on the host.
+#
+# This file is the Kind stand-in for production's CA, whose key is held in a KMS or secret
+# manager (a declared ADR-0038 overlay delta). What every environment shares is the NAME
+# `internal-ca`: the per-service Certificates (infra/services/*/certificate.yaml,
+# infra/kubernetes/observability/certificates.yaml) reference ClusterIssuer `internal-ca`
+# through infra/kubernetes/components/internal-tls and nothing else about the issuer.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: internal-ca-bootstrap
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: internal-ca
+  namespace: cert-manager
+spec:
+  isCA: true
+  commonName: dark-tower-internal-ca
+  secretName: internal-ca
+  # Longer than any Kind cluster lives; a rebuild mints a new CA.
+  duration: 87600h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: internal-ca-bootstrap
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: internal-ca
+spec:
+  ca:
+    secretName: internal-ca

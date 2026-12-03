@@ -1,0 +1,37 @@
+# The ONE home of the internal certificate policy (ADR-0041 §1): issuer, key type,
+# lifetime, renewal window and usage. Every base that declares an internal Certificate
+# includes this component, so the values are stated once and are the same in every
+# environment.
+#
+# A per-class Certificate (infra/services/*/certificate.yaml,
+# infra/kubernetes/observability/certificates.yaml) states only what is its own: its
+# name, its Secret and its DNS names. It carries the label `dark-tower.io/internal-tls:
+# "true"`, which is what this patch selects — a Certificate without the label is not an
+# internal server certificate and is left alone.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+patches:
+  - target:
+      group: cert-manager.io
+      kind: Certificate
+      labelSelector: dark-tower.io/internal-tls=true
+    patch: |-
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata:
+        name: internal-tls-policy
+      spec:
+        # 90 days, renewed 30 days before expiry.
+        duration: 2160h
+        renewBefore: 720h
+        privateKey:
+          algorithm: ECDSA
+          size: 256
+          rotationPolicy: Always
+        usages:
+          - server auth
+        issuerRef:
+          group: cert-manager.io
+          kind: ClusterIssuer
+          name: internal-ca

@@ -1270,6 +1270,53 @@ wait_for_env_root() {
     log_info "All $(wc -l <<< "${workloads}") workloads rolled out."
 }
 
+# Every cert-manager Certificate and trust-manager Bundle in the rendered root, as
+# "<namespace|-> <kind>/<name>" lines (a Bundle is cluster-scoped: `-`).
+env_root_pki_objects() {
+    cached_render root | awk '
+        function emit() {
+            if (k == "Certificate" || k == "Bundle") print (ns == "" ? "-" : ns) " " tolower(k) "/" n
+            k = ""; n = ""; ns = ""; m = 0
+        }
+        /^---/ { emit(); next }
+        /^kind: / { k = $2 }
+        /^metadata:/ { m = 1; next }
+        /^[^ ]/ { m = 0 }
+        m && /^  name: / { n = $2 }
+        m && /^  namespace: / { ns = $2 }
+        END { emit() }'
+}
+
+# Wait until every internal certificate is issued and every CA bundle is synced
+# (ADR-0041 §1). They are not workloads, so wait_for_env_root does not see them;
+# without this a deploy would report success with a certificate never issued.
+wait_for_internal_pki() {
+    log_step "Waiting for every internal certificate and CA bundle in ${ENV_ROOT_REL}..."
+    local objects ns res cond failed=()
+    objects="$(env_root_pki_objects)" || return 1
+    if [[ -z "${objects}" ]]; then
+        log_error "Rendered ${ENV_ROOT_REL} contains no Certificate or Bundle — refusing to report a vacuous success."
+        return 1
+    fi
+    while read -r ns res; do
+        cond=Ready
+        [[ "${res}" != bundle/* ]] || cond=Synced
+        local scope=()
+        [[ "${ns}" == "-" ]] || scope=(-n "${ns}")
+        if ! ${KUBECTL} wait "--for=condition=${cond}" "${res}" "${scope[@]}" --timeout=120s; then
+            log_error "Not ${cond}: ${ns}/${res}"
+            ${KUBECTL} describe "${res}" "${scope[@]}" 2>&1 | tail -n 20 >&2 || true
+            failed+=("${ns}/${res}")
+        fi
+    done <<< "${objects}"
+    if (( ${#failed[@]} > 0 )); then
+        local IFS=,
+        deploy_failed pki-not-ready "${failed[*]}"
+        return 1
+    fi
+    log_info "All $(wc -l <<< "${objects}") certificates and bundles are ready."
+}
+
 # --- The MH pool (ADR-0039 §7 "On demand", §10) ------------------------------
 #
 # The ONE mapping from an mh.sh result token to deploy's DEPLOY_FAILED reason.
@@ -2255,6 +2302,7 @@ main() {
     step seed_demo_org
     step deploy_otel_collector
     step apply_env_root
+    step wait_for_internal_pki
     step wait_for_env_root
     step converge_mh_pool
     step prune_superseded_images

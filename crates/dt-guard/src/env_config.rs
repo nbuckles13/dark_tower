@@ -363,6 +363,8 @@ const NO_POD_SPEC_KINDS: &[&str] = &[
     "RoleBinding",
     "Ingress",
     "HorizontalPodAutoscaler",
+    // cert-manager Certificate (ADR-0041 §1): a request for a TLS Secret, no pod template.
+    "Certificate",
 ];
 
 const CONFIGMAP_KIND: &str = "ConfigMap";

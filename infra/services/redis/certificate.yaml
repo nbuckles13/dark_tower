@@ -1,0 +1,17 @@
+# redis's internal server certificate (ADR-0041 §1): one per service class, mounted by
+# every pod of the class. Only the class's own facts are here; issuer, key type and
+# lifetime come from infra/kubernetes/components/internal-tls.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: redis-internal-tls
+  namespace: dark-tower
+  labels:
+    dark-tower.io/internal-tls: "true"
+spec:
+  secretName: redis-internal-tls
+  dnsNames:
+    - redis
+    - redis.dark-tower
+    - redis.dark-tower.svc
+    - redis.dark-tower.svc.cluster.local

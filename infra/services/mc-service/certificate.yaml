@@ -1,0 +1,17 @@
+# mc-service's internal server certificate (ADR-0041 §1): one per service class, mounted by
+# every pod of the class. Only the class's own facts are here; issuer, key type and
+# lifetime come from infra/kubernetes/components/internal-tls.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: mc-service-internal-tls
+  namespace: dark-tower
+  labels:
+    dark-tower.io/internal-tls: "true"
+spec:
+  secretName: mc-service-internal-tls
+  dnsNames:
+    - mc-service
+    - mc-service.dark-tower
+    - mc-service.dark-tower.svc
+    - mc-service.dark-tower.svc.cluster.local

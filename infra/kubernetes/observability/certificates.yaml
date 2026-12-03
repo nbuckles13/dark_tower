@@ -1,0 +1,62 @@
+# The observability stack's internal server certificates (ADR-0041 §1), one per
+# component. Only each component's own facts are here; issuer, key type and lifetime
+# come from infra/kubernetes/components/internal-tls.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: prometheus-internal-tls
+  namespace: dark-tower-observability
+  labels:
+    dark-tower.io/internal-tls: "true"
+spec:
+  secretName: prometheus-internal-tls
+  dnsNames:
+    - prometheus
+    - prometheus.dark-tower-observability
+    - prometheus.dark-tower-observability.svc
+    - prometheus.dark-tower-observability.svc.cluster.local
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: loki-internal-tls
+  namespace: dark-tower-observability
+  labels:
+    dark-tower.io/internal-tls: "true"
+spec:
+  secretName: loki-internal-tls
+  dnsNames:
+    - loki
+    - loki.dark-tower-observability
+    - loki.dark-tower-observability.svc
+    - loki.dark-tower-observability.svc.cluster.local
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: kube-state-metrics-internal-tls
+  namespace: dark-tower-observability
+  labels:
+    dark-tower.io/internal-tls: "true"
+spec:
+  secretName: kube-state-metrics-internal-tls
+  dnsNames:
+    - kube-state-metrics
+    - kube-state-metrics.dark-tower-observability
+    - kube-state-metrics.dark-tower-observability.svc
+    - kube-state-metrics.dark-tower-observability.svc.cluster.local
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: node-exporter-internal-tls
+  namespace: dark-tower-observability
+  labels:
+    dark-tower.io/internal-tls: "true"
+spec:
+  secretName: node-exporter-internal-tls
+  dnsNames:
+    - node-exporter
+    - node-exporter.dark-tower-observability
+    - node-exporter.dark-tower-observability.svc
+    - node-exporter.dark-tower-observability.svc.cluster.local

@@ -763,6 +763,8 @@ cp "${REPO_ROOT}/infra/kind/scripts/lib/common.sh" "$PTEMPLATE/infra/kind/script
 # end-to-end case with port-held. The port-held cases below write their own config.
 sed '/^[[:space:]]*hostPort:/d' "${REPO_ROOT}/infra/kind/kind-config.yaml" > "$PTEMPLATE/infra/kind/kind-config.yaml"
 cp "${REPO_ROOT}/infra/services/postgres/secret.yaml" "$PTEMPLATE/infra/services/postgres/"
+mkdir -p "$PTEMPLATE/infra/kind/platform"
+cp "${REPO_ROOT}/infra/kind/platform/trust-manager.yaml" "${REPO_ROOT}/infra/kind/platform/internal-ca.yaml" "$PTEMPLATE/infra/kind/platform/"
 printf 'MC PUBLIC CERT v1\n' > "$PTEMPLATE/infra/docker/certs/mc-webtransport.crt"
 printf 'MH PUBLIC CERT v1\n' > "$PTEMPLATE/infra/docker/certs/mh-webtransport.crt"
 printf 'NOT-HASHED KEY\n' | tee "$PTEMPLATE/infra/docker/certs/mc-webtransport.key" > "$PTEMPLATE/infra/docker/certs/mh-webtransport.key"
@@ -775,7 +777,8 @@ exit 0
 EOF
 chmod +x "$PTEMPLATE/scripts/generate-dev-certs.sh" "$PTEMPLATE/infra/kind/scripts/"*.sh
 # The copy pins the fixture manifest's sha256 (the real pin names the real artifact).
-sed -i -E "s/^CALICO_MANIFEST_SHA256=\"[0-9a-f]+\"/CALICO_MANIFEST_SHA256=\"$(printf 'CALICO FIXTURE v1\n' | sha256sum | cut -d' ' -f1)\"/" \
+sed -i -E -e "s/^CALICO_MANIFEST_SHA256=\"[0-9a-f]+\"/CALICO_MANIFEST_SHA256=\"$(printf 'CALICO FIXTURE v1\n' | sha256sum | cut -d' ' -f1)\"/" \
+  -e "s/^CERT_MANAGER_MANIFEST_SHA256=\"[0-9a-f]+\"/CERT_MANAGER_MANIFEST_SHA256=\"$(printf 'CERT-MANAGER FIXTURE v1\n' | sha256sum | cut -d' ' -f1)\"/" \
   "$PTEMPLATE/infra/kind/scripts/provision.sh"
 make_ptree() { rm -rf "$PTREE" "$PSTATE"; cp -a "$PTEMPLATE" "$PTREE"; mkdir -p "$PSTATE"; }
 PROV_COPY="${PTREE}/infra/kind/scripts/provision.sh"
@@ -832,7 +835,13 @@ case "\${args[0]} \${args[1]:-}" in
     : > "${MARK}/ran.record"; exit 0 ;;
   "create -f")
     [[ "\${STUB_FAIL_AT:-}" != calico ]] || { echo "kubectl stub: calico failed" >&2; exit 1; }
-    cp "\${args[2]}" "${MARK}/applied.calico" 2>/dev/null; : > "${MARK}/ran.calico-create"
+    # Which pinned manifest this is, by its fixture bytes (the curl stub's).
+    case "\$(cat "\${args[2]}" 2>/dev/null)" in
+      CERT-MANAGER*)
+        [[ "\${STUB_FAIL_AT:-}" != cert-manager ]] || { echo "kubectl stub: cert-manager failed" >&2; exit 1; }
+        cp "\${args[2]}" "${MARK}/applied.cert-manager"; : > "${MARK}/ran.cert-manager-create" ;;
+      *) cp "\${args[2]}" "${MARK}/applied.calico" 2>/dev/null; : > "${MARK}/ran.calico-create" ;;
+    esac
     exit 0 ;;
   "get secret")
     # The bootstrap admin Secret's get-before-create (-o name): present only when a case says so.
@@ -845,7 +854,15 @@ case "\${args[0]} \${args[1]:-}" in
     case "\${args[*]}" in *=/dev/stdin*) cat > "${MARK}/secret.stdin" ;; esac
     echo "apiVersion: v1"; exit 0 ;;
   "create namespace") echo "apiVersion: v1"; exit 0 ;;
-  "apply -f"|"wait --for=condition=Ready") cat >/dev/null 2>&1 || true; exit 0 ;;
+  "apply -f")
+    # A platform manifest applied from a file (never stdin) is recorded by name.
+    case "\${args[2]:-}" in
+      -) cat >/dev/null 2>&1 || true ;;
+      *) [[ "\${STUB_FAIL_AT:-}" != "apply:\$(basename "\${args[2]}")" ]] || { printf '%s\n' attempt >> "${MARK}/apply.refused"; echo "kubectl stub: the manifest is invalid" >&2; exit 1; }
+         printf '%s\n' "\$(basename "\${args[2]}")" >> "${MARK}/platform.applied" ;;
+    esac
+    exit 0 ;;
+  "wait --for=condition=Ready"|"wait --for=condition=Available") exit 0 ;;
   "get pods") echo "calico-node-x 1/1 Running"; exit 0 ;;
 esac
 echo "kubectl stub (P): unmodelled invocation: \$*" >&2
@@ -857,7 +874,10 @@ printf '%s\n' "\$*" >> "${MARK}/curl.calls"
 out=""; prev=""
 for a in "\$@"; do [[ "\$prev" == "-o" ]] && out="\$a"; prev="\$a"; done
 [[ -n "\$out" ]] || { echo "curl stub: no -o" >&2; exit 3; }
-printf '%s\n' "\${STUB_CALICO_BYTES:-CALICO FIXTURE v1}" > "\$out"
+case "\$*" in
+  *cert-manager*) printf '%s\n' "\${STUB_CERT_MANAGER_BYTES:-CERT-MANAGER FIXTURE v1}" > "\$out" ;;
+  *) printf '%s\n' "\${STUB_CALICO_BYTES:-CALICO FIXTURE v1}" > "\$out" ;;
+esac
 EOF
 cat > "${PBIN}/podman" <<EOF
 #!/usr/bin/env bash
@@ -990,12 +1010,12 @@ assert_marker "prov-noop-still-exports-kubeconfig" "$MARK" "ran.kind_export"
 prender; m1="$P_RENDER"
 prender; m2="$P_RENDER"
 assert_rc "prov-render-deterministic" 0 "$([[ -n "$m1" && "$m1" == "$m2" ]] && echo 0 || echo 1)"
-assert_rc "prov-render-lists-every-input" 0 "$([[ "$(grep -c '^file:' <<< "$m1")" -eq 4 ]] && echo 0 || echo "1 ($(grep -c '^file:' <<< "$m1"))")"
+assert_rc "prov-render-lists-every-input" 0 "$([[ "$(grep -c '^file:' <<< "$m1")" -eq 6 ]] && echo 0 || echo "1 ($(grep -c '^file:' <<< "$m1"))")"
 # The render names public certs only — never a key file, never a line of any input — on ANY
 # stream (stdout AND stderr).
 m_all="$(psrc 'detect_container_runtime; blueprint_render' 2>&1)"; m_all_rc=$?
 # Positive control: m_all IS a render (an error line alone would pass every absence below).
-assert_rc "prov-render-all-streams-is-a-render" 0 "$([[ $m_all_rc -eq 0 && "$m_all" == *"dt-blueprint v1"* && "$(grep -c ' sha256:' <<< "$m_all")" -eq 7 ]] && echo 0 || echo "1 (rc=${m_all_rc})")"
+assert_rc "prov-render-all-streams-is-a-render" 0 "$([[ $m_all_rc -eq 0 && "$m_all" == *"dt-blueprint v1"* && "$(grep -c ' sha256:' <<< "$m_all")" -eq 9 ]] && echo 0 || echo "1 (rc=${m_all_rc})")"
 assert_absent "prov-render-no-key-file" ".key" "$m_all"
 assert_absent "prov-render-no-input-lines" "POSTGRES_PASSWORD" "$m_all"
 # The secret VALUE (read from the tree copy, never typed), not only its key name.
@@ -1020,14 +1040,14 @@ render_digests_aligned() {  # $1 = render; prints mismatches, empty when every d
   done <<< "$1"
 }
 mis="$(render_digests_aligned "$m1")"
-assert_rc "prov-render-digest-per-label" 0 "$([[ -z "$mis" && "$(grep -c ' sha256:' <<< "$m1")" -eq 7 ]] && echo 0 || echo "1 (${mis//$'\n'/ } n=$(grep -c ' sha256:' <<< "$m1"))")"
+assert_rc "prov-render-digest-per-label" 0 "$([[ -z "$mis" && "$(grep -c ' sha256:' <<< "$m1")" -eq 9 ]] && echo 0 || echo "1 (${mis//$'\n'/ } n=$(grep -c ' sha256:' <<< "$m1"))")"
 # An ABSENT TLS cert still renders (`missing`, rc 0) and the digests after it stay aligned.
 mv "$PTREE/infra/docker/certs/mc-webtransport.crt" "$WORK/mc.crt.aside"
 prender
 assert_rc "prov-render-absent-cert-rc" 0 "$P_RC"
 assert_status "prov-render-absent-cert-missing-line" "tls-cert:mc-webtransport.crt missing" "$P_RENDER"
 mis="$(render_digests_aligned "$P_RENDER")"
-assert_rc "prov-render-absent-cert-still-aligned" 0 "$([[ -z "$mis" && "$(grep -c ' sha256:' <<< "$P_RENDER")" -eq 6 ]] && echo 0 || echo "1 (${mis})")"
+assert_rc "prov-render-absent-cert-still-aligned" 0 "$([[ -z "$mis" && "$(grep -c ' sha256:' <<< "$P_RENDER")" -eq 8 ]] && echo 0 || echo "1 (${mis})")"
 mv "$WORK/mc.crt.aside" "$PTREE/infra/docker/certs/mc-webtransport.crt"
 # An input that CANNOT be hashed fails the render — never an empty digest.
 mv "$PTREE/infra/services/postgres/secret.yaml" "$WORK/secret.aside"
@@ -1170,6 +1190,28 @@ assert_status "prov-calico-applied-the-verified-bytes" "CALICO FIXTURE v1" "$(ca
 assert_status "prov-calico-https-only" "--proto =https" "$(cat "${MARK}/curl.calls" 2>/dev/null)"
 # The real pin is a 64-hex sha256 in provision.sh itself (so it is part of the blueprint).
 assert_rc "prov-calico-real-pin-shape" 0 "$(grep -qE '^CALICO_MANIFEST_SHA256="[0-9a-f]{64}"$' "${REPO_ROOT}/infra/kind/scripts/provision.sh" && echo 0 || echo 1)"
+
+# --- (P6b', ADR-0041 §1) cert-manager is verified the same way, then trust-manager and the
+# internal CA are applied from their PROVISION_INPUT files, in that order -------------------
+make_ptree; reset_marks
+P_CREATED=true STUB_CERT_MANAGER_BYTES="CERT-MANAGER TAMPERED" ptrap install_cert_manager
+assert_rc "prov-cert-manager-tampered-rc" 1 "$([[ "$P_RC" -ne 0 ]] && echo 1 || echo 0)"
+assert_status "prov-cert-manager-tampered-says-so" "cert-manager manifest integrity check FAILED" "$P_OUT"
+assert_no_marker "prov-cert-manager-tampered-not-applied" "$MARK" "ran.cert-manager-create"
+assert_rc "prov-cert-manager-tampered-nothing-else-applied" 0 "$([[ ! -e "$MARK/platform.applied" ]] && echo 0 || echo 1)"
+reset_marks
+P_CREATED=true ptrap install_cert_manager
+assert_rc "prov-cert-manager-verified-rc" 0 "$P_RC"
+assert_status "prov-cert-manager-applied-the-verified-bytes" "CERT-MANAGER FIXTURE v1" "$(cat "${MARK}/applied.cert-manager" 2>/dev/null)"
+assert_status "prov-platform-manifests-in-order" "trust-manager.yaml internal-ca.yaml" "$(tr '\n' ' ' < "${MARK}/platform.applied" 2>/dev/null)"
+assert_status "prov-internal-ca-issuer-awaited" "wait --for=condition=Ready clusterissuer/internal-ca" "$(cat "${MARK}/kubectl.calls")"
+# Only a webhook refusal is retried: any other apply failure stops at once, with its error.
+reset_marks
+P_CREATED=true STUB_FAIL_AT="apply:internal-ca.yaml" ptrap install_cert_manager
+assert_rc "prov-platform-apply-failure-rc" 1 "$([[ "$P_RC" -ne 0 ]] && echo 1 || echo 0)"
+assert_status "prov-platform-apply-failure-shows-the-error" "the manifest is invalid" "$P_OUT"
+assert_status "prov-platform-apply-failure-not-retried" "1" "$(wc -l < "${MARK}/apply.refused" 2>/dev/null | tr -d ' ')"
+assert_rc "prov-cert-manager-real-pin-shape" 0 "$(grep -qE '^CERT_MANAGER_MANIFEST_SHA256="[0-9a-f]{64}"$' "${REPO_ROOT}/infra/kind/scripts/provision.sh" && echo 0 || echo 1)"
 
 # --- (P6c, T9) provision failures are classified at the source by the SHARED bounded probes -
 # (lib/common.sh:classify_env_failure), through the real trap. A POST-create step with a
@@ -1338,10 +1380,12 @@ udp_bound 127.0.0.1 8081; assert_rc "udp-table-other-port-not-held" 1 "$?"
 # stays `step-failed` (the tree's lane — the conservative direction). END TO END once (the
 # specific line + the trap's one-line invariant through main); the other outcomes directly.
 # The probe runs the PINNED image by its digest reference (a digest-pulled image has no tag).
-NODE_IMG="$(sed -n -E 's/^KIND_NODE_IMAGE="(.*)"$/\1/p' "${REPO_ROOT}/infra/kind/scripts/provision.sh")"
-assert_rc "prov-node-image-digest-pinned" 0 "$([[ "$NODE_IMG" =~ ^kindest/node:v[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$ ]] && echo 0 || echo 1)"
+NODE_PIN="$(sed -n -E 's/^KIND_NODE_IMAGE="(.*)"$/\1/p' "${REPO_ROOT}/infra/kind/scripts/provision.sh")"
+assert_rc "prov-node-image-digest-pinned" 0 "$([[ "$NODE_PIN" =~ ^kindest/node:v[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$ ]] && echo 0 || echo 1)"
+# The probe uses the digest-only reference (what kind's podman provider pulls).
+NODE_IMG="kindest/node@${NODE_PIN##*@}"
 # ONE Kubernetes minor: the devloop image's kubectl and the node image.
-node_minor="$(sed -E 's/^kindest\/node:v([0-9]+\.[0-9]+)\..*/\1/' <<< "$NODE_IMG")"
+node_minor="$(sed -E 's/^kindest\/node:v([0-9]+\.[0-9]+)\..*/\1/' <<< "$NODE_PIN")"
 kubectl_minor="$(sed -n -E 's/^ARG KUBECTL_VERSION=v([0-9]+\.[0-9]+)\..*/\1/p' "${REPO_ROOT}/infra/devloop/Dockerfile")"
 assert_status "prov-kubectl-minor-matches-node-image" "$node_minor" "$kubectl_minor"
 make_ptree; reset_marks
@@ -1371,7 +1415,7 @@ make_ptree; reset_marks
 STUB_NODE_IMAGE="$NODE_IMG" STUB_NODE_RUN=fail ptrap create_cluster
 assert_rc "prov-node-probe-create-ok-rc" 0 "$P_RC"
 assert_no_marker "prov-node-probe-only-on-create-failure" "$MARK" "ran.node-probe"
-assert_status "prov-create-passes-the-pinned-node-image" "--image=${NODE_IMG}" "$(cat "$MARK/kind.calls")"
+assert_status "prov-create-passes-the-pinned-node-image" "--image=${NODE_PIN}" "$(cat "$MARK/kind.calls")"
 # A kind older than KIND_MIN_VERSION is a named prerequisite failure, before any build.
 reset_marks
 STUB_KIND_VERSION="kind v0.20.0 go1.20.4 linux/amd64" ptrap provision_check_prerequisites
@@ -1479,7 +1523,7 @@ assert_rc "prov-inputs-pin-can-go-red" 0 "$([[ -n "$(provision_reach_violations 
 { cat "${REPO_ROOT}/infra/kind/scripts/provision.sh"; echo 'bash ./helper.sh'; } > "$PFIX"
 assert_rc "prov-inputs-pin-catches-bash-exec" 0 "$([[ -n "$(provision_reach_violations "$PFIX")" ]] && echo 0 || echo 1)"
 # Positive control: the array is non-empty and every entry exists in the tree.
-inputs="$(bash -c 'src="$1"; eval "$(grep -E "^(PROVISION_SH_REL|LIB_COMMON_REL|CERTS_RECIPE_REL|PG_SECRET_REL|PROVISION_INPUTS)=" "$src")"; printf "%s\n" "${PROVISION_INPUTS[@]}"' _ "${REPO_ROOT}/infra/kind/scripts/provision.sh")"
+inputs="$(bash -c 'src="$1"; eval "$(grep -E "^(PROVISION_SH_REL|LIB_COMMON_REL|CERTS_RECIPE_REL|PG_SECRET_REL|TRUST_MANAGER_REL|INTERNAL_CA_REL|PROVISION_INPUTS)=" "$src")"; printf "%s\n" "${PROVISION_INPUTS[@]}"' _ "${REPO_ROOT}/infra/kind/scripts/provision.sh")"
 n_inputs="$(grep -c . <<< "$inputs")"
 missing_inputs="$(while IFS= read -r f; do [[ -f "${REPO_ROOT}/${f}" ]] || echo "$f"; done <<< "$inputs")"
 assert_rc "prov-inputs-nonvacuous-and-exist" 0 "$([[ "$n_inputs" -ge 1 && -z "$missing_inputs" ]] && echo 0 || echo "1 (n=${n_inputs} missing=${missing_inputs})")"
@@ -1920,6 +1964,7 @@ fi
 #   STUB_JOB_COND_INITIAL    the migration Job's condition before any apply ("" = absent)
 #   STUB_JOB_COND_AFTER_APPLY  its condition once a migration wrapper is applied
 #   STUB_ROLLOUT_FAIL        a `<kind>/<name>` whose `rollout status` fails
+#   STUB_WAIT_FAIL           a `<kind>/<name>` whose `kubectl wait` fails
 #   STUB_NODE_HAS            space-separated refs the Kind node already holds (crictl inspecti)
 #   STUB_NODE_IMAGES         `crictl images` output in the node (IMAGE TAG ID lines)
 #   STUB_NODE_PULL_FAIL=1    `crictl pull` in the node fails; STUB_NODE_PULL_INVISIBLE=1 it
@@ -2008,7 +2053,11 @@ case "\${args[0]:-}" in
     # deploy.sh builds the mh-template ConfigMap with an offline --dry-run=client create.
     [[ "\${args[1]:-}" == configmap ]] && exec "${REAL_KUBECTL:-/nonexistent-kubectl}" "\${args[@]}"
     exit 0 ;;
-  wait|describe) exit 0 ;;
+  wait)
+    printf '%s\n' "\${args[*]}" >> "${MARK}/waits"
+    [[ -n "\${STUB_WAIT_FAIL:-}" && "\${args[2]:-}" == "\${STUB_WAIT_FAIL}" ]] && { echo "kubectl stub: timed out waiting on \${args[2]}" >&2; exit 1; }
+    exit 0 ;;
+  describe) exit 0 ;;
   logs) printf 'Applied 20260322000001/migrate add participant tracking (postgres://darktower:hunter2@postgres:5432/x)\n'; exit 0 ;;
   exec) : > "${MARK}/ran.kubectl-exec"; exit 0 ;;
   get)
@@ -3074,6 +3123,19 @@ reset_marks
 out="$(STUB_JOBS="$JOBS_OK" STUB_ROLLOUT_FAIL=deployment/mc-0 dep)"; rc=$?
 assert_rc "deploy-rollout-failure-rc" 1 "$([[ "$rc" -ne 0 ]] && echo 1 || echo 0)"
 assert_status "deploy-rollout-failure-token" "DEPLOY_FAILED REASON=rollout-failed WORKLOADS=dark-tower/deployment/mc-0" "$out"
+
+# ADR-0041 §1: the internal certificates and the CA bundle are awaited (they are not
+# workloads), each by its own condition, derived from the render; one that never becomes
+# ready fails deploy by name. The step directly, on the seeded render.
+reset_marks
+out="$(dstep wait_for_internal_pki)"; rc=$?
+assert_rc "deploy-pki-wait-rc" 0 "$rc"
+assert_status "deploy-pki-waits-on-a-service-certificate" "--for=condition=Ready certificate/ac-service-internal-tls -n dark-tower" "$(cat "${MARK}/waits" 2>/dev/null)"
+assert_status "deploy-pki-waits-on-the-bundle-cluster-scoped" "--for=condition=Synced bundle/internal-ca-bundle --timeout" "$(cat "${MARK}/waits" 2>/dev/null)"
+reset_marks
+out="$(STUB_WAIT_FAIL=certificate/postgres-internal-tls dstep wait_for_internal_pki)"; rc=$?
+assert_rc "deploy-pki-not-ready-rc" 1 "$([[ "$rc" -ne 0 ]] && echo 1 || echo 0)"
+assert_status "deploy-pki-not-ready-token" "DEPLOY_FAILED REASON=pki-not-ready WORKLOADS=dark-tower/certificate/postgres-internal-tls" "$out"
 
 # (test f) deploy's blueprint guard: a stale/missing platform fails LOUDLY naming provision,
 # with ZERO build/apply calls. The guard runs the real check_blueprint against a stub
