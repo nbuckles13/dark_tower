@@ -1,0 +1,134 @@
+# Plaintext-links allow list (ADR-0041 §7).
+#
+# Consumed by `dt-guard plaintext-links` (crates/dt-guard/src/plaintext_links.rs),
+# invoked by validate-plaintext-links.sh beside this file. Typed `serde`
+# deserialization with `deny_unknown_fields`.
+#
+# The guard fails on an explicit plaintext scheme or TLS-off setting where
+# internal links are configured. Each entry allows EXACTLY `count` matches of
+# `rule` in `file`: more fails (new plaintext), fewer fails too (the entry is
+# stale and must be lowered or deleted), so this list can only shrink.
+#
+#   rule: plaintext-url | postgres-without-verify-full | tls-verification-off
+#
+# To see the tree's current matches:  dt-guard plaintext-links --root . --list
+#
+# `pending`: links ADR-0041 has not moved to TLS yet. The commit that moves a
+# link removes or lowers its entries here. The ADR's last row deletes this
+# whole section and the guard's support for it.
+pending:
+  # --- AC listener (ADR-0041 row 3) and GC listeners (row 4): host-side clients ---
+  - file: packages/web-app/vite.config.ts
+    rule: plaintext-url
+    count: 2
+    because: "Vite proxy targets for AC (row 3) and GC (row 4)"
+  - file: packages/web-app/vite.config.ts
+    rule: tls-verification-off
+    count: 3
+    because: "Vite proxy `secure: false` for AC (row 3, one) and GC (row 4, two)"
+  - file: infra/kind/scripts/deploy.sh
+    rule: plaintext-url
+    count: 1
+    because: "service_host_url: deploy.sh's AC and GC API calls (rows 3, 4)"
+  - file: infra/kind/scripts/setup.sh
+    rule: plaintext-url
+    count: 10
+    because: "print_access_info: the URLs printed for AC (row 3), GC (row 4), MC/MH health (row 6), observability (row 11)"
+
+  # --- service configuration ---
+  - file: infra/services/ac-service/config.env
+    rule: plaintext-url
+    count: 1
+    because: "OTLP endpoint (row 11)"
+  - file: infra/services/ac-service/statefulset.yaml
+    rule: tls-verification-off
+    count: 2
+    because: "AC probes `scheme: HTTP` (row 3)"
+  - file: infra/services/gc-service/config.env
+    rule: plaintext-url
+    count: 4
+    because: "AC JWKS and token URLs (row 3, two); OTLP endpoints (row 11, two)"
+  - file: infra/services/gc-service/deployment.yaml
+    rule: tls-verification-off
+    count: 2
+    because: "GC probes `scheme: HTTP` (row 4)"
+  - file: infra/services/gc-service/service-monitor.yaml
+    rule: tls-verification-off
+    count: 1
+    because: "GC ServiceMonitor `scheme: http` (row 4; the file is not applied in Kind, which has no Prometheus Operator)"
+  - file: infra/services/mc-service/config.env
+    rule: plaintext-url
+    count: 3
+    because: "AC JWKS (row 3); GC gRPC (row 4); OTLP (row 11)"
+  - file: infra/services/mc-service/mc-0-deployment.yaml
+    rule: plaintext-url
+    count: 3
+    because: "AC endpoint (row 3); advertised MC gRPC endpoint (row 5); Redis (row 10)"
+  - file: infra/services/mc-service/mc-0-deployment.yaml
+    rule: tls-verification-off
+    count: 2
+    because: "MC probes `scheme: HTTP` (row 6)"
+  - file: infra/services/mc-service/mc-1-deployment.yaml
+    rule: plaintext-url
+    count: 3
+    because: "AC endpoint (row 3); advertised MC gRPC endpoint (row 5); Redis (row 10)"
+  - file: infra/services/mc-service/mc-1-deployment.yaml
+    rule: tls-verification-off
+    count: 2
+    because: "MC probes `scheme: HTTP` (row 6)"
+  - file: infra/services/mh-service/config.env
+    rule: plaintext-url
+    count: 3
+    because: "AC endpoint and JWKS (row 3, two); GC gRPC (row 4)"
+  - file: infra/services/mh-service/deployment.yaml
+    rule: plaintext-url
+    count: 1
+    because: "advertised MH gRPC endpoint (row 5)"
+  - file: infra/services/mh-service/deployment.yaml
+    rule: tls-verification-off
+    count: 2
+    because: "MH probes `scheme: HTTP` (row 6)"
+
+  # --- Postgres (row 9) ---
+  - file: infra/services/gc-service/deployment.yaml
+    rule: postgres-without-verify-full
+    count: 1
+    because: "GC DATABASE_URL (row 9)"
+  - file: infra/services/db-migrate/job.yaml
+    rule: postgres-without-verify-full
+    count: 1
+    because: "migration Job database URL (row 9)"
+  - file: infra/kind/scripts/provision.sh
+    rule: postgres-without-verify-full
+    count: 1
+    because: "AC DATABASE_URL Secret (row 9)"
+  - file: infra/kind/scripts/iterate.sh
+    rule: postgres-without-verify-full
+    count: 1
+    because: "host-run DATABASE_URL (row 9)"
+  - file: infra/kind/scripts/setup.sh
+    rule: postgres-without-verify-full
+    count: 1
+    because: "print_access_info: the Postgres URL printed for operators (row 9)"
+
+  # --- observability stack (row 11) ---
+  - file: infra/grafana/provisioning/datasources/datasources.yaml
+    rule: plaintext-url
+    count: 2
+    because: "Grafana datasources: Prometheus and Loki (row 11)"
+  - file: infra/kubernetes/observability/promtail.yaml
+    rule: plaintext-url
+    count: 1
+    because: "Promtail push URL to Loki (row 11)"
+
+# `permanent`: matches that are not internal Dark Tower links. Adding one is a
+# security decision; state why it is outside ADR-0041.
+permanent:
+  - file: infra/kubernetes/overlays/kind/services/gc-service/configmap-cors-patch.yaml
+    rule: plaintext-url
+    count: 1
+    because: "CORS origin of the Vite dev server as the BROWSER names it (http://localhost:5173); a browser origin, not a link between internal components"
+  - file: infra/kubernetes/observability/prometheus.yml
+    rule: tls-verification-off
+    count: 1
+    because: "the kubelet scrape job: the kubelet's serving certificate belongs to Kubernetes, not to the internal CA; the link is TLS, authenticated by service account token, and not one of ADR-0041 §5's components"

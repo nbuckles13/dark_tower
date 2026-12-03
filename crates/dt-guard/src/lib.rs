@@ -51,6 +51,7 @@ pub mod metric_labels;
 pub mod metric_macros;
 pub mod mh_slot_model;
 pub mod no_insecure_browser_flags;
+pub mod plaintext_links;
 pub mod proto_no_any;
 pub mod proto_per_kind_fields;
 pub mod release_build_profile;
