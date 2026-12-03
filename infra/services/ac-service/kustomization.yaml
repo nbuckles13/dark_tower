@@ -6,6 +6,7 @@ resources:
   - service.yaml
   - pdb.yaml
   - network-policy.yaml
+  - certificate.yaml
   # service-monitor.yaml NOT listed — requires Prometheus Operator CRD
 
 # Content-addressed configuration (ADR-0038 §2). Generated, NOT a plain
@@ -15,6 +16,10 @@ resources:
 # load-bearing -- see infra/kubernetes/observability/kustomization.yaml.
 # Env-file format: KEY=VALUE taken literally, so an empty value is `KEY=` and
 # values are never quoted (a quoted value keeps its quotes; `dt-guard` rejects it).
+
+# The internal certificate policy (ADR-0041 §1), applied to this base's Certificate(s).
+components:
+  - ../../kubernetes/components/internal-tls
 configMapGenerator:
   - name: ac-service-config
     namespace: dark-tower

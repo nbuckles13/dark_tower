@@ -286,7 +286,7 @@ listener's probes and Prometheus scrape config, manifests, tests, runbooks and T
 
 | # | Component | Status | Notes |
 |---|-----------|--------|-------|
-| 1 | cert-manager and trust-manager in Kind (+ production overlay); internal CA; per-class certificates and the bundle ConfigMap; env-test: every certificate Secret and the bundle exist and chain | ❌ Pending | no consumer yet |
+| 1 | cert-manager and trust-manager in Kind; internal CA; per-class certificates and the bundle ConfigMap; env-test: every certificate verifies against the bundle for its own name and no other class's | ✅ Done | `provision.sh:install_cert_manager`, `infra/kind/platform/`, `infra/kubernetes/components/internal-tls`, `crates/env-tests/tests/04_internal_pki.rs`. No consumer yet. There is no production overlay in the tree; its CA issuer and bundle sources are the declared delta when one is added |
 | 2 | `common` TLS stack (§2) and test CA; plaintext guard with the shrinking list (§7); TLS metrics and alerts | ❌ Pending | |
 | 3 | AC listener (8082) on TLS: JWKS and token clients in GC/MC/MH; AC probes and scrape; Vite proxy (drop `secure: false`), env-tests and `deploy.sh` verify the service name; `iterate.sh` host-run loads its service's certificate and the bundle (mechanism for all services) | ❌ Pending | closes threats 1–2 for AC |
 | 4 | GC listeners (HTTP 8080, gRPC 50051) on TLS: MC/MH → GC clients; GC probes and scrape; Vite proxy and env-tests for GC | ❌ Pending | |

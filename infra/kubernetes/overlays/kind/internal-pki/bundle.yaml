@@ -1,0 +1,28 @@
+# The internal CA bundle (ADR-0041 §1): the list of CAs every internal client trusts,
+# published by trust-manager as ConfigMap `internal-ca-bundle` (key `ca-bundle.pem`) in
+# each namespace that runs internal clients.
+#
+# The SOURCES are environment-specific, which is why this lives in the Kind overlay: Kind
+# has one CA (Secret cert-manager/internal-ca, created by provision.sh from
+# infra/kind/platform/internal-ca.yaml). An environment that trusts several CAs — a CA
+# rotation, or other regions' CAs (ADR-0041 §6) — lists them here. The ConfigMap name and
+# key are the same everywhere; workloads reference only those.
+apiVersion: trust.cert-manager.io/v1alpha1
+kind: Bundle
+metadata:
+  name: internal-ca-bundle
+spec:
+  sources:
+    - secret:
+        name: internal-ca
+        key: tls.crt
+  target:
+    configMap:
+      key: ca-bundle.pem
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            - dark-tower
+            - dark-tower-observability

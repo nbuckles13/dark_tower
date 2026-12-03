@@ -114,6 +114,10 @@ jsonwebtoken = { workspace = true }
 # Base64 decoding for JWKS
 base64 = { workspace = true }
 
+# The verifier internal clients use, for `tests/04_internal_pki.rs` (ADR-0041 §1): the
+# test checks each internal certificate the way a client will.
+rustls = { workspace = true }
+
 # Serial test execution for stateful tests
 serial_test = "4.0"
 

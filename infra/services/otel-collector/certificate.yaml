@@ -1,0 +1,17 @@
+# otel-collector's internal server certificate (ADR-0041 §1): one per service class, mounted by
+# every pod of the class. Only the class's own facts are here; issuer, key type and
+# lifetime come from infra/kubernetes/components/internal-tls.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: otel-collector-internal-tls
+  namespace: dark-tower
+  labels:
+    dark-tower.io/internal-tls: "true"
+spec:
+  secretName: otel-collector-internal-tls
+  dnsNames:
+    - otel-collector
+    - otel-collector.dark-tower
+    - otel-collector.dark-tower.svc
+    - otel-collector.dark-tower.svc.cluster.local

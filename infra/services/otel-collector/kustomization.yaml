@@ -5,6 +5,7 @@ resources:
   - deployment.yaml
   - service.yaml
   - network-policy.yaml
+  - certificate.yaml
 
 # Content-addressed configuration (ADR-0038 §2): generated, so kustomize
 # appends a hash of the data to the name and rewrites the volume reference;
@@ -25,6 +26,10 @@ resources:
 # able to fire at all. See `docs/observability/metrics/client.md` for the
 # stored-label shape (the ONE home for what a client series looks like in
 # Prometheus — do not restate it here).
+
+# The internal certificate policy (ADR-0041 §1), applied to this base's Certificate(s).
+components:
+  - ../../kubernetes/components/internal-tls
 configMapGenerator:
   - name: otel-collector-config
     namespace: dark-tower

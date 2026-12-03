@@ -8,6 +8,7 @@ resources:
   - secret.yaml
   - deployment.yaml
   - service.yaml
+  - certificate.yaml
 
 # EVERY ConfigMap here is content-addressed (ADR-0038 §2): generated WITH the
 # hash suffix, and consumed by the Grafana pod template by name, so editing a
@@ -23,6 +24,10 @@ resources:
 # fails the build (a generated ConfigMap no pod template references). The
 # sources are not `optional:`, so a group missing at runtime fails pod start
 # loudly rather than silently dropping dashboards.
+
+# The internal certificate policy (ADR-0041 §1), applied to this base's Certificate(s).
+components:
+  - ../kubernetes/components/internal-tls
 configMapGenerator:
   - name: grafana-datasources
     files:

@@ -21,6 +21,7 @@ kind: Kustomization
 resources:
   - services/
   - observability/
+  - internal-pki/
 
 labels:
   - pairs:

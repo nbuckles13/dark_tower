@@ -1,0 +1,16 @@
+# Grafana's internal server certificate (ADR-0041 §1). Only the class's own facts are
+# here; issuer, key type and lifetime come from infra/kubernetes/components/internal-tls.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: grafana-internal-tls
+  namespace: dark-tower-observability
+  labels:
+    dark-tower.io/internal-tls: "true"
+spec:
+  secretName: grafana-internal-tls
+  dnsNames:
+    - grafana
+    - grafana.dark-tower-observability
+    - grafana.dark-tower-observability.svc
+    - grafana.dark-tower-observability.svc.cluster.local

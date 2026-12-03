@@ -188,7 +188,11 @@ bytes = "1.9"
 
 # Cryptography (for E2E encryption and passwords)
 ring = "0.17"
-rustls = "0.23"
+# TLS for internal links (ADR-0041 §2). ring is the only provider (ADR-0027), so
+# `aws_lc_rs` (a default) is left off. `tls12` is not requested here but reqwest's
+# rustls stack turns it on for the whole build, so TLS 1.3-only is enforced in code
+# (the protocol versions each config is built with), never assumed from features.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
 bcrypt = "0.19"
 secrecy = { version = "0.10", features = ["serde"] }
 hex = "0.4"
