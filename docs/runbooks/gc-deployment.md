@@ -7,6 +7,15 @@
 
 ---
 
+> **Calling AC** (ADR-0041): AC serves TLS only, on port 8082. The `ac …` / `$AC` commands in this runbook use this helper, which port-forwards and verifies AC's certificate for the AC service. Define it once per shell:
+>
+> ```bash
+> kubectl port-forward -n dark-tower svc/ac-service 8082:8082 >/dev/null &
+> kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\.pem}' > /tmp/dt-ca.pem
+> AC=https://ac-service.dark-tower.svc.cluster.local:8082
+> ac() { curl -sS --cacert /tmp/dt-ca.pem --connect-to ac-service.dark-tower.svc.cluster.local:8082:localhost:8082 "$@"; }
+> ```
+
 ## Overview
 
 This runbook covers deployment, rollback, and troubleshooting procedures for the Global Controller service. The GC service is the HTTP/3 API gateway responsible for meeting join orchestration, MC assignment, and geographic routing.
@@ -318,7 +327,7 @@ kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
 - A user access token is needed for the authenticated telemetry stanzas. Obtain one with the AC-login pattern from Test 5 (camelCase `accessToken` per the API contract):
 
 ```bash
-USER_TOKEN=$(curl -s -X POST http://ac-service.dark-tower.svc.cluster.local:8082/api/v1/auth/login \
+USER_TOKEN=$(ac -X POST $AC/api/v1/auth/user/token \
   -H "Content-Type: application/json" \
   -d "{\"email\":\"$SMOKE_EMAIL\",\"password\":\"$SMOKE_PASSWORD\"}" \
   | jq -r '.accessToken')
@@ -405,7 +414,7 @@ Expected: `HTTP/1.1 413 Payload Too Large` with body code `PAYLOAD_TOO_LARGE`. T
 # Use a token whose `sub` has an unspent budget (a dedicated smoke account is
 # cleanest: the GCRA cell is keyed on JWT `sub`, so re-logging the same user
 # does NOT reset it). Acquire it from a SEPARATE account than $USER_TOKEN:
-BURST_TOKEN=$(curl -s -X POST http://ac-service.dark-tower.svc.cluster.local:8082/api/v1/auth/login \
+BURST_TOKEN=$(ac -X POST $AC/api/v1/auth/user/token \
   -H "Content-Type: application/json" \
   -d "{\"email\":\"$SMOKE_BURST_EMAIL\",\"password\":\"$SMOKE_BURST_PASSWORD\"}" \
   | jq -r '.accessToken')
@@ -806,7 +815,7 @@ metadata:
   namespace: dark-tower
 data:
   AC_JWKS_URL: "https://ac-service.dark-tower:8082/.well-known/jwks.json"
-  AC_TOKEN_URL: "http://ac-service.dark-tower.svc.cluster.local:8082/api/v1/auth/service/token"
+  AC_TOKEN_URL: "https://ac-service.dark-tower.svc.cluster.local:8082/api/v1/auth/service/token"
   GC_CLIENT_ID: "gc-service"
   JWT_CLOCK_SKEW_SECONDS: "60"
 ```
@@ -1132,7 +1141,7 @@ kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
 # Get a service token from AC. No test client is seeded: create one through AC's admin API
 # first (docs/runbooks/ac-service-deployment.md, "Bootstrap admin client") and export its
 # CLIENT_ID / CLIENT_SECRET.
-TOKEN=$(curl -s -X POST http://ac-service.dark-tower.svc.cluster.local:8082/api/v1/auth/service/token \
+TOKEN=$(ac -X POST $AC/api/v1/auth/service/token \
   -u "$CLIENT_ID:$CLIENT_SECRET" \
   -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials"}' | jq -r '.accessToken')
 
@@ -1166,7 +1175,7 @@ kill %1
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
 
 # Step 1: Obtain a user token (reuse from test 6 or get fresh)
-USER_TOKEN=$(curl -s -X POST http://ac-service.dark-tower.svc.cluster.local:8082/api/v1/auth/login \
+USER_TOKEN=$(ac -X POST $AC/api/v1/auth/user/token \
   -H "Content-Type: application/json" \
   -d '{"email":"smoke-test@example.com","password":"SmokeTest123!"}' \
   | jq -r '.accessToken')
@@ -1234,14 +1243,14 @@ kill %1
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
 
 # Step 1: Obtain a user JWT via AC register endpoint
-USER_TOKEN=$(curl -s -X POST http://ac-service.dark-tower.svc.cluster.local:8082/api/v1/auth/register \
+USER_TOKEN=$(ac -X POST $AC/api/v1/auth/register \
   -H "Content-Type: application/json" \
   -d '{"email":"smoke-test@example.com","password":"SmokeTest123!","displayName":"Smoke Test"}' \
   | jq -r '.accessToken')
 
 # If user already exists, login instead
 if [ -z "$USER_TOKEN" ] || [ "$USER_TOKEN" = "null" ]; then
-  USER_TOKEN=$(curl -s -X POST http://ac-service.dark-tower.svc.cluster.local:8082/api/v1/auth/login \
+  USER_TOKEN=$(ac -X POST $AC/api/v1/auth/user/token \
     -H "Content-Type: application/json" \
     -d '{"email":"smoke-test@example.com","password":"SmokeTest123!"}' \
     | jq -r '.accessToken')

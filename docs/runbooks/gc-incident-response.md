@@ -7,6 +7,15 @@
 
 ---
 
+> **Calling AC** (ADR-0041): AC serves TLS only, on port 8082. The `ac …` / `$AC` commands in this runbook use this helper, which port-forwards and verifies AC's certificate for the AC service. Define it once per shell:
+>
+> ```bash
+> kubectl port-forward -n dark-tower svc/ac-service 8082:8082 >/dev/null &
+> kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\.pem}' > /tmp/dt-ca.pem
+> AC=https://ac-service.dark-tower.svc.cluster.local:8082
+> ac() { curl -sS --cacert /tmp/dt-ca.pem --connect-to ac-service.dark-tower.svc.cluster.local:8082:localhost:8082 "$@"; }
+> ```
+
 ## Table of Contents
 
 1. [Severity Classification](#severity-classification)
@@ -746,7 +755,7 @@ kubectl logs -n dark-tower -l app=gc-service --tail=200 | grep -i "error\|failed
 kubectl rollout history deployment/gc-service -n dark-tower
 
 # 5. Check dependency health
-curl --cacert /etc/internal-ca/ca-bundle.pem https://ac-service.dark-tower.svc.cluster.local:8082/ready
+ac $AC/ready
 # MC is NOT checkable this way: its health port is 8081, and its NetworkPolicy
 # admits 8081 from Prometheus only, so a curl from here is DROPPED and times out
 # -- which reads as "MC is down" when it may be perfectly healthy. The AC line
@@ -811,7 +820,7 @@ kubectl rollout undo deployment/gc-service -n dark-tower
 kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c "SELECT 1"
 
 # AC Service
-curl --cacert /etc/internal-ca/ca-bundle.pem https://ac-service.dark-tower.svc.cluster.local:8082/ready
+ac $AC/ready
 
 # MC Service -- NOT checkable by curl from a GC pod. Health is 8081 and MC's
 # NetworkPolicy admits it from Prometheus only, so this DROPS and times out,
@@ -963,7 +972,7 @@ kubectl logs deployment/gc-service -n dark-tower --tail=100 | grep -i "token"
 
 # 3. Check AC service health
 kubectl get pods -n dark-tower -l app=ac-service
-curl --cacert /etc/internal-ca/ca-bundle.pem https://ac-service.dark-tower.svc.cluster.local:8082/ready
+ac $AC/ready
 
 # 4. Test token endpoint directly from GC pod
 kubectl exec -it deployment/gc-service -n dark-tower -- curl -X POST $AC_TOKEN_URL \

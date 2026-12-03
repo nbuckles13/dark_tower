@@ -7,6 +7,8 @@
 
 ---
 
+> **Commands**: `ac …` and `$AC` throughout this runbook are the helper defined under [Quick Health Check](#quick-health-check) — AC serves TLS only, on port 8082, and the helper verifies it. Define it once per shell before running any example.
+
 ## Table of Contents
 
 1. [Severity Classification](#severity-classification)
@@ -94,7 +96,7 @@ Infrastructure Team / SRE Lead
 
 ```bash
 # 1. Check readiness endpoint
-curl http://ac-service:8080/ready
+ac $AC/ready
 # Expected: {"status":"not_ready","database":"unhealthy","error":"..."}
 
 # 2. Check pod status
@@ -107,7 +109,7 @@ kubectl logs -n dark-tower -l app=ac-service --tail=100 | grep -i "database\|con
 kubectl exec -it -n dark-tower deployment/ac-service -- sh -c 'psql $DATABASE_URL -c "SELECT 1"'
 
 # 5. Check connection pool metrics
-curl http://ac-service:9090/metrics | grep -E "sqlx_|ac_db_"
+ac $AC/metrics | grep -E "sqlx_|ac_db_"
 
 # 6. Check database service status
 kubectl get svc -n dark-tower postgresql
@@ -154,8 +156,8 @@ kubectl patch deployment/ac-service -n dark-tower -p '{"spec":{"template":{"spec
 
 # After remediation, verify recovery
 kubectl get pods -n dark-tower -l app=ac-service
-curl http://ac-service:8080/ready
-curl http://ac-service:8080/metrics | grep ac_token_issuance_total
+ac $AC/ready
+ac $AC/metrics | grep ac_token_issuance_total
 ```
 
 **Escalation**: If database is unresponsive for >5 minutes, page Database Team immediately.
@@ -178,16 +180,16 @@ curl http://ac-service:8080/metrics | grep ac_token_issuance_total
 kubectl exec -it -n dark-tower deployment/ac-service -- sh -c 'psql $DATABASE_URL -c "SELECT key_id, is_active, created_at, activated_at, expires_at FROM signing_keys ORDER BY created_at DESC LIMIT 5;"'
 
 # 2. Check JWKS endpoint
-curl http://ac-service:8080/.well-known/jwks.json | jq '.keys[] | {kid, use, alg}'
+ac $AC/.well-known/jwks.json | jq '.keys[] | {kid, use, alg}'
 
 # 3. Check key rotation metrics
-curl http://ac-service:9090/metrics | grep ac_key_rotation
+ac $AC/metrics | grep ac_key_rotation
 
 # 4. Check key rotation logs
 kubectl logs -n dark-tower -l app=ac-service --tail=500 | grep -i "key_rotation\|signing_key"
 
 # 5. Check last successful rotation timestamp
-curl http://ac-service:9090/metrics | grep ac_key_rotation_last_success_timestamp
+ac $AC/metrics | grep ac_key_rotation_last_success_timestamp
 ```
 
 **Common Root Causes**:
@@ -213,13 +215,13 @@ curl http://ac-service:9090/metrics | grep ac_key_rotation_last_success_timestam
 ```bash
 # Option 1: Trigger manual key rotation (requires admin token)
 # First, get an admin token
-export ADMIN_TOKEN=$(curl -X POST http://ac-service:8080/api/v1/auth/service/token \
+export ADMIN_TOKEN=$(ac -X POST $AC/api/v1/auth/service/token \
   -H "Content-Type: application/json" \
   -d '{"client_id":"admin-client","client_secret":"<admin-secret>","grant_type":"client_credentials","scope":"admin:keys"}' \
   | jq -r '.accessToken')
 
 # Trigger rotation
-curl -X POST http://ac-service:8080/internal/rotate-keys \
+ac -X POST $AC/internal/rotate-keys \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 
 # Option 2: Force activate a specific key (emergency only)
@@ -231,8 +233,8 @@ kubectl exec -it -n dark-tower deployment/ac-service -- sh -c 'psql $DATABASE_UR
 # Then trigger rotation again
 
 # Verify recovery
-curl http://ac-service:8080/.well-known/jwks.json | jq '.keys | length'
-curl http://ac-service:9090/metrics | grep ac_active_signing_keys
+ac $AC/.well-known/jwks.json | jq '.keys | length'
+ac $AC/metrics | grep ac_active_signing_keys
 ```
 
 **Escalation**: If master key is lost, escalate to Security Team immediately. Key recovery requires secure backup access.
@@ -251,13 +253,13 @@ curl http://ac-service:9090/metrics | grep ac_active_signing_keys
 
 ```bash
 # 1. Check current latency metrics
-curl http://ac-service:9090/metrics | grep ac_token_issuance_duration_seconds
+ac $AC/metrics | grep ac_token_issuance_duration_seconds
 
 # 2. Check database query performance
-curl http://ac-service:9090/metrics | grep ac_db_query_duration_seconds
+ac $AC/metrics | grep ac_db_query_duration_seconds
 
 # 3. Check bcrypt performance (should be ~250ms)
-curl http://ac-service:9090/metrics | grep ac_bcrypt_duration_seconds
+ac $AC/metrics | grep ac_bcrypt_duration_seconds
 
 # 4. Check pod resource utilization
 kubectl top pods -n dark-tower -l app=ac-service
@@ -307,7 +309,7 @@ kubectl rollout restart deployment/ac-service -n dark-tower
 # When implemented, increase rate limits to drop low-priority traffic
 
 # Verify recovery
-curl http://ac-service:9090/metrics | grep -A 20 ac_token_issuance_duration_seconds_bucket
+ac $AC/metrics | grep -A 20 ac_token_issuance_duration_seconds_bucket
 # Check p99 is back under 350ms
 ```
 
@@ -330,16 +332,16 @@ curl http://ac-service:9090/metrics | grep -A 20 ac_token_issuance_duration_seco
 
 ```bash
 # 1. Check rate limit metrics
-curl http://ac-service:9090/metrics | grep ac_rate_limit_decisions_total
+ac $AC/metrics | grep ac_rate_limit_decisions_total
 
 # 2. Check which clients are being rate limited
 kubectl logs -n dark-tower -l app=ac-service --tail=500 | grep "rate_limit.*rejected"
 
 # 3. Check error metrics by status code
-curl http://ac-service:9090/metrics | grep 'ac_errors_total.*status_code="429"'
+ac $AC/metrics | grep 'ac_errors_total.*status_code="429"'
 
 # 4. Check recent traffic patterns
-curl http://ac-service:9090/metrics | grep ac_token_issuance_total
+ac $AC/metrics | grep ac_token_issuance_total
 ```
 
 **Common Root Causes**:
@@ -386,7 +388,7 @@ kubectl scale deployment/ac-service -n dark-tower --replicas=8
 
 # Verify recovery
 kubectl logs -n dark-tower -l app=ac-service --tail=100 | grep "429"
-curl http://ac-service:9090/metrics | grep 'ac_errors_total.*status_code="429"'
+ac $AC/metrics | grep 'ac_errors_total.*status_code="429"'
 ```
 
 **Escalation**:
@@ -407,7 +409,7 @@ curl http://ac-service:9090/metrics | grep 'ac_errors_total.*status_code="429"'
 
 ```bash
 # 1. Check JWKS endpoint is responding
-curl http://ac-service:8080/.well-known/jwks.json
+ac $AC/.well-known/jwks.json
 # Should return JSON with "keys" array
 
 # 2. Verify keys in JWKS match database
@@ -419,7 +421,7 @@ kubectl exec -it -n dark-tower deployment/ac-service -- date
 
 # 4. Test token issuance and immediate validation
 # Issue a token
-TOKEN=$(curl -X POST http://ac-service:8080/api/v1/auth/service/token \
+TOKEN=$(ac -X POST $AC/api/v1/auth/service/token \
   -H "Content-Type: application/json" \
   -d "{\"client_id\":\"$CLIENT_ID\",\"client_secret\":\"$CLIENT_SECRET\",\"grant_type\":\"client_credentials\"}" \
   | jq -r '.accessToken')
@@ -428,7 +430,7 @@ TOKEN=$(curl -X POST http://ac-service:8080/api/v1/auth/service/token \
 echo $TOKEN | jwt decode -
 
 # 5. Check JWKS cache metrics (if implemented)
-curl http://ac-service:9090/metrics | grep ac_jwks_requests_total
+ac $AC/metrics | grep ac_jwks_requests_total
 ```
 
 **Common Root Causes**:
@@ -558,7 +560,7 @@ kubectl patch deployment/ac-service -n dark-tower -p '{"spec":{"template":{"spec
 # Verify recovery
 kubectl get pods -n dark-tower -l app=ac-service
 kubectl logs -n dark-tower -l app=ac-service --tail=50
-curl http://ac-service:8080/ready
+ac $AC/ready
 ```
 
 **Escalation**:
@@ -586,7 +588,7 @@ curl http://ac-service:8080/ready
 
 ```bash
 # Which event types are failing
-curl -s http://ac-service:9090/metrics | grep ac_audit_log_failures_total
+ac $AC/metrics | grep ac_audit_log_failures_total
 
 # Failed-write warnings and constraint errors
 kubectl logs -n dark-tower -l app=ac-service --tail=2000 | grep -i "failed to log"
@@ -636,12 +638,21 @@ openssl s_client -connect ac-service.dark-tower:8082 -servername ac-service.dark
 
 ### Quick Health Check
 
-> **AC serves TLS only (ADR-0041), on port 8082** — health, readiness, metrics and the API alike. From a pod that mounts the internal CA bundle: `curl --cacert /etc/internal-ca/ca-bundle.pem https://ac-service.dark-tower:8082/health`. From a host with a port-forward or the Kind host port, dial the forwarded address and verify the AC service: `curl --cacert ca-bundle.pem --connect-to ac-service.dark-tower.svc.cluster.local:8082:localhost:8082 https://ac-service.dark-tower.svc.cluster.local:8082/health` (bundle: `kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\.pem}'`). The `curl http://ac-service:8080|9090/...` examples elsewhere in this runbook predate this and also name ports AC does not listen on; read them as that command against `https://…:8082` (`docs/TODO.md` §Documentation Hygiene).
+AC serves TLS only (ADR-0041), on **port 8082** — the API, health, readiness and metrics alike. Every `ac …` command in this runbook uses the helper below: it dials a port-forward and verifies AC's certificate for the AC service against the internal CA bundle. Run this once per shell:
+
+```bash
+kubectl port-forward -n dark-tower svc/ac-service 8082:8082 >/dev/null &
+kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\.pem}' > /tmp/dt-ca.pem
+AC=https://ac-service.dark-tower.svc.cluster.local:8082
+ac() { curl -sS --cacert /tmp/dt-ca.pem --connect-to ac-service.dark-tower.svc.cluster.local:8082:localhost:8082 "$@"; }
+```
+
+From inside a pod that mounts the bundle (GC, MC, MH) the equivalent is `curl --cacert /etc/internal-ca/ca-bundle.pem https://ac-service.dark-tower:8082/…`.
 
 ```bash
 # Check service health
-curl http://ac-service:8080/health      # Liveness (should always return "OK")
-curl http://ac-service:8080/ready       # Readiness (checks DB + signing keys)
+ac $AC/health      # Liveness (should always return "OK")
+ac $AC/ready       # Readiness (checks DB + signing keys)
 
 # Check pod status
 kubectl get pods -n dark-tower -l app=ac-service
@@ -654,22 +665,22 @@ kubectl logs -n dark-tower -l app=ac-service --tail=100 | grep -i error
 
 ```bash
 # Get all metrics
-curl http://ac-service:9090/metrics
+ac $AC/metrics
 
 # Token issuance metrics
-curl http://ac-service:9090/metrics | grep ac_token_issuance
+ac $AC/metrics | grep ac_token_issuance
 
 # Database metrics
-curl http://ac-service:9090/metrics | grep ac_db_
+ac $AC/metrics | grep ac_db_
 
 # Error metrics
-curl http://ac-service:9090/metrics | grep ac_errors_total
+ac $AC/metrics | grep ac_errors_total
 
 # Key rotation metrics
-curl http://ac-service:9090/metrics | grep ac_key_rotation
+ac $AC/metrics | grep ac_key_rotation
 
 # Rate limiting metrics
-curl http://ac-service:9090/metrics | grep ac_rate_limit
+ac $AC/metrics | grep ac_rate_limit
 ```
 
 ### Database Queries
@@ -735,7 +746,7 @@ kubectl get events -n dark-tower --field-selector involvedObject.name=ac-service
 # Test service connectivity
 kubectl run -it --rm debug --image=nicolaka/netshoot --restart=Never -- /bin/bash
 # From debug pod:
-curl http://ac-service.dark-tower.svc.cluster.local:8080/health
+ac $AC/health
 nslookup ac-service.dark-tower.svc.cluster.local
 ping ac-service.dark-tower.svc.cluster.local
 
@@ -757,7 +768,7 @@ kubectl get networkpolicies -n dark-tower
 ```bash
 # 1. Verify current state
 kubectl get pods -n dark-tower -l app=ac-service
-curl http://ac-service:8080/metrics | grep ac_token_issuance_total
+ac $AC/metrics | grep ac_token_issuance_total
 
 # 2. Perform rolling restart (zero downtime)
 kubectl rollout restart deployment/ac-service -n dark-tower
@@ -767,8 +778,8 @@ kubectl rollout status deployment/ac-service -n dark-tower
 
 # 4. Verify recovery
 kubectl get pods -n dark-tower -l app=ac-service
-curl http://ac-service:8080/ready
-curl http://ac-service:8080/metrics | grep ac_errors_total
+ac $AC/ready
+ac $AC/metrics | grep ac_errors_total
 
 # 5. Check logs for startup errors
 kubectl logs -n dark-tower -l app=ac-service --tail=50
@@ -798,11 +809,11 @@ kubectl exec -it -n dark-tower deployment/ac-service -- sh -c 'psql $DATABASE_UR
 kubectl rollout restart deployment/ac-service -n dark-tower
 
 # 4. Verify recovery
-curl http://ac-service:8080/ready
+ac $AC/ready
 # Should show database: "healthy"
 
 # 5. Monitor metrics for 15 minutes
-watch -n 10 'curl -s http://ac-service:9090/metrics | grep -E "ac_token_issuance|ac_db_query|ac_errors"'
+watch -n 10 'ac $AC/metrics | grep -E "ac_token_issuance|ac_db_query|ac_errors"'
 ```
 
 ---
@@ -823,13 +834,13 @@ watch -n 10 'curl -s http://ac-service:9090/metrics | grep -E "ac_token_issuance
 kubectl exec -it -n dark-tower deployment/ac-service -- sh -c 'psql $DATABASE_URL -c "COPY signing_keys TO STDOUT CSV HEADER;"' > /tmp/signing_keys_backup.csv
 
 # 3. Generate admin token for rotation
-export ADMIN_TOKEN=$(curl -X POST http://ac-service:8080/api/v1/auth/service/token \
+export ADMIN_TOKEN=$(ac -X POST $AC/api/v1/auth/service/token \
   -H "Content-Type: application/json" \
   -d '{"client_id":"admin-client","client_secret":"'"$ADMIN_SECRET"'","grant_type":"client_credentials","scope":"admin:keys"}' \
   | jq -r '.accessToken')
 
 # 4. Trigger emergency rotation
-curl -X POST http://ac-service:8080/internal/rotate-keys \
+ac -X POST $AC/internal/rotate-keys \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"force":true}'
@@ -838,7 +849,7 @@ curl -X POST http://ac-service:8080/internal/rotate-keys \
 kubectl exec -it -n dark-tower deployment/ac-service -- sh -c 'psql $DATABASE_URL -c "SELECT key_id, is_active, created_at FROM signing_keys ORDER BY created_at DESC LIMIT 3;"'
 
 # 6. Verify JWKS updated
-curl http://ac-service:8080/.well-known/jwks.json | jq '.keys[] | {kid, use, alg}'
+ac $AC/.well-known/jwks.json | jq '.keys[] | {kid, use, alg}'
 
 # 7. If compromise confirmed, invalidate old tokens
 # (Requires token blacklist feature - future implementation)
@@ -885,7 +896,7 @@ kubectl rollout status statefulset/ac-service -n dark-tower
 # Not yet implemented - manual intervention required
 
 # Verify traffic levels
-curl http://ac-service:9090/metrics | grep ac_token_issuance_total
+ac $AC/metrics | grep ac_token_issuance_total
 ```
 
 ---

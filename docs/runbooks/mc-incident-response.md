@@ -1501,12 +1501,12 @@ sum by(token_type) (increase(mc_jwt_validations_total{result="failure"}[5m]))
 # 4. Check AC service health (JWKS source)
 kubectl get pods -n dark-tower -l app=ac-service
 kubectl exec -it deployment/mc-0 -n dark-tower -- \
-  curl -s http://ac-service.dark-tower.svc.cluster.local:8080/.well-known/jwks.json | head -c 500
+  curl --cacert /etc/internal-ca/ca-bundle.pem -s https://ac-service.dark-tower.svc.cluster.local:8082/.well-known/jwks.json | head -c 500
 # Verify: returns JSON with "keys" array containing at least one key
 
 # 5. Check JWKS endpoint returns expected key IDs
 kubectl exec -it deployment/mc-0 -n dark-tower -- \
-  curl -s http://ac-service.dark-tower.svc.cluster.local:8080/.well-known/jwks.json | grep '"kid"'
+  curl --cacert /etc/internal-ca/ca-bundle.pem -s https://ac-service.dark-tower.svc.cluster.local:8082/.well-known/jwks.json | grep '"kid"'
 # Expected format: kid values like "auth-prod-2026-01"
 # During key rotation: should see BOTH old and new kid values (overlap period)
 
@@ -1557,7 +1557,7 @@ sum by(error_type) (increase(mc_session_join_failures_total[5m]))
 ```bash
 # Step 1: Verify AC JWKS endpoint is healthy
 kubectl exec -it deployment/mc-0 -n dark-tower -- \
-  curl -s -o /dev/null -w "%{http_code}" http://ac-service.dark-tower.svc.cluster.local:8080/.well-known/jwks.json
+  curl --cacert /etc/internal-ca/ca-bundle.pem -s -o /dev/null -w "%{http_code}" https://ac-service.dark-tower.svc.cluster.local:8082/.well-known/jwks.json
 # Expected: 200
 
 # Step 2: If AC is down, restart AC
