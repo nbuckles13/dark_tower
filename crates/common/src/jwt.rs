@@ -782,8 +782,14 @@ pub fn validate_iat(iat: i64, clock_skew: Duration) -> Result<(), JwtError> {
 /// Deterministic `iat` validation against an explicit `now` timestamp.
 ///
 /// Prefer [`validate_iat`] in production code. This variant exists so that
-/// boundary conditions can be unit-tested without wall-clock dependence.
-pub(crate) fn validate_iat_at(iat: i64, clock_skew: Duration, now: i64) -> Result<(), JwtError> {
+/// boundary conditions can be unit-tested without wall-clock dependence, here
+/// and in the services that verify tokens (AC's `crypto::verify_jwt_at`).
+///
+/// # Errors
+///
+/// Returns `JwtError::IatTooFarInFuture` if `iat` is more than `clock_skew`
+/// after `now`.
+pub fn validate_iat_at(iat: i64, clock_skew: Duration, now: i64) -> Result<(), JwtError> {
     // Safe cast: clock_skew is bounded to MAX_CLOCK_SKEW (600 seconds), well within i64 range
     #[allow(clippy::cast_possible_wrap)]
     let clock_skew_secs = clock_skew.as_secs() as i64;

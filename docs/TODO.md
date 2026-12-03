@@ -1852,9 +1852,6 @@ header v2 codec (`docs/devloop-outputs/2026-08-31-media-frame-v2-codec/`).
 
 ## Flaky Tests
 
-### `ac-service` `crypto::tests::test_jwt_iat_one_second_past_boundary` races the wall-clock second (filed 2026-11-10 by story 4 MH-CLOSE; owner: `auth-controller`)
-The test samples `Utc::now()` to build `iat = now + skew + 1`, and `verify_jwt` samples `now` again. If the second ticks over in between, the token sits exactly at the boundary and is accepted, so the test fails. It was seen once in the MH-CLOSE Layer 4 run and passed 5 of 5 on re-run. The fix needs an injectable clock (or a `verify_jwt_at(now)` seam) in `crates/ac-service/src/crypto/`. That is a GSA path, so it needs auth-controller + security, which makes it task-sized rather than an in-loop one-liner. Widening the margin to +2 would hide the boundary the test exists to pin.
-
 ### `gc-service` `mh_replacement_tests::eligibility_predicate_matches_sql` goes stale under Layer-4 load (filed 2026-11-10 by story 4 MH-CLOSE; owner: `global-controller`)
 Its "fresh" row is seeded only 1 s inside the staleness bound, and it ages against SQL `now()`. When seeding plus the query take more than 1 s under full Layer-4 load, the row is stale to SQL but still fresh to the Rust oracle. It failed twice under load and passed 3 of 3 alone. Fix: give the row a wide margin inside the bound, or pin both sides to one injected `now`. It is a test-only change in GC's domain, so it is outside this MH devloop.
 

@@ -4,7 +4,9 @@ use crate::config::{MAX_BCRYPT_COST, MIN_BCRYPT_COST};
 use crate::errors::AcError;
 use crate::observability::metrics::{record_bcrypt_duration, record_token_validation};
 use base64::{engine::general_purpose, Engine as _};
-use common::jwt::{decode_ed25519_public_key_pem, validate_iat, ServiceClaims, MAX_JWT_SIZE_BYTES};
+use common::jwt::{
+    decode_ed25519_public_key_pem, validate_iat, validate_iat_at, ServiceClaims, MAX_JWT_SIZE_BYTES,
+};
 use common::secret::{ExposeSecret, SecretBox, SecretString};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use ring::{
@@ -247,6 +249,27 @@ pub fn verify_jwt(
     public_key_pem: &str,
     clock_skew: Duration,
 ) -> Result<Claims, AcError> {
+    verify_jwt_at(
+        token,
+        public_key_pem,
+        clock_skew,
+        chrono::Utc::now().timestamp(),
+    )
+}
+
+/// [`verify_jwt`] with the `iat` check made against an explicit `now` (seconds
+/// since the Unix epoch).
+///
+/// Production calls [`verify_jwt`]. This seam exists so the `iat` boundary can
+/// be tested exactly: a test that builds `iat` from one clock sample and lets
+/// verification take another races the wall-clock second (the boundary cases
+/// in this module's tests did). `exp` is still checked against the real clock.
+pub(crate) fn verify_jwt_at(
+    token: &str,
+    public_key_pem: &str,
+    clock_skew: Duration,
+    now: i64,
+) -> Result<Claims, AcError> {
     // Check token size BEFORE any parsing or cryptographic operations
     // This is a defense-in-depth measure against DoS attacks
     if token.len() > MAX_JWT_SIZE_BYTES {
@@ -279,7 +302,7 @@ pub fn verify_jwt(
 
     // Validate iat using common utility
     // We still record metrics here for AC-specific observability
-    if let Err(_e) = validate_iat(token_data.claims.iat, clock_skew) {
+    if let Err(_e) = validate_iat_at(token_data.claims.iat, clock_skew, now) {
         // Record metric for clock skew rejection (enables alerting on clock drift issues)
         record_token_validation("error", Some("clock_skew"));
         return Err(AcError::InvalidToken(
@@ -1102,7 +1125,8 @@ mod tests {
         };
 
         let token = sign_jwt(&claims, &private_pkcs8, "test-key-01").unwrap();
-        let result = verify_jwt(&token, &public_pem, RECOMMENDED_JWT_CLOCK_SKEW);
+        // The SAME `now` the claim was built from: the boundary is exact.
+        let result = verify_jwt_at(&token, &public_pem, RECOMMENDED_JWT_CLOCK_SKEW, now);
 
         // Should be accepted (boundary is inclusive: iat <= max_iat)
         assert!(
@@ -1130,12 +1154,21 @@ mod tests {
         };
 
         let token = sign_jwt(&claims, &private_pkcs8, "test-key-01").unwrap();
-        let result = verify_jwt(&token, &public_pem, RECOMMENDED_JWT_CLOCK_SKEW);
+        // The SAME `now` the claim was built from. Sampling the clock a second
+        // time (as `verify_jwt` does) raced the second: a tick in between put
+        // the token exactly ON the boundary and it was accepted.
+        let result = verify_jwt_at(&token, &public_pem, RECOMMENDED_JWT_CLOCK_SKEW, now);
 
         // Should be rejected
         assert!(
             result.is_err(),
             "Token with iat 1 second past boundary should be rejected"
+        );
+        // ...and one tick later it is exactly on the boundary, and accepted:
+        // the two cases differ by one second and nothing else.
+        assert!(
+            verify_jwt_at(&token, &public_pem, RECOMMENDED_JWT_CLOCK_SKEW, now + 1).is_ok(),
+            "the same token is accepted once `now` reaches its boundary"
         );
 
         let err = result.expect_err("Expected InvalidToken error");
