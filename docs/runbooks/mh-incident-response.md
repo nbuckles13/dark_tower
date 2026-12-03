@@ -225,7 +225,7 @@ under their installed policy.
 # AC service health + JWKS reachability from MH
 kubectl get pods -n dark-tower -l app=ac-service
 kubectl exec -it pod/<mh-pod> -n dark-tower -- \
-  curl -s http://ac-service.dark-tower.svc.cluster.local:8080/.well-known/jwks.json | head -c 500
+  curl --cacert /etc/internal-ca/ca-bundle.pem -s https://ac-service.dark-tower.svc.cluster.local:8082/.well-known/jwks.json | head -c 500
 
 # Clock skew (JWTs are time-sensitive)
 kubectl exec -it pod/<mh-pod> -n dark-tower -- date -u
@@ -636,7 +636,7 @@ kubectl get pods -n dark-tower -l app=ac-service
 
 # MH -> AC connectivity
 kubectl exec -it pod/<mh-pod> -n dark-tower -- \
-  curl -i http://ac-service.dark-tower.svc.cluster.local:8080/health
+  curl --cacert /etc/internal-ca/ca-bundle.pem -i https://ac-service.dark-tower.svc.cluster.local:8082/health
 
 # MH logs for token errors
 kubectl logs -n dark-tower -l app=mh-service --tail=500 | grep -iE "token|refresh|oauth|ac-service"
@@ -2746,7 +2746,7 @@ kubectl get endpoints mc-service -n dark-tower
 
 # MH -> AC
 kubectl exec -it pod/<mh-pod> -n dark-tower -- \
-  curl -i http://ac-service.dark-tower.svc.cluster.local:8080/health
+  curl --cacert /etc/internal-ca/ca-bundle.pem -i https://ac-service.dark-tower.svc.cluster.local:8082/health
 
 # Network policies
 kubectl get networkpolicies -n dark-tower

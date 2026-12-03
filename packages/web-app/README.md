@@ -84,7 +84,8 @@ runtime, plain env for the proxy upstreams):
 | `VITE_AC_ORIGIN_TEMPLATE` | `http://{subdomain}.localhost:5173` | SDK AC origin (subdomain-qualified, same-origin via proxy) |
 | `VITE_GC_BASE_URL` | `` (same-origin) | SDK GC base URL |
 | `VITE_TELEMETRY_ENDPOINT` | _(unset)_ | When set, enables SDK telemetry to GC `/api/v1/telemetry`; otherwise telemetry is **OFF** |
-| `VITE_AC_PROXY_TARGET` | `http://127.0.0.1:8443` | Dev-proxy upstream for `/api/v1/auth/*` (Host preserved) |
+| `VITE_AC_PROXY_TARGET` | `https://127.0.0.1:8443` | Dev-proxy upstream for `/api/v1/auth/*` (Host preserved). AC serves TLS only (ADR-0041): must be `https://`; the proxy verifies AC against `DT_INTERNAL_CA_BUNDLE` |
+| `DT_INTERNAL_CA_BUNDLE` | _(set by `scripts/dev-web.sh`)_ | File holding the internal CA bundle the dev proxy verifies AC against; required for sign-in |
 | `VITE_GC_PROXY_TARGET` | `http://127.0.0.1:8444` | Dev-proxy upstream for `/api/v1/meetings` + `/api/v1/telemetry` |
 
 > **Unguarded coupling.** The two proxy-target ports above are `vite.config.ts`'s own hardcoded

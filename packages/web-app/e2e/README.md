@@ -495,15 +495,15 @@ ports.json, so a pipeline run needs none of the manual env knobs below —
 
 ### Environment knobs (defaults = static Kind config)
 
-| Variable             | Default                                       | Purpose                                                            |
-| -------------------- | --------------------------------------------- | ------------------------------------------------------------------ |
-| `E2E_ORG_SUBDOMAIN`  | **required — no default**                     | The per-run organization. `env.ts` throws if unset or blank.       |
-| `E2E_BASE_URL`       | `http://${E2E_ORG_SUBDOMAIN}.localhost:5173`  | **Derived.** Vite-served app; the Host carries the org.            |
-| `E2E_AC_URL`         | `http://127.0.0.1:8443`                       | AC NodePort (health probe)                                         |
-| `E2E_GC_URL`         | `http://127.0.0.1:8444`                       | GC NodePort (health probe + `bootstrapMeeting`)                    |
-| `E2E_PROMETHEUS_URL` | `http://127.0.0.1:9090`                       | Loaded alert rule, MC config gauge for the MH-leg bounds           |
-| `DT_MH_SH`           | **required by `mh-replacement` — no default** | Absolute path of `infra/kind/scripts/mh.sh` (Layer 7 exports it)   |
-| `DT_CLUSTER_NAME`    | **required by `mh-replacement` — no default** | The Kind cluster mh.sh targets (`kind-<name>`; Layer 7 exports it) |
+| Variable             | Default                                       | Purpose                                                                                                     |
+| -------------------- | --------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `E2E_ORG_SUBDOMAIN`  | **required — no default**                     | The per-run organization. `env.ts` throws if unset or blank.                                                |
+| `E2E_BASE_URL`       | `http://${E2E_ORG_SUBDOMAIN}.localhost:5173`  | **Derived.** Vite-served app; the Host carries the org.                                                     |
+| `E2E_AC_URL`         | `https://127.0.0.1:8443`                      | AC NodePort (health probe, admin API). TLS only: verified as the AC service against `DT_INTERNAL_CA_BUNDLE` |
+| `E2E_GC_URL`         | `http://127.0.0.1:8444`                       | GC NodePort (health probe + `bootstrapMeeting`)                                                             |
+| `E2E_PROMETHEUS_URL` | `http://127.0.0.1:9090`                       | Loaded alert rule, MC config gauge for the MH-leg bounds                                                    |
+| `DT_MH_SH`           | **required by `mh-replacement` — no default** | Absolute path of `infra/kind/scripts/mh.sh` (Layer 7 exports it)                                            |
+| `DT_CLUSTER_NAME`    | **required by `mh-replacement` — no default** | The Kind cluster mh.sh targets (`kind-<name>`; Layer 7 exports it)                                          |
 
 **`E2E_ORG_SUBDOMAIN` is required on purpose.** Layer 7 provisions a fresh
 organization per run (`scripts/layer7.sh` Phase 1h) because no production code
