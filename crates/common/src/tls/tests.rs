@@ -62,7 +62,9 @@ impl Recorder {
 /// gets back the first bytes it sends.
 async fn echo_server(files: &TlsFiles, recorder: &Recorder) -> SocketAddr {
     let identity = files.identity(recorder.callback());
-    let config = identity.server_config(ALPN_H2).expect("server config");
+    let config = identity
+        .server_config(super::ALPN_HTTP)
+        .expect("server config");
     let mut listener =
         TlsListener::bind("127.0.0.1:0".parse().unwrap(), config, recorder.callback())
             .await
@@ -493,6 +495,98 @@ async fn a_refused_certificate_is_counted_on_the_http_path_too() {
         side: Side::Client,
         reason: HandshakeFailure::WrongName,
     }));
+}
+
+/// A peer that presents a service's genuine certificate without holding its
+/// key: the certificate verifies, the handshake signature does not, and the
+/// refusal is counted like any other.
+#[tokio::test]
+async fn a_replayed_certificate_without_its_key_is_refused_and_counted() {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::sign::CertifiedKey;
+
+    #[derive(Debug)]
+    struct Fixed(Arc<CertifiedKey>);
+    impl rustls::server::ResolvesServerCert for Fixed {
+        fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            Some(Arc::clone(&self.0))
+        }
+    }
+
+    let ca = TestCa::new();
+    let genuine = ca.server_cert(&[MC]);
+    let impostor = ca.server_cert(&[MH]);
+    let chain: Vec<_> = CertificateDer::pem_slice_iter(genuine.cert_pem.as_bytes())
+        .map(Result::unwrap)
+        .collect();
+    let key = PrivateKeyDer::from_pem_slice(impostor.key_pem.as_bytes()).unwrap();
+    let signer = rustls::crypto::ring::sign::any_supported_type(&key).unwrap();
+    // `CertifiedKey::new` does not check that the key matches: that is the point.
+    let config = rustls::ServerConfig::builder_with_provider(super::provider())
+        .with_protocol_versions(super::protocol_versions())
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(Fixed(Arc::new(CertifiedKey::new(chain, signer)))));
+    let mut listener = TlsListener::bind("127.0.0.1:0".parse().unwrap(), Arc::new(config), None)
+        .await
+        .unwrap();
+    let addr = listener.local_addr();
+    tokio::spawn(async move {
+        loop {
+            let _ = axum::serve::Listener::accept(&mut listener).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let files = TlsFiles::write(dir.path(), &genuine, ca.ca_pem());
+    let recorder = Recorder::default();
+    let config = files
+        .bundle(recorder.callback())
+        .client_config(&VerifyName::Service(MC.to_owned()), &[])
+        .unwrap();
+    let result = connect_tls(
+        Arc::new(config),
+        "127.0.0.1",
+        addr.port(),
+        ServerName::try_from(MC).unwrap(),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "a certificate without its key must not pass"
+    );
+    assert!(
+        recorder.events().iter().any(|e| matches!(
+            e,
+            TlsEvent::HandshakeFailed {
+                side: Side::Client,
+                ..
+            }
+        )),
+        "{:?}",
+        recorder.events()
+    );
+}
+
+#[tokio::test]
+async fn a_grpc_url_without_a_port_uses_the_https_default() {
+    let ca = TestCa::new();
+    let dir = tempfile::tempdir().unwrap();
+    let files = TlsFiles::write(dir.path(), &ca.server_cert(&[MC]), ca.ca_pem());
+    let mut connector = files
+        .bundle(None)
+        .grpc_connector(&VerifyName::Service(MC.to_owned()))
+        .unwrap();
+    // Nothing listens on 127.0.0.1:443 here; what matters is that it was dialled
+    // (a connection error), not rejected as an endpoint without a port.
+    let error = tower::Service::call(&mut connector, "https://127.0.0.1".parse().unwrap())
+        .await
+        .unwrap_err();
+    assert_ne!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+    let error = tower::Service::call(&mut connector, "http://127.0.0.1".parse().unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
 }
 
 #[tokio::test]

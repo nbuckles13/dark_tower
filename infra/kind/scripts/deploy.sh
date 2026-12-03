@@ -31,6 +31,9 @@
 # Failure lines (setup-level tokens, relayed by Layer 7 under
 # REASON=cluster-deploy-failed; docs/runbooks/devloop-validation.md §6.7):
 #   DEPLOY_FAILED REASON=<blueprint-changed|blueprint-missing|blueprint-unreadable|collector-rollout-failed|rollout-failed> WORKLOADS=...
+#   DEPLOY_FAILED REASON=pki-not-ready WORKLOADS=<ns/certificate/name|-/bundle/name,...>
+#     — wait_for_internal_pki (ADR-0041 §1): an internal certificate was not issued or a CA
+#     bundle not synced within 120s (`-` = cluster-scoped). `kubectl describe` of each is above.
 #   DEPLOY_FAILED REASON=<mh-no-free-slot|mh-rollout-failed|mh-pool-failed|mh-removed-still-selectable> MH_TOKEN=<mh.sh REASON|-> SLOT=<k|-> WORKLOADS=<mh-s<k>|deployment/gc-service|->
 #     — the MH pool step (converge_mh_pool), mapped from mh.sh's result token by the ONE table
 #     MH_DEPLOY_REASONS: mh-no-free-slot (no slot for an upgrade or top-up; also deploy's own

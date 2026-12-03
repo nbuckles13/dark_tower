@@ -164,8 +164,10 @@ impl TrustBundle {
         self: &Arc<Self>,
         verify: &VerifyName,
     ) -> Result<reqwest::ClientBuilder, TlsError> {
-        // reqwest sets the ALPN protocols itself on a preconfigured config.
-        let config = self.client_config(verify, &[])?;
+        // reqwest does not set ALPN on a preconfigured config, and the workspace
+        // reqwest speaks HTTP/1.1 only (no `http2` feature): offer exactly that,
+        // so a server that also serves h2 does not select it.
+        let config = self.client_config(verify, super::ALPN_HTTP1)?;
         Ok(reqwest::Client::builder()
             .use_preconfigured_tls(config)
             .https_only(true))
@@ -253,6 +255,19 @@ struct BundleVerifier {
     expected: Option<ServerName<'static>>,
 }
 
+impl BundleVerifier {
+    /// Report a refusal. Done HERE so every client built on this bundle counts
+    /// it — gRPC, reqwest and raw `connect_tls` — for the certificate and for
+    /// the handshake signature (a peer presenting a certificate it holds no key
+    /// for fails the signature, not the certificate).
+    fn report(&self, error: &rustls::Error) {
+        self.bundle.events().emit(TlsEvent::HandshakeFailed {
+            side: Side::Client,
+            reason: HandshakeFailure::from_rustls(error),
+        });
+    }
+}
+
 impl ServerCertVerifier for BundleVerifier {
     fn verify_server_cert(
         &self,
@@ -266,14 +281,7 @@ impl ServerCertVerifier for BundleVerifier {
         self.bundle
             .verifier()
             .verify_server_cert(end_entity, intermediates, name, ocsp_response, now)
-            .inspect_err(|error| {
-                // Reported HERE so every client built on this bundle counts a
-                // refused certificate: gRPC, reqwest and raw `connect_tls`.
-                self.bundle.events().emit(TlsEvent::HandshakeFailed {
-                    side: Side::Client,
-                    reason: HandshakeFailure::from_rustls(error),
-                });
-            })
+            .inspect_err(|error| self.report(error))
     }
 
     fn verify_tls12_signature(
@@ -285,6 +293,7 @@ impl ServerCertVerifier for BundleVerifier {
         self.bundle
             .verifier()
             .verify_tls12_signature(message, cert, dss)
+            .inspect_err(|error| self.report(error))
     }
 
     fn verify_tls13_signature(
@@ -296,6 +305,7 @@ impl ServerCertVerifier for BundleVerifier {
         self.bundle
             .verifier()
             .verify_tls13_signature(message, cert, dss)
+            .inspect_err(|error| self.report(error))
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
