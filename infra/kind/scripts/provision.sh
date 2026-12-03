@@ -454,8 +454,9 @@ install_calico() {
 
 # Apply a manifest whose admission depends on a webhook that has only just become
 # Available: the webhook's CA is injected a moment after its pod is Ready, so the
-# first applies can be refused. ONLY a webhook refusal is retried (bounded); any
-# other failure — a bad manifest, a conflict — fails at once with its error.
+# first applies can be refused. ONLY a webhook that cannot be CALLED yet is
+# retried (bounded); any other failure — a manifest the webhook DENIES, a bad
+# manifest, a conflict — fails at once with its error.
 # Usage: apply_when_admitted <what> <file>
 APPLY_ADMISSION_ATTEMPTS=30
 apply_when_admitted() {
@@ -466,7 +467,8 @@ apply_when_admitted() {
             rm -f "${err}"
             return 0
         fi
-        grep -qiE 'webhook|admission' "${err}" || break
+        grep -qiE 'failed calling webhook|connection refused|no endpoints available|x509:' "${err}" || break
+        ! grep -qi 'denied the request' "${err}" || break
         sleep 2
     done
     (( attempt <= APPLY_ADMISSION_ATTEMPTS )) || attempt="${APPLY_ADMISSION_ATTEMPTS}"

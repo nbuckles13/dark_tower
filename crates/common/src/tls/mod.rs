@@ -51,6 +51,8 @@ pub use trust::{TrustBundle, VerifyName};
 
 /// ALPN for gRPC (HTTP/2 only).
 pub const ALPN_H2: &[&[u8]] = &[b"h2"];
+/// ALPN for an HTTP/1.1-only client.
+pub const ALPN_HTTP1: &[&[u8]] = &[b"http/1.1"];
 /// ALPN for an HTTP listener that serves both HTTP/2 and HTTP/1.1.
 pub const ALPN_HTTP: &[&[u8]] = &[b"h2", b"http/1.1"];
 

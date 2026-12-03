@@ -116,9 +116,13 @@ impl tower::Service<Uri> for GrpcTlsConnector {
                 .trim_start_matches('[')
                 .trim_end_matches(']')
                 .to_owned();
-            let port = uri
-                .port_u16()
-                .ok_or_else(|| invalid("endpoint has no port"))?;
+            // As tonic's own connector: the scheme's default port. Only `https`
+            // has one here; there is no plaintext default to fall back to.
+            let port = match (uri.port_u16(), uri.scheme_str()) {
+                (Some(port), _) => port,
+                (None, Some("https")) => 443,
+                (None, _) => return Err(invalid("endpoint has no port")),
+            };
             let sni = match sni {
                 Some(name) => name,
                 None => ServerName::try_from(host.clone())
