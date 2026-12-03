@@ -786,35 +786,21 @@ mh_slot_table() {
     (( n > 0 ))
 }
 
-# The pod subnet of the kind config the cluster was built from (GC-2's internal
-# MH gRPC CIDR allowlist input). Fails loudly when absent.
-kind_pod_subnet() {
-    local v
-    v="$(awk '/^[[:space:]]*podSubnet:/ { v = $2; gsub(/"/, "", v); print v; exit }' "${KIND_CONFIG_FILE}")"
-    if [[ ! "${v}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]]; then
-        log_error "kind_pod_subnet: no valid networking.podSubnet in ${KIND_CONFIG_FILE} (got '${v}')"
-        return 1
-    fi
-    printf '%s\n' "${v}"
-}
-
 # The ONE source of GC's RegisterMH endpoint allowlist values (ADR-0039 §7 "GC
-# registration rule"; GC-2), host-mode and devloop alike. Prints exactly four
+# registration rule"; GC-2), host-mode and devloop alike. Prints exactly two
 # `KEY=VALUE` lines in this fixed order (values comma-joined, sorted, de-duplicated):
 #   GC_MH_WT_ALLOWED_HOSTS    the distinct slot hosts        (mh_slot_table)
 #   GC_MH_WT_ALLOWED_PORTS    the slot host ports            (mh_slot_table)
-#   GC_MH_GRPC_ALLOWED_CIDRS  the cluster pod subnet         (kind_pod_subnet)
-#   GC_MH_GRPC_ALLOWED_PORTS  the MH gRPC advertise port     (the rendered MH
-#                             template's MH_GRPC_ADVERTISE_ADDRESS, `cached_render root`)
-# Nothing is retyped: a slot, gateway, subnet or MH gRPC port change flows here.
-# GC_MH_GRPC_ALLOWED_SCHEMES is NOT rendered: it is policy (base config.env), so an
-# MH-only scheme flip fails registration closed until GC's config flips too.
-# The base config.env carries the four keys EMPTY (GC refuses to start on them),
+# Nothing is retyped: a slot or gateway change flows here. These are the
+# CLIENT-FACING zone. The internal gRPC endpoint has no allowlist (ADR-0041,
+# amending ADR-0039 §7): it must be https and MC verifies the MH service's
+# certificate when it dials, so there is no pod subnet or gRPC port to render.
+# The base config.env carries the two keys EMPTY (GC refuses to start on them),
 # so this render is what makes GC startable. Fails loudly (non-zero, a
-# `gc_mh_allowlist_literals:` line) on any input it cannot derive. Requires
-# cache_renders. I-3's drift guard reads THIS function's output.
+# `gc_mh_allowlist_literals:` line) on any input it cannot derive. I-3's drift
+# guard reads THIS function's output.
 gc_mh_allowlist_literals() {
-    local slots k port addr host hosts="" ports="" subnet adv n grpc_port
+    local slots k port addr host hosts="" ports=""
     slots="$(mh_slot_table)" || return 1
     while read -r k port addr; do
         host="${addr#https://}"
@@ -828,25 +814,8 @@ gc_mh_allowlist_literals() {
         hosts+="${host}"$'\n'
         ports+="${port}"$'\n'
     done <<< "${slots}"
-    subnet="$(kind_pod_subnet)" || return 1
-    adv="$(cached_render root | yaml_docs_to_json \
-        | jq -r --arg n "${MH_TEMPLATE_DEPLOYMENT}" \
-            'select(.kind == "Deployment" and .metadata.name == $n)
-             | .spec.template.spec.containers[].env[]?
-             | select(.name == "MH_GRPC_ADVERTISE_ADDRESS") | .value // ""')" || {
-        log_error "gc_mh_allowlist_literals: could not read MH_GRPC_ADVERTISE_ADDRESS from the ${MH_TEMPLATE_DEPLOYMENT} Deployment in the ${ENV_ROOT_REL} render"
-        return 1
-    }
-    n="$(grep -c . <<< "${adv}" || true)"
-    if (( n != 1 )) || [[ ! "${adv}" =~ ^[a-z][a-z0-9+]*://\$\(POD_IP\):([1-9][0-9]{0,4})$ ]] || (( BASH_REMATCH[1] > 65535 )); then
-        log_error "gc_mh_allowlist_literals: the ${MH_TEMPLATE_DEPLOYMENT} Deployment must carry exactly one MH_GRPC_ADVERTISE_ADDRESS of the form '<scheme>://\$(POD_IP):<port>' (got ${n}: '${adv//$'\n'/ | }')"
-        return 1
-    fi
-    grpc_port="${BASH_REMATCH[1]}"
     printf 'GC_MH_WT_ALLOWED_HOSTS=%s\n' "$(printf '%s' "${hosts}" | sort -u | paste -sd, -)"
     printf 'GC_MH_WT_ALLOWED_PORTS=%s\n' "$(printf '%s' "${ports}" | sort -n -u | paste -sd, -)"
-    printf 'GC_MH_GRPC_ALLOWED_CIDRS=%s\n' "${subnet}"
-    printf 'GC_MH_GRPC_ALLOWED_PORTS=%s\n' "${grpc_port}"
 }
 
 # The first-party repos (`localhost/<name>`, tag stripped) the cached render $1

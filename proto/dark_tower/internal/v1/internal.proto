@@ -1377,10 +1377,9 @@ message AcquireMediaHandlerResponse {
 //
 // 0. Allowlist first (config keys injected by deploy render, values derived):
 //    webtransport_endpoint: scheme https, GC_MH_WT_ALLOWED_HOSTS (exact hosts
-//    or ".suffix"), GC_MH_WT_ALLOWED_PORTS; grpc_endpoint:
-//    GC_MH_GRPC_ALLOWED_SCHEMES (grpc today = cleartext h2c, unauthenticated;
-//    flips by config only to a TLS scheme when S6 mTLS lands, spelling decided
-//    at S6), GC_MH_GRPC_ALLOWED_CIDRS, GC_MH_GRPC_ALLOWED_PORTS. Failure =
+//    or ".suffix"), GC_MH_WT_ALLOWED_PORTS; grpc_endpoint: canonical form,
+//    scheme https and an IP-literal host, with no address range or port list (ADR-0041 amended this arm: the
+//    GC_MH_GRPC_ALLOWED_SCHEMES / _CIDRS / _PORTS lists are gone). Failure =
 //    INVALID_ARGUMENT, outcome=invalid_endpoint.
 // 1. An incarnation's endpoints are FIXED FOR ITS LIFE: an existing handler_id
 //    re-registering with either endpoint changed = FAILED_PRECONDITION,
@@ -1404,19 +1403,18 @@ message AcquireMediaHandlerResponse {
 //    deleted row).
 //
 // Notes on the rule (GC-2 enforcement; not part of the debate text):
-// - "cleartext h2c, unauthenticated" describes the MC->MH channel MC dials at
-//   grpc_endpoint: no TLS, no peer authentication of the MH server, and MC's
-//   bearer crosses it in cleartext (S6). The allowlist bounds where MC will
-//   send its credential. It is NOT peer authentication and does not close S6.
+// - The MC->MH channel MC dials at grpc_endpoint is TLS (ADR-0041): MC sends
+//   nothing, its bearer included, unless the endpoint presents the MH
+//   service's certificate. That check, not an address list, is what bounds
+//   where MC's credential goes. It proves the endpoint is AN MH, not which one.
 // - RegisterMH itself stays an authenticated call (service token, routing
 //   unchanged). handler_id and both endpoints remain MH-ASSERTED: any caller
 //   GC's auth layer admits to this service (a media-handler service token) may
-//   assert any handler_id and any endpoints inside the allowlist. Supersede is
+//   assert any handler_id and any endpoints that pass arm 0. Supersede is
 //   a liveness/address rule over authenticated but self-asserted
 //   registrations, not an authorization decision.
-// - Kind allowlist values are derived from the MH slot table and the kind
-//   podSubnet, never retyped. The grpc_endpoint host must be an IP literal
-//   inside a CIDR. Both endpoints must be in canonical form (lowercase host,
+// - Kind allowlist values (the client-facing zone) are derived from the MH
+//   slot table, never retyped. Both endpoints must be in canonical form (lowercase host,
 //   canonical IP text, explicit port, no userinfo/path/query/fragment, no
 //   trailing "/"): GC compares endpoints as exact strings.
 // - The MH staleness bound is GC_MH_STALENESS_MULTIPLIER x

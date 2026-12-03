@@ -111,6 +111,8 @@ pub trait HeartbeatTransport: Send + Sync + 'static {
 pub struct TonicHeartbeatTransport {
     token_rx: TokenReceiver,
     channels: Mutex<ChannelCache>,
+    /// Dials an MC over TLS and verifies it is an MC (ADR-0041 §2).
+    connector: common::tls::GrpcTlsConnector,
 }
 
 /// Endpoint -> (channel, insert order), capped.
@@ -124,8 +126,13 @@ impl TonicHeartbeatTransport {
     /// A transport whose cache holds at most `cap` endpoints (production:
     /// `MH_MAX_REGISTERED_MEETINGS`; live endpoints never exceed it).
     #[must_use]
-    pub fn new(token_rx: TokenReceiver, cap: usize) -> Self {
+    pub fn new(
+        token_rx: TokenReceiver,
+        cap: usize,
+        connector: common::tls::GrpcTlsConnector,
+    ) -> Self {
         Self {
+            connector,
             token_rx,
             channels: Mutex::new(ChannelCache {
                 channels: HashMap::new(),
@@ -145,7 +152,7 @@ impl TonicHeartbeatTransport {
         let channel = Endpoint::from_shared(endpoint.to_owned())
             .map_err(|_| HeartbeatError::EndpointInvalid)?
             .connect_timeout(MC_CONNECT_TIMEOUT)
-            .connect_lazy();
+            .connect_with_connector_lazy(self.connector.clone());
         let cap = cache.cap;
         evict_oldest_at_cap(&mut cache.channels, cap, |(_, order)| *order);
         let order = cache.next_insert;
@@ -503,7 +510,11 @@ mod tests {
     fn transport(cap: usize) -> TonicHeartbeatTransport {
         let (tx, rx) = tokio::sync::watch::channel(SecretString::from("tok"));
         std::mem::forget(tx);
-        TonicHeartbeatTransport::new(TokenReceiver::from_test_channel(rx), cap)
+        TonicHeartbeatTransport::new(
+            TokenReceiver::from_test_channel(rx),
+            cap,
+            common::tls::testing::TestTls::new("mc-service.test").grpc_connector(),
+        )
     }
 
     fn cached(t: &TonicHeartbeatTransport, endpoint: &str) -> bool {
@@ -548,7 +559,11 @@ mod tests {
     async fn an_empty_token_sends_nothing() {
         let (tx, rx) = tokio::sync::watch::channel(SecretString::from(""));
         std::mem::forget(tx);
-        let t = TonicHeartbeatTransport::new(TokenReceiver::from_test_channel(rx), 2);
+        let t = TonicHeartbeatTransport::new(
+            TokenReceiver::from_test_channel(rx),
+            2,
+            common::tls::testing::TestTls::new("mc-service.test").grpc_connector(),
+        );
         let err = t
             .send("http://127.0.0.1:1", MeetingHeartbeatRequest::default())
             .await

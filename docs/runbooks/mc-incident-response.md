@@ -1766,8 +1766,10 @@ kubectl logs -n dark-tower -l app=mc-service --tail=500 \
 sum(rate(mh_jwt_validations_total{token_type="media_dial",failure_reason="no_meeting_key"}[5m]))
 
 # 6. MC→MH gRPC reachability for the failing endpoint(s) from a fresh shell
+# MH's gRPC listener (50053) is TLS only (ADR-0041): verify it as the MH service.
 kubectl exec -it deployment/mc-0 -n dark-tower -- \
-  grpcurl -plaintext mh-service.dark-tower.svc.cluster.local:50051 list
+  grpcurl -cacert /etc/internal-ca/ca-bundle.pem \
+    -authority mh-service.dark-tower.svc.cluster.local <mh-pod-ip>:50053 list
 
 # 7. Check if MC mailbox depth is queueing the trigger task (CPU/backpressure cause)
 sum by(actor_type) (mc_actor_mailbox_depth)
@@ -4576,6 +4578,40 @@ meeting total and the heartbeat told GC 0 meetings; counts are real only from th
 
 **Rollback of a lever**: revert the `config.env` edit and let it roll. Under RollingUpdate the old
 pod keeps serving until the new one is Ready.
+
+---
+
+<a id="internal-tls"></a>
+
+### Internal TLS (certificate, reload, handshakes)
+
+MC's internal listeners (gRPC 50052) serve TLS only (ADR-0041): the certificate is Secret `mc-service-internal-tls`, issued by cert-manager from ClusterIssuer `internal-ca`, mounted at `/etc/internal-tls` and re-read by MC when it changes. Callers verify it against ConfigMap `internal-ca-bundle`, which MC also mounts (`/etc/internal-ca`) to verify the internal servers it dials.
+
+**Alerts** (`infra/docker/prometheus/rules/mc-alerts.yaml`):
+
+| Alert | Means |
+|---|---|
+| `MCTlsCertificateExpiringSoon` | A pod's loaded certificate has under 14 days left. Renewal (30 days ahead) or reload did not happen. |
+| `MCTlsReloadFailures` | Changed certificate or bundle files could not be loaded; the previous material is still in use. |
+| `MCTlsHandshakeFailures` | A steady rate of refused inbound handshakes, by `reason` (not `io` / `timeout`). |
+
+**Triage**:
+
+1. **Is the certificate being renewed?** `kubectl get certificate -n dark-tower mc-service-internal-tls` — `READY` must be `True`. Not Ready: `kubectl -n cert-manager logs deploy/cert-manager`, and check ClusterIssuer `internal-ca` is Ready.
+2. **Renewed but not loaded** (`MCTlsReloadFailures`, or the expiry alert with a Ready Certificate): MC logs `TLS reload failed` with the file and reason. A restart loads the new files at startup (`kubectl rollout restart deployment/mc-0 -n dark-tower`, then `deployment/mc-1`, one at a time) — or fails loudly if they are genuinely unusable.
+3. **Inbound handshake failures** (`mc_tls_handshake_failures_total{side="server"}`):
+   - `not_tls`: a caller is speaking plaintext to a TLS port — a client or probe still configured with a plaintext URL.
+   - `peer_alert`: a caller refused MC's certificate — its CA bundle is stale, or it expects a different service name.
+   - `timeout` / `io`: connections opened and closed without a handshake (TCP reachability checks, scanners, a restarting caller). Expected background; the alert excludes them.
+4. **Outbound handshake failures** (`side="client"`): MC refused a server it dialled. `wrong_name` = the address answered with another service's certificate (a stale or wrong registered endpoint); `unknown_ca` = the server's certificate is not from a CA in MC's bundle (`kubectl get configmap -n dark-tower internal-ca-bundle`); `expired` = the server is serving an expired certificate (see its own TLS alerts).
+
+```bash
+kubectl get certificate,certificaterequest -n dark-tower
+kubectl get bundle internal-ca-bundle
+kubectl logs -n dark-tower deployment/mc-0 --tail=500 | grep -i tls   # and deployment/mc-1
+```
+
+**Escalation**: Infrastructure for cert-manager / trust-manager faults; Security if a certificate was issued that should not have been, or a `wrong_name` failure cannot be explained by a stale endpoint.
 
 ---
 

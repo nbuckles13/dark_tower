@@ -106,6 +106,23 @@ spec:
             configMapKeyRef:
               name: mc-service-config
               key: INTERNAL_TLS_RELOAD_INTERVAL_SECONDS
+        # ADR-0041: the gRPC listener's certificate and key (the internal-tls volume).
+        - name: INTERNAL_TLS_CERT_PATH
+          valueFrom:
+            configMapKeyRef:
+              name: mc-service-config
+              key: INTERNAL_TLS_CERT_PATH
+        - name: INTERNAL_TLS_KEY_PATH
+          valueFrom:
+            configMapKeyRef:
+              name: mc-service-config
+              key: INTERNAL_TLS_KEY_PATH
+        # ADR-0041: the service every MH gRPC endpoint this service dials must prove to be.
+        - name: MH_GRPC_TLS_NAME
+          valueFrom:
+            configMapKeyRef:
+              name: mc-service-config
+              key: MH_GRPC_TLS_NAME
         # REDIS_URL is COMPOSED from the password's one owner, redis-secrets
         # (infra/services/redis/kustomization.yaml's secretGenerator; content-addressed, so a
         # password change rolls MC) — never a second literal copy. Dependent env
@@ -426,7 +443,7 @@ spec:
               fieldPath: status.podIP
         # gRPC advertise address uses pod IP (cluster-internal, unchanged)
         - name: MC_GRPC_ADVERTISE_ADDRESS
-          value: "http://$(POD_IP):50052"
+          value: "https://$(POD_IP):50052"
         # Per-instance explicit WebTransport advertise address from instance ConfigMap
         - name: MC_WEBTRANSPORT_ADVERTISE_ADDRESS
           valueFrom:
@@ -479,6 +496,9 @@ spec:
         - name: internal-ca
           mountPath: /etc/internal-ca
           readOnly: true
+        - name: internal-tls
+          mountPath: /etc/internal-tls
+          readOnly: true
       volumes:
       - name: tmp
         emptyDir: {}
@@ -492,3 +512,9 @@ spec:
       - name: internal-ca
         configMap:
           name: internal-ca-bundle
+      # MC's internal server certificate (ADR-0041 §1), issued and renewed by
+      # cert-manager (certificate.yaml). Re-read on renewal.
+      - name: internal-tls
+        secret:
+          secretName: mc-service-internal-tls
+          defaultMode: 0400

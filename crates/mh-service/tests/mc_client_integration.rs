@@ -25,8 +25,11 @@ use tokio::sync::mpsc;
 async fn test_notify_connected_success() {
     let mc = start_mock_mc_server(MockMcServer::new(MockBehavior::Accept)).await;
 
-    let mc_url = format!("http://{}", mc.addr);
-    let client = McClient::new(test_token_receiver());
+    let mc_url = format!("https://{}", mc.addr);
+    let client = McClient::new(
+        test_token_receiver(),
+        test_common::mock_mc::mc_tls().grpc_connector(),
+    );
 
     let result = client
         .notify_participant_connected(&mc_url, "meeting-1", "user-1", "mh-1", "conn-1")
@@ -39,8 +42,11 @@ async fn test_notify_connected_success() {
 async fn test_notify_disconnected_success() {
     let mc = start_mock_mc_server(MockMcServer::new(MockBehavior::Accept)).await;
 
-    let mc_url = format!("http://{}", mc.addr);
-    let client = McClient::new(test_token_receiver());
+    let mc_url = format!("https://{}", mc.addr);
+    let client = McClient::new(
+        test_token_receiver(),
+        test_common::mock_mc::mc_tls().grpc_connector(),
+    );
 
     let result = client
         .notify_participant_disconnected(&mc_url, "meeting-1", "user-1", "mh-1", "conn-1", 1)
@@ -57,8 +63,11 @@ async fn test_retry_succeeds_after_transient_failure() {
     }))
     .await;
 
-    let mc_url = format!("http://{}", mc.addr);
-    let client = McClient::new(test_token_receiver());
+    let mc_url = format!("https://{}", mc.addr);
+    let client = McClient::new(
+        test_token_receiver(),
+        test_common::mock_mc::mc_tls().grpc_connector(),
+    );
 
     let result = client
         .notify_participant_connected(&mc_url, "meeting-1", "user-1", "mh-1", "conn-1")
@@ -90,7 +99,10 @@ async fn test_retry_succeeds_after_transient_failure() {
 async fn a_terminal_error_short_circuits_while_a_transient_one_takes_the_full_budget() {
     // TERMINAL: an endpoint that does not parse. It never reaches a server, so
     // no mock is needed — and that absence is itself the assertion's substance.
-    let client = McClient::new(test_token_receiver());
+    let client = McClient::new(
+        test_token_receiver(),
+        test_common::mock_mc::mc_tls().grpc_connector(),
+    );
     let started = std::time::Instant::now();
     let result = client
         .notify_participant_connected("", "meeting-1", "user-1", "mh-1", "conn-1")
@@ -117,7 +129,7 @@ async fn a_terminal_error_short_circuits_while_a_transient_one_takes_the_full_bu
         .with_connected_tx(attempt_tx),
     )
     .await;
-    let mc_url = format!("http://{}", mc.addr);
+    let mc_url = format!("https://{}", mc.addr);
 
     let started = std::time::Instant::now();
     let result = client
@@ -168,8 +180,11 @@ async fn test_retry_returns_the_successful_attempts_response_not_a_default() {
     )
     .await;
 
-    let mc_url = format!("http://{}", mc.addr);
-    let client = McClient::new(test_token_receiver());
+    let mc_url = format!("https://{}", mc.addr);
+    let client = McClient::new(
+        test_token_receiver(),
+        test_common::mock_mc::mc_tls().grpc_connector(),
+    );
 
     let response = client
         .notify_participant_connected(&mc_url, "meeting-1", "user-retry", "mh-1", "conn-1")
@@ -190,8 +205,11 @@ async fn test_retry_exhaustion_after_max_attempts() {
     }))
     .await;
 
-    let mc_url = format!("http://{}", mc.addr);
-    let client = McClient::new(test_token_receiver());
+    let mc_url = format!("https://{}", mc.addr);
+    let client = McClient::new(
+        test_token_receiver(),
+        test_common::mock_mc::mc_tls().grpc_connector(),
+    );
 
     let result = client
         .notify_participant_connected(&mc_url, "meeting-1", "user-1", "mh-1", "conn-1")
@@ -207,8 +225,11 @@ async fn test_retry_exhaustion_after_max_attempts() {
 async fn test_unauthenticated_error_skips_retry() {
     let mc = start_mock_mc_server(MockMcServer::new(MockBehavior::Unauthenticated)).await;
 
-    let mc_url = format!("http://{}", mc.addr);
-    let client = McClient::new(test_token_receiver());
+    let mc_url = format!("https://{}", mc.addr);
+    let client = McClient::new(
+        test_token_receiver(),
+        test_common::mock_mc::mc_tls().grpc_connector(),
+    );
 
     let result = client
         .notify_participant_connected(&mc_url, "meeting-1", "user-1", "mh-1", "conn-1")
@@ -225,8 +246,11 @@ async fn test_unauthenticated_error_skips_retry() {
 async fn test_permission_denied_skips_retry() {
     let mc = start_mock_mc_server(MockMcServer::new(MockBehavior::PermissionDenied)).await;
 
-    let mc_url = format!("http://{}", mc.addr);
-    let client = McClient::new(test_token_receiver());
+    let mc_url = format!("https://{}", mc.addr);
+    let client = McClient::new(
+        test_token_receiver(),
+        test_common::mock_mc::mc_tls().grpc_connector(),
+    );
 
     let result = client
         .notify_participant_disconnected(&mc_url, "meeting-1", "user-1", "mh-1", "conn-1", 1)
@@ -324,8 +348,11 @@ async fn test_every_retry_and_the_disconnect_carry_the_callers_connection_id() {
     )
     .await;
 
-    let mc_url = format!("http://{}", mc.addr);
-    let client = McClient::new(test_token_receiver());
+    let mc_url = format!("https://{}", mc.addr);
+    let client = McClient::new(
+        test_token_receiver(),
+        test_common::mock_mc::mc_tls().grpc_connector(),
+    );
 
     client
         .notify_participant_connected(&mc_url, "meeting-1", "user-1", "mh-1", CONNECTION_ID)

@@ -102,6 +102,10 @@ impl TestGcServer {
                 "/etc/internal-tls/tls.key".to_string(),
             ),
             (
+                "MC_GRPC_TLS_NAME".to_string(),
+                "mc-service.dark-tower.svc.cluster.local".to_string(),
+            ),
+            (
                 "INTERNAL_TLS_RELOAD_INTERVAL_SECONDS".to_string(),
                 "30".to_string(),
             ),

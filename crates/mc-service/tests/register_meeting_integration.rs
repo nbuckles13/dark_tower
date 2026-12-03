@@ -43,7 +43,10 @@ async fn register_meeting_success_emits_status_success_and_duration_observation(
         .await;
     let endpoint = stub.endpoint();
     let assignment = two_party_assignment();
-    let client = MhClient::new(test_token_receiver());
+    let client = MhClient::new(
+        test_token_receiver(),
+        mc_test_utils::mock_mh::mh_tls().grpc_connector(),
+    );
 
     let snap = MetricAssertion::snapshot();
     let result = client
@@ -52,7 +55,7 @@ async fn register_meeting_success_emits_status_success_and_duration_observation(
             expected_handler_id: TEST_HANDLER_ID,
             meeting_id: "meeting-success",
             mc_id: "mc-test",
-            mc_grpc_endpoint: "http://mc-test:50052",
+            mc_grpc_endpoint: "https://mc-test:50052",
             assignment: &assignment,
             policy_generation: std::num::NonZeroU64::MIN,
             heartbeat_interval_ms: 2_000,
@@ -87,7 +90,10 @@ async fn register_meeting_not_applied_emits_status_error() {
         .await;
     let endpoint = stub.endpoint();
     let assignment = two_party_assignment();
-    let client = MhClient::new(test_token_receiver());
+    let client = MhClient::new(
+        test_token_receiver(),
+        mc_test_utils::mock_mh::mh_tls().grpc_connector(),
+    );
 
     let snap = MetricAssertion::snapshot();
     let result = client
@@ -96,7 +102,7 @@ async fn register_meeting_not_applied_emits_status_error() {
             expected_handler_id: TEST_HANDLER_ID,
             meeting_id: "meeting-not-applied",
             mc_id: "mc-test",
-            mc_grpc_endpoint: "http://mc-test:50052",
+            mc_grpc_endpoint: "https://mc-test:50052",
             assignment: &assignment,
             policy_generation: std::num::NonZeroU64::MIN,
             heartbeat_interval_ms: 2_000,
@@ -149,7 +155,10 @@ async fn a_reply_from_another_incarnation_is_handler_replaced_and_gives_no_credi
         .await;
     let endpoint = stub.endpoint();
     let assignment = two_party_assignment();
-    let client = MhClient::new(test_token_receiver());
+    let client = MhClient::new(
+        test_token_receiver(),
+        mc_test_utils::mock_mh::mh_tls().grpc_connector(),
+    );
 
     let snap = MetricAssertion::snapshot();
     let result = client
@@ -158,7 +167,7 @@ async fn a_reply_from_another_incarnation_is_handler_replaced_and_gives_no_credi
             expected_handler_id: TEST_HANDLER_ID,
             meeting_id: "meeting-handler-restarted",
             mc_id: "mc-test",
-            mc_grpc_endpoint: "http://mc-test:50052",
+            mc_grpc_endpoint: "https://mc-test:50052",
             assignment: &assignment,
             policy_generation: std::num::NonZeroU64::MIN,
             heartbeat_interval_ms: 2_000,
@@ -198,7 +207,7 @@ async fn a_reply_from_another_incarnation_is_handler_replaced_and_gives_no_credi
             expected_handler_id: TEST_HANDLER_ID,
             meeting_id: "meeting-handler-dialed",
             mc_id: "mc-test",
-            mc_grpc_endpoint: "http://mc-test:50052",
+            mc_grpc_endpoint: "https://mc-test:50052",
             assignment: &assignment,
             policy_generation: std::num::NonZeroU64::MIN,
             heartbeat_interval_ms: 2_000,

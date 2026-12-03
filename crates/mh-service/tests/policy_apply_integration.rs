@@ -186,21 +186,21 @@ mod counting_boundary {
 
         // --- four calls that reach the policy boundary --------------------
         // applied
-        svc.register_meeting(request("m-1", "http://mc:50052", 5, vec![egress(1, 5, 0)]))
+        svc.register_meeting(request("m-1", "https://mc:50052", 5, vec![egress(1, 5, 0)]))
             .await
             .expect("valid policy is accepted");
         // rejected_stale
-        svc.register_meeting(request("m-1", "http://mc:50052", 2, vec![egress(1, 5, 0)]))
+        svc.register_meeting(request("m-1", "https://mc:50052", 2, vec![egress(1, 5, 0)]))
             .await
             .expect("a stale generation is ignored, not an error");
         // no_generation
-        svc.register_meeting(request("m-2", "http://mc:50052", 0, vec![]))
+        svc.register_meeting(request("m-2", "https://mc:50052", 0, vec![]))
             .await
             .expect("generation 0 must not be rejected before story task 13");
         // rejected_invalid — duplicate egress_stream_id
         svc.register_meeting(request(
             "m-3",
-            "http://mc:50052",
+            "https://mc:50052",
             1,
             vec![egress(1, 5, 0), egress(1, 6, 1)],
         ))
@@ -228,7 +228,7 @@ mod counting_boundary {
 
         // --- three PRE-boundary calls: policy counter must not move -------
         let pre = MetricAssertion::snapshot();
-        svc.register_meeting(request("", "http://mc:50052", 1, vec![]))
+        svc.register_meeting(request("", "https://mc:50052", 1, vec![]))
             .await
             .expect_err("empty meeting_id");
         svc.register_meeting(request("m-4", "ftp://mc:50052", 1, vec![]))

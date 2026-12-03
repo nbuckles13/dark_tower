@@ -202,14 +202,21 @@ impl McService {
         Ok(())
     }
 
-    /// Validate an endpoint URL.
+    /// Validate the gRPC endpoint an MC registers: bounds, and TLS only
+    /// (ADR-0041 §4).
     ///
-    /// SCOPE: only a shape + http/https prefix check. The RegisterMH endpoint
-    /// rule (per-zone allowlists, ADR-0039 §7) is deliberately MH-scoped and
-    /// does NOT apply here; MC registration carries the same credential-
-    /// harvest class (GC dials this `grpc_endpoint` with its bearer) and is
-    /// tracked as its own task in docs/TODO.md §Media Path Obligations
-    /// ("RegisterMC endpoint allowlist").
+    /// GC dials this endpoint with its bearer. What stops a registrant
+    /// pointing GC at an address of its choosing to collect that bearer is not
+    /// an address list but the dial itself: GC sends nothing to an endpoint
+    /// that does not present the MC service's certificate
+    /// (`services::McClient`). An `https://` scheme is required here so the
+    /// registration fails at the source rather than at the first dial.
+    fn validate_grpc_endpoint(endpoint: &str) -> Result<(), Status> {
+        super::validate_endpoint_bounds(endpoint, "grpc_endpoint")?;
+        common::tls::require_https("grpc_endpoint", endpoint).map_err(Status::invalid_argument)
+    }
+
+    /// Validate a client-facing endpoint URL (shape + http/https prefix).
     fn validate_endpoint(endpoint: &str, field_name: &str) -> Result<(), Status> {
         super::validate_endpoint_bounds(endpoint, field_name)?;
         // Basic URL format validation
@@ -254,7 +261,7 @@ impl GlobalControllerService for McService {
         // Validate request fields
         Self::validate_controller_id(&req.id)?;
         super::validate_region(&req.region)?;
-        Self::validate_endpoint(&req.grpc_endpoint, "grpc_endpoint")?;
+        Self::validate_grpc_endpoint(&req.grpc_endpoint)?;
 
         // WebTransport endpoint is optional but validate if present
         if !req.webtransport_endpoint.is_empty() {

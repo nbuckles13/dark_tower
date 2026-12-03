@@ -175,14 +175,11 @@ impl MediaHandlerService for MhMediaService {
                 "mc_grpc_endpoint exceeds maximum length",
             ));
         }
-        if !req.mc_grpc_endpoint.starts_with("http://")
-            && !req.mc_grpc_endpoint.starts_with("https://")
-            && !req.mc_grpc_endpoint.starts_with("grpc://")
-        {
+        // TLS only (ADR-0041 §4). MH dials this endpoint with its bearer, and
+        // sends nothing unless it presents the MC service's certificate.
+        if let Err(reason) = common::tls::require_https("mc_grpc_endpoint", &req.mc_grpc_endpoint) {
             metrics::record_grpc_request(GrpcMethod::RegisterMeeting, "error");
-            return Err(Status::invalid_argument(
-                "mc_grpc_endpoint must use http://, https://, or grpc:// scheme",
-            ));
+            return Err(Status::invalid_argument(reason));
         }
         // A RECORD reject (`RegisterMeetingRequest.heartbeat_interval_ms`): MH
         // has no cadence of its own, so a 0 interval cannot be heartbeated.
@@ -1780,7 +1777,7 @@ mod tests {
         let snapshot_before = sm.routing_snapshot();
 
         let resp = svc
-            .register_meeting(make_register_request("m-1", "mc-1", "http://mc:50052"))
+            .register_meeting(make_register_request("m-1", "mc-1", "https://mc:50052"))
             .await
             .unwrap()
             .into_inner();
@@ -1856,7 +1853,7 @@ mod tests {
         let snapshot_before = sm.routing_snapshot();
 
         // RECORD reject from a new MC: nothing recorded.
-        let mut record_bad = make_register_request("m-1", "mc-new", "http://mc-new:50052");
+        let mut record_bad = make_register_request("m-1", "mc-new", "https://mc-new:50052");
         record_bad.get_mut().heartbeat_interval_ms = 0;
         let err = svc.register_meeting(record_bad).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
@@ -1870,7 +1867,7 @@ mod tests {
         let mut policy_bad =
             register_request("m-1", 3, vec![egress(1, 5, 0, 5), egress(1, 6, 1, 6)]);
         policy_bad.mc_id = "mc-new".to_string();
-        policy_bad.mc_grpc_endpoint = "http://mc-new:50052".to_string();
+        policy_bad.mc_grpc_endpoint = "https://mc-new:50052".to_string();
         let err = svc
             .register_meeting(Request::new(policy_bad))
             .await
@@ -1883,7 +1880,7 @@ mod tests {
         );
         assert_eq!(
             sm.get_mc_endpoint("m-1").await.unwrap(),
-            "http://mc-new:50052",
+            "https://mc-new:50052",
             "a policy reject still upserts the record"
         );
         // `mc_id` was rebound: the OLD owner can no longer release; the new can.
@@ -2246,7 +2243,7 @@ mod tests {
     async fn handler_id_is_reported_and_is_not_invented() {
         let (svc, _sm) = make_service();
         let resp = svc
-            .register_meeting(make_register_request("m-1", "mc-1", "http://mc:50052"))
+            .register_meeting(make_register_request("m-1", "mc-1", "https://mc:50052"))
             .await
             .unwrap()
             .into_inner();
@@ -2265,7 +2262,7 @@ mod tests {
             .register_meeting(make_register_request(
                 "meeting-1",
                 "mc-1",
-                "http://mc:50052",
+                "https://mc:50052",
             ))
             .await
             .unwrap();
@@ -2274,7 +2271,7 @@ mod tests {
         assert!(sm.is_meeting_registered("meeting-1").await);
         assert_eq!(
             sm.get_mc_endpoint("meeting-1").await.unwrap(),
-            "http://mc:50052"
+            "https://mc:50052"
         );
     }
 
@@ -2282,7 +2279,7 @@ mod tests {
     async fn test_register_meeting_empty_meeting_id_rejected() {
         let (svc, _sm) = make_service();
         let err = svc
-            .register_meeting(make_register_request("", "mc-1", "http://mc:50052"))
+            .register_meeting(make_register_request("", "mc-1", "https://mc:50052"))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
@@ -2293,7 +2290,7 @@ mod tests {
     async fn test_register_meeting_empty_mc_id_rejected() {
         let (svc, _sm) = make_service();
         let err = svc
-            .register_meeting(make_register_request("meeting-1", "", "http://mc:50052"))
+            .register_meeting(make_register_request("meeting-1", "", "https://mc:50052"))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
@@ -2311,30 +2308,42 @@ mod tests {
         assert!(err.message().contains("mc_grpc_endpoint"));
     }
 
+    /// ADR-0041 §4: the MC endpoint is TLS-only. Every plaintext scheme —
+    /// including the two this field used to accept — is refused, naming the field.
     #[tokio::test]
-    async fn test_register_meeting_invalid_endpoint_scheme_rejected() {
+    async fn test_register_meeting_plaintext_endpoint_schemes_rejected() {
         let (svc, _sm) = make_service();
-        let err = svc
-            .register_meeting(make_register_request("meeting-1", "mc-1", "ftp://mc:50052"))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        assert!(err.message().contains("scheme"));
+        for endpoint in [
+            "http://mc:50052",
+            "grpc://mc:50052",
+            "ftp://mc:50052",
+            "mc:50052",
+        ] {
+            let err = svc
+                .register_meeting(make_register_request("meeting-1", "mc-1", endpoint))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{endpoint}");
+            assert!(
+                err.message()
+                    .starts_with("mc_grpc_endpoint must be an https:// URL"),
+                "{endpoint}: {}",
+                err.message()
+            );
+        }
     }
 
     #[tokio::test]
-    async fn test_register_meeting_accepts_valid_schemes() {
+    async fn test_register_meeting_accepts_an_https_endpoint() {
         let (svc, _sm) = make_service();
-        for (meeting, endpoint) in [
-            ("m-1", "http://mc:50052"),
-            ("m-2", "https://mc:50052"),
-            ("m-3", "grpc://mc:50052"),
-        ] {
-            assert!(svc
-                .register_meeting(make_register_request(meeting, "mc-1", endpoint))
-                .await
-                .is_ok());
-        }
+        assert!(svc
+            .register_meeting(make_register_request(
+                "m-1",
+                "mc-1",
+                "https://10.0.0.7:50052"
+            ))
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
@@ -2342,7 +2351,7 @@ mod tests {
         let (svc, _sm) = make_service();
         let long_id = "x".repeat(MAX_ID_LENGTH + 1);
         let err = svc
-            .register_meeting(make_register_request(&long_id, "mc-1", "http://mc:50052"))
+            .register_meeting(make_register_request(&long_id, "mc-1", "https://mc:50052"))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
@@ -2357,7 +2366,7 @@ mod tests {
             .register_meeting(make_register_request(
                 "meeting-1",
                 &long_id,
-                "http://mc:50052",
+                "https://mc:50052",
             ))
             .await
             .unwrap_err();
@@ -2368,7 +2377,7 @@ mod tests {
     #[tokio::test]
     async fn test_register_meeting_endpoint_too_long_rejected() {
         let (svc, _sm) = make_service();
-        let long_endpoint = format!("http://{}", "x".repeat(MAX_ENDPOINT_LENGTH));
+        let long_endpoint = format!("https://{}", "x".repeat(MAX_ENDPOINT_LENGTH));
         let err = svc
             .register_meeting(make_register_request("meeting-1", "mc-1", &long_endpoint))
             .await
@@ -2385,7 +2394,7 @@ mod tests {
         let (svc, sm) = make_service();
         for len in [0_usize, 31, 33] {
             let mut req =
-                make_register_request("meeting-1", "mc-1", "http://mc:50052").into_inner();
+                make_register_request("meeting-1", "mc-1", "https://mc:50052").into_inner();
             req.media_dial_public_key = vec![7; len];
             let err = svc.register_meeting(Request::new(req)).await.unwrap_err();
             assert_eq!(err.code(), tonic::Code::InvalidArgument, "{len} bytes");
@@ -2398,7 +2407,7 @@ mod tests {
                 "{len} bytes: nothing recorded"
             );
         }
-        let mut req = make_register_request("meeting-1", "mc-1", "http://mc:50052").into_inner();
+        let mut req = make_register_request("meeting-1", "mc-1", "https://mc:50052").into_inner();
         req.media_dial_public_key = vec![7; 32];
         svc.register_meeting(Request::new(req)).await.unwrap();
         assert_eq!(
@@ -2407,7 +2416,7 @@ mod tests {
         );
 
         // A later record reject leaves the installed key in force.
-        let mut bad = make_register_request("meeting-1", "mc-1", "http://mc:50052").into_inner();
+        let mut bad = make_register_request("meeting-1", "mc-1", "https://mc:50052").into_inner();
         bad.media_dial_public_key = vec![8; 31];
         svc.register_meeting(Request::new(bad)).await.unwrap_err();
         assert_eq!(
@@ -2441,25 +2450,25 @@ mod tests {
         svc.register_meeting(make_register_request(
             "meeting-1",
             "mc-1",
-            "http://mc-1:50052",
+            "https://mc-1:50052",
         ))
         .await
         .unwrap();
         assert_eq!(
             sm.get_mc_endpoint("meeting-1").await.unwrap(),
-            "http://mc-1:50052"
+            "https://mc-1:50052"
         );
 
         svc.register_meeting(make_register_request(
             "meeting-1",
             "mc-2",
-            "http://mc-2:50052",
+            "https://mc-2:50052",
         ))
         .await
         .unwrap();
         assert_eq!(
             sm.get_mc_endpoint("meeting-1").await.unwrap(),
-            "http://mc-2:50052"
+            "https://mc-2:50052"
         );
     }
 }

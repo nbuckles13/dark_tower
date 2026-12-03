@@ -1739,3 +1739,67 @@ groups:
           description: "Session join p95 latency is {{ $value }}s, exceeding 2s threshold for 5 minutes. MC SLO is p99 <500ms, so p95 >2s is a leading indicator of degradation. Note: info severity because this tracks join-specific latency, which is separate from the processing SLO. There is NO aggregate latency page alert - the processing SLO has no alert rule today, so do not read this note as saying something else already covers it."
           impact: "Slow meeting join experience. Investigate JWT validation, actor processing, and WebTransport session setup latency."
           runbook_url: "docs/runbooks/mc-incident-response.md#scenario-5-high-latency"
+
+  - name: mc-service-tls
+    interval: 60s
+    rules:
+      # --- Internal TLS (ADR-0041 §7) ---------------------------------------
+      - alert: MCTlsCertificateExpiringSoon
+        # cert-manager renews the certificate 30 days before expiry and MC
+        # re-reads it from the mounted files, so a pod should never hold a
+        # certificate with under 30 days left for long. Under 14 days means the
+        # renewal did not happen or the pod did not load it. When it expires,
+        # every client of MC refuses it.
+        expr: |
+          (mc_tls_certificate_not_after_seconds{job="mc-service"} - time()) < 14 * 86400
+        for: 30m
+        labels:
+          severity: warning
+          service: mc-service
+          component: tls
+        annotations:
+          summary: "MC server certificate on {{ $labels.pod }} expires in under 14 days"
+          description: "The internal TLS certificate loaded by {{ $labels.pod }} expires in {{ $value | humanizeDuration }}. Renewal (30 days ahead) or reload has not happened."
+          impact: "None yet. At expiry every internal client refuses MC."
+          runbook_url: "docs/runbooks/mc-incident-response.md#internal-tls"
+
+      - alert: MCTlsReloadFailures
+        # A changed certificate or bundle file could not be loaded; MC keeps
+        # serving the previous material. The counter is zero-initialized, so an
+        # absent series is a scrape break, not zero.
+        expr: |
+          sum by (material) (increase(mc_tls_reloads_total{job="mc-service",outcome="error"}[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: mc-service
+          component: tls
+        annotations:
+          summary: "MC cannot load renewed TLS {{ $labels.material }}"
+          description: "Meeting Controller failed to load changed {{ $labels.material }} files in the last 15 minutes and is still using the previous material."
+          impact: "None until the material in use expires; then every internal client refuses MC."
+          runbook_url: "docs/runbooks/mc-incident-response.md#internal-tls"
+
+      - alert: MCTlsHandshakeFailures
+        # Sustained failed handshakes on MC's listeners. One-off failures (a port
+        # scan, a pod restarting mid-handshake) are normal; a steady rate means a
+        # caller is misconfigured: plaintext (`not_tls`), the wrong CA bundle or
+        # expected name (`peer_alert`).
+        #
+        # `io` and `timeout` are excluded: a connection opened and closed with no
+        # handshake is what every TCP reachability check does (a load balancer
+        # health check, the env-tests' port probe — about 110 per Layer 7 run),
+        # so those two reasons are a steady background, not a misconfigured
+        # caller. They stay on the dashboard.
+        expr: |
+          sum by (reason) (rate(mc_tls_handshake_failures_total{job="mc-service",side="server",reason!~"io|timeout"}[5m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+          service: mc-service
+          component: tls
+        annotations:
+          summary: "MC is refusing inbound TLS handshakes ({{ $labels.reason }})"
+          description: "Inbound TLS handshakes to Meeting Controller are failing at {{ $value | humanize }}/s with reason {{ $labels.reason }}."
+          impact: "The failing callers cannot reach MC."
+          runbook_url: "docs/runbooks/mc-incident-response.md#internal-tls"

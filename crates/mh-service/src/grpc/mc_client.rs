@@ -73,6 +73,8 @@ pub struct McClient {
     /// always [`RETRY_BASE_DELAY`]; only [`McClient::with_retry_base_delay`]
     /// (tests) changes it. The attempt count is never configurable.
     retry_base_delay: Duration,
+    /// Dials an MC over TLS and verifies it is an MC (ADR-0041 §2).
+    connector: common::tls::GrpcTlsConnector,
 }
 
 impl McClient {
@@ -81,11 +83,15 @@ impl McClient {
     /// # Arguments
     ///
     /// * `token_rx` - Token receiver for dynamically refreshed OAuth tokens
+    /// * `connector` - the TLS connector that verifies the MC service
+    ///   (ADR-0041 §2): MC endpoints arrive in `RegisterMeeting` as pod IPs, so
+    ///   the certificate is checked for the MC service name, not the address.
     #[must_use]
-    pub fn new(token_rx: TokenReceiver) -> Self {
+    pub fn new(token_rx: TokenReceiver, connector: common::tls::GrpcTlsConnector) -> Self {
         Self {
             token_rx,
             retry_base_delay: RETRY_BASE_DELAY,
+            connector,
         }
     }
 
@@ -93,10 +99,15 @@ impl McClient {
     /// drive the real retry path to `MAX_RETRY_ATTEMPTS` without seconds of
     /// wall-clock backoff. Production never calls this.
     #[must_use]
-    pub fn with_retry_base_delay(token_rx: TokenReceiver, retry_base_delay: Duration) -> Self {
+    pub fn with_retry_base_delay(
+        token_rx: TokenReceiver,
+        retry_base_delay: Duration,
+        connector: common::tls::GrpcTlsConnector,
+    ) -> Self {
         Self {
             token_rx,
             retry_base_delay,
+            connector,
         }
     }
 
@@ -352,7 +363,7 @@ impl McClient {
             })?
             .connect_timeout(MC_CONNECT_TIMEOUT)
             .timeout(MC_RPC_TIMEOUT)
-            .connect()
+            .connect_with_connector(self.connector.clone())
             .await
             .map_err(|e| {
                 debug!(
@@ -457,16 +468,22 @@ mod tests {
         TokenReceiver::from_test_channel(sender.subscribe())
     }
 
-    #[test]
-    fn test_mc_client_creation() {
+    #[tokio::test]
+    async fn test_mc_client_creation() {
         let token_rx = mock_token_receiver();
-        let _client = McClient::new(token_rx);
+        let _client = McClient::new(
+            token_rx,
+            common::tls::testing::TestTls::new("mc-service.test").grpc_connector(),
+        );
     }
 
     #[tokio::test]
     async fn test_notify_connected_invalid_endpoint() {
         let token_rx = mock_token_receiver();
-        let client = McClient::new(token_rx);
+        let client = McClient::new(
+            token_rx,
+            common::tls::testing::TestTls::new("mc-service.test").grpc_connector(),
+        );
 
         let result = client
             .notify_participant_connected("", "meeting-1", "user-1", "mh-1", "conn-1")
@@ -486,7 +503,10 @@ mod tests {
     #[tokio::test]
     async fn test_notify_disconnected_invalid_endpoint() {
         let token_rx = mock_token_receiver();
-        let client = McClient::new(token_rx);
+        let client = McClient::new(
+            token_rx,
+            common::tls::testing::TestTls::new("mc-service.test").grpc_connector(),
+        );
 
         let result = client
             .notify_participant_disconnected("", "meeting-1", "user-1", "mh-1", "conn-1", 1)
@@ -501,7 +521,10 @@ mod tests {
     #[tokio::test]
     async fn test_notify_connected_unreachable_endpoint() {
         let token_rx = mock_token_receiver();
-        let client = McClient::new(token_rx);
+        let client = McClient::new(
+            token_rx,
+            common::tls::testing::TestTls::new("mc-service.test").grpc_connector(),
+        );
 
         let result = client
             .notify_participant_connected(
@@ -522,7 +545,10 @@ mod tests {
     #[tokio::test]
     async fn test_notify_disconnected_unreachable_endpoint() {
         let token_rx = mock_token_receiver();
-        let client = McClient::new(token_rx);
+        let client = McClient::new(
+            token_rx,
+            common::tls::testing::TestTls::new("mc-service.test").grpc_connector(),
+        );
 
         let result = client
             .notify_participant_disconnected(

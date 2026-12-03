@@ -65,7 +65,10 @@ impl WtSuite {
     async fn start() -> Self {
         let session_manager =
             SessionManagerHandle::new_for_tests(mh_test_utils::admission::never_binding());
-        let mc_client = Arc::new(McClient::new(test_token_receiver()));
+        let mc_client = Arc::new(McClient::new(
+            test_token_receiver(),
+            test_common::mock_mc::mc_tls().grpc_connector(),
+        ));
 
         let wt = AcceptLoopRig::start(
             session_manager.clone(),
@@ -92,7 +95,7 @@ impl WtSuite {
 
     /// The mock MC's gRPC endpoint, for the meeting registration.
     fn mc_endpoint(&self) -> String {
-        format!("http://{}", self.mc.addr)
+        format!("https://{}", self.mc.addr)
     }
 }
 

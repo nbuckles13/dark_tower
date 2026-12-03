@@ -989,7 +989,7 @@ async fn register_mc_returns_the_configured_cap(pool: PgPool) {
         .register_mc(Request::new(RegisterMcRequest {
             id: "mc-cap".to_string(),
             region: REGION.to_string(),
-            grpc_endpoint: "http://mc-cap:50051".to_string(),
+            grpc_endpoint: "https://mc-cap:50051".to_string(),
             webtransport_endpoint: String::new(),
             max_meetings: 10,
             max_participants: 100,

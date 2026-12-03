@@ -2861,6 +2861,42 @@ pub(crate) const JWT_SERVICE_FAILURE_REASONS: &[&str] = &[
 /// regardless of the peer-controlled value.
 const CALLER_ACTUAL_TYPES: &[&str] = &["global-controller", "media-handler", "unknown", "other"];
 
+/// Record an internal-TLS event (ADR-0041 §7) from `common::tls`.
+///
+/// Metrics: `mh_tls_handshake_failures_total{side, reason}`,
+/// `mh_tls_reloads_total{material, outcome}`,
+/// `mh_tls_certificate_not_after_seconds`. Every label value comes from a
+/// closed enum in `common::tls`.
+pub fn record_tls_event(event: common::tls::TlsEvent) {
+    use common::tls::{Material, TlsEvent};
+    match event {
+        TlsEvent::CertificateLoaded { not_after_unix } => {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a Unix timestamp in seconds is far below f64's exact-integer range"
+            )]
+            gauge!("mh_tls_certificate_not_after_seconds").set(not_after_unix as f64);
+            counter!("mh_tls_reloads_total", "material" => Material::Certificate.as_str(), "outcome" => "success")
+                .increment(1);
+        }
+        TlsEvent::CaBundleLoaded { .. } => {
+            counter!("mh_tls_reloads_total", "material" => Material::CaBundle.as_str(), "outcome" => "success")
+                .increment(1);
+        }
+        TlsEvent::ReloadFailed { material } => {
+            counter!("mh_tls_reloads_total", "material" => material.as_str(), "outcome" => "error")
+                .increment(1);
+        }
+        TlsEvent::HandshakeFailed { side, reason } => {
+            counter!("mh_tls_handshake_failures_total", "side" => side.as_str(), "reason" => reason.as_str())
+                .increment(1);
+        }
+    }
+}
+
+/// `mh_tls_reloads_total{outcome}`. Emit site: `record_tls_event`, fixed literals.
+const TLS_RELOAD_OUTCOMES: &[&str] = &["success", "error"];
+
 /// Zero-initialize every enumerable discrete-event `mh_*_total` counter NOT
 /// already covered by `resolve_media_handles()`, so each series is present at 0
 /// from process start (see module section header).
@@ -2872,6 +2908,18 @@ const CALLER_ACTUAL_TYPES: &[&str] = &["global-controller", "media-handler", "un
 /// `dt-guard:zero-init-entrypoint`
 // dt-guard:zero-init-entrypoint
 pub fn zero_initialize_counters() {
+    for side in common::tls::Side::ALL {
+        for reason in common::tls::HandshakeFailure::ALL {
+            counter!("mh_tls_handshake_failures_total", "side" => side.as_str(), "reason" => reason.as_str())
+                .increment(0);
+        }
+    }
+    for material in common::tls::Material::ALL {
+        for outcome in TLS_RELOAD_OUTCOMES {
+            counter!("mh_tls_reloads_total", "material" => material.as_str(), "outcome" => *outcome)
+                .increment(0);
+        }
+    }
     // --- media outcome enums (iterate `ALL`, key_custody=operator) ---
     for o in PolicyApplyOutcome::ALL {
         counter!("mh_media_policy_applies_total", "outcome" => o.as_label(), KEY_CUSTODY_LABEL => KEY_CUSTODY_OPERATOR).increment(0);

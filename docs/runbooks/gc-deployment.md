@@ -674,6 +674,7 @@ possibly the "hit its per-tick batch cap" WARN. This is expected, not a bug.
 | `INTERNAL_CA_BUNDLE_PATH` | **Yes** | The internal CA bundle GC verifies internal servers against (ADR-0041): the mounted `internal-ca-bundle` ConfigMap. Re-read when it changes. | None | `/etc/internal-ca/ca-bundle.pem` |
 | `INTERNAL_TLS_CERT_PATH` / `INTERNAL_TLS_KEY_PATH` | **Yes** | The certificate and key GC's HTTP and gRPC listeners serve (ADR-0041): the mounted `gc-service-internal-tls` Secret. There is no plaintext listener; missing or unusable files stop startup. Re-read on renewal. | None | `/etc/internal-tls/tls.crt`, `/etc/internal-tls/tls.key` |
 | `INTERNAL_TLS_RELOAD_INTERVAL_SECONDS` | **Yes** | How often the mounted TLS files are checked for a renewal or rotation. 1..3600. | None | `30` |
+| `MC_GRPC_TLS_NAME` | **Yes** | The DNS name every registered MC gRPC endpoint must present a certificate for (ADR-0041 §2). MC endpoints are pod IPs; GC sends nothing, its bearer included, to one that does not prove to be an MC. | None | `mc-service.dark-tower.svc.cluster.local` |
 | `GC_CLIENT_ID` | **Yes** | OAuth client ID for GC service | None | `gc-service` |
 | `GC_CLIENT_SECRET` | **Yes** | OAuth client secret for GC service | None | Secret value |
 | `BIND_ADDRESS` | **Yes** | TCP bind address for the HTTP server | Reference `0.0.0.0:8080` (config.env) | `0.0.0.0:8080` |
@@ -708,9 +709,6 @@ possibly the "hit its per-tick batch cap" WARN. This is expected, not a bug.
 | `GC_MH_MAX_EXCLUDE_HANDLER_IDS` | **Yes** | Cap on `AcquireMediaHandlerRequest.exclude_handler_ids` (ADR-0039 §3): pushed to every MC in `RegisterMCResponse.max_exclude_handler_ids` and enforced by `AcquireMediaHandler` (longer lists are `INVALID_ARGUMENT`, `gc_mh_replacement_requests_total{outcome="invalid_request"}`). Range [4, 64]; startup refuses a value ≤ `GC_MH_INITIAL_HANDLERS_PER_MEETING`. MC derives its per-meeting attempt bound as cap − current set size, and removed handlers stay excluded for the meeting's life, so a meeting gets about 14 lifetime replacements at the default (16 − 2 initial), then MC stops acquiring (`rate_limited`). **Changes reach an MC only when it re-registers.** Raising is safe: roll GC, then roll MC so each MC adopts the new cap. Lowering: roll GC, then roll MC right after; until each MC re-registers, its replacement requests whose exclude list is longer than the new cap fail, visible as `gc_mh_replacement_requests_total{outcome="invalid_request"}` rising after the GC roll. | Reference `16` | `16` |
 | `GC_MH_WT_ALLOWED_HOSTS` | **Yes** | RegisterMH arm 0, client-facing zone: hosts an MH may advertise in `webtransport_endpoint` (scheme is `https`, fixed in code). Comma-separated exact hosts (DNS name or IP literal) or `.suffix` entries (label boundary, never the apex, never an IP host). Empty, `*`, `.` or a malformed entry fails startup naming the key. Narrowing it does NOT evict registered MHs (existing rows are not re-validated); it affects new registrations only. To change Kind's value change the kind-config / helper port table and redeploy; never edit `config.env`. | **Rendered per environment** (base `config.env` is EMPTY: GC refuses to start without the render). Kind: `deploy.sh` (`gc_mh_allowlist_literals`), from the MH slot table's advertised hosts | host-mode `127.0.0.1` (devloop: the cluster's `DT_HOST_GATEWAY_IP`). Live values: see the command under this table. |
 | `GC_MH_WT_ALLOWED_PORTS` | **Yes** | RegisterMH arm 0, client-facing ports (1–65535; explicit port required in the endpoint). Same change and re-validation rules as the hosts key. | **Rendered per environment** (base `config.env` is EMPTY: GC refuses to start without the render). Kind: `deploy.sh` (`gc_mh_allowlist_literals`), from the slot table's host ports | host-mode `4440`–`4445` (devloop: the helper's per-slug slot ports) |
-| `GC_MH_GRPC_ALLOWED_SCHEMES` | **Yes** | RegisterMH arm 0, internal zone: schemes allowed in `grpc_endpoint` (lowercase URI scheme tokens, whole-token match). **`grpc` = cleartext h2c, unauthenticated**: no TLS and no peer authentication of the MH server, so MC's bearer crosses that channel in cleartext (S6, `docs/TODO.md` §Media Path Obligations). The allowlist bounds where MC sends its credential; it is not peer authentication and does not close S6. Flips by config only to a TLS scheme when S6 mTLS lands. | Base `config.env` value (policy, not topology) | `grpc` |
-| `GC_MH_GRPC_ALLOWED_CIDRS` | **Yes** | RegisterMH arm 0, internal zone: the `grpc_endpoint` host must be an IP literal inside one of these CIDRs (hostnames rejected). A CIDR with host bits set or a `/0` fails startup. **Strength:** Kind renders the WHOLE pod subnet, so there this key bounds the address space only, not MH-pod identity: any pod IP on an allowed port passes. In-cluster, MC's egress NetworkPolicy (port 50053 only to `app=mh-service` pods, `infra/services/mc-service/network-policy.yaml`) is what keeps MC's bearer on MH pods. A non-Kind environment should set the narrowest CIDR(s) containing only MH pods. | **Rendered per environment** (base `config.env` is EMPTY: GC refuses to start without the render). Kind: `deploy.sh` (`gc_mh_allowlist_literals`), from kind-config `networking.podSubnet` | `192.168.0.0/16` |
-| `GC_MH_GRPC_ALLOWED_PORTS` | **Yes** | RegisterMH arm 0, internal zone ports. | **Rendered per environment** (base `config.env` is EMPTY: GC refuses to start without the render). Kind: `deploy.sh` (`gc_mh_allowlist_literals`), from the MH template's `MH_GRPC_ADVERTISE_ADDRESS` | `50053` |
 
 **Live allowlist values** (the ConfigMap generation the running Deployment references; old hash-named
 generations are never pruned, so a label-selector listing would mix stale and live values):
@@ -722,14 +720,15 @@ kubectl get cm -n dark-tower "$(kubectl get deploy gc-service -n dark-tower -o j
 Every key marked **Yes** has no compiled-in default (2026-11-15: no setting
 silently substitutes a value); a missing one fails startup as in the table below.
 The `GC_MH_*` registry and allowlist keys have no compiled-in default. The five registry keys' reference
-values live in `infra/services/gc-service/config.env`; of the five allowlist keys only
-`GC_MH_GRPC_ALLOWED_SCHEMES` does, and the four topology keys are EMPTY there by design (a converge that skips
+values live in `infra/services/gc-service/config.env`; the two allowlist keys
+(`GC_MH_WT_ALLOWED_HOSTS`, `GC_MH_WT_ALLOWED_PORTS` — the client-facing zone; the internal gRPC
+endpoint has no list since ADR-0041, only "canonical `https`") are EMPTY there by design (a converge that skips
 the deploy render leaves the new GC ReplicaSet in `CrashLoopBackOff` naming the key while the old pods keep
 serving; remedy: re-run `./infra/kind/scripts/deploy.sh` / `dev-cluster deploy`, never hand-fill `config.env`).
 
 A bad key fails the new GC pods in one of two ways, and in both the old ReplicaSet keeps serving. Fix the key
-at its source, then re-apply: `config.env` for the registry keys and `GC_MH_GRPC_ALLOWED_SCHEMES`; for the four
-rendered allowlist keys, the render input (kind-config / helper port table / MH template), then re-run
+at its source, then re-apply: `config.env` for the registry keys; for the two
+rendered allowlist keys, the render input (kind-config / helper port table), then re-run
 `./infra/kind/scripts/deploy.sh`:
 
 | Cause | Signal | Where the answer is |

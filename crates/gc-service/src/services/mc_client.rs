@@ -85,6 +85,10 @@ pub struct McClient {
     channels: Arc<RwLock<HashMap<String, Channel>>>,
     /// Token receiver for dynamic OAuth tokens from TokenManager.
     token_receiver: TokenReceiver,
+    /// Dials an MC endpoint over TLS and verifies it IS an MC (ADR-0041 §2):
+    /// endpoints are registered pod IPs, so the certificate is checked for the
+    /// MC service name, not for the address.
+    connector: common::tls::GrpcTlsConnector,
 }
 
 impl McClient {
@@ -93,10 +97,12 @@ impl McClient {
     /// # Arguments
     ///
     /// * `token_receiver` - Receiver for dynamically refreshed OAuth tokens
-    pub fn new(token_receiver: TokenReceiver) -> Self {
+    /// * `connector` - the TLS connector that verifies the MC service
+    pub fn new(token_receiver: TokenReceiver, connector: common::tls::GrpcTlsConnector) -> Self {
         Self {
             channels: Arc::new(RwLock::new(HashMap::new())),
             token_receiver,
+            connector,
         }
     }
 
@@ -118,7 +124,7 @@ impl McClient {
             })?
             .connect_timeout(Duration::from_secs(MC_CONNECT_TIMEOUT_SECS))
             .timeout(Duration::from_secs(MC_RPC_TIMEOUT_SECS))
-            .connect()
+            .connect_with_connector(self.connector.clone())
             .await
             .map_err(|e| {
                 warn!(target: "gc.services.mc_client", error = %e, endpoint = %endpoint, "Failed to connect to MC");
@@ -422,7 +428,7 @@ pub mod mock {
             let mock = MockMcClient::accepting();
             let result = mock
                 .assign_meeting(
-                    "http://mc:50051",
+                    "https://mc:50051",
                     "meeting-1",
                     AssignmentId::new_v4(),
                     &[],
@@ -440,7 +446,7 @@ pub mod mock {
             let mock = MockMcClient::rejecting(McRejectionReason::AtCapacity);
             let result = mock
                 .assign_meeting(
-                    "http://mc:50051",
+                    "https://mc:50051",
                     "meeting-1",
                     AssignmentId::new_v4(),
                     &[],
@@ -460,7 +466,7 @@ pub mod mock {
             let mock = MockMcClient::failing();
             let result = mock
                 .assign_meeting(
-                    "http://mc:50051",
+                    "https://mc:50051",
                     "meeting-1",
                     AssignmentId::new_v4(),
                     &[],
@@ -482,7 +488,7 @@ pub mod mock {
             // First call: AtCapacity
             let r1 = mock
                 .assign_meeting(
-                    "http://mc:50051",
+                    "https://mc:50051",
                     "meeting-1",
                     AssignmentId::new_v4(),
                     &[],
@@ -498,7 +504,7 @@ pub mod mock {
             // Second call: Draining
             let r2 = mock
                 .assign_meeting(
-                    "http://mc:50051",
+                    "https://mc:50051",
                     "meeting-1",
                     AssignmentId::new_v4(),
                     &[],
@@ -514,7 +520,7 @@ pub mod mock {
             // Third call: Accepted
             let r3 = mock
                 .assign_meeting(
-                    "http://mc:50051",
+                    "https://mc:50051",
                     "meeting-1",
                     AssignmentId::new_v4(),
                     &[],
@@ -527,7 +533,7 @@ pub mod mock {
             // Fourth call: cycles back to AtCapacity
             let r4 = mock
                 .assign_meeting(
-                    "http://mc:50051",
+                    "https://mc:50051",
                     "meeting-1",
                     AssignmentId::new_v4(),
                     &[],
@@ -566,11 +572,12 @@ mod tests {
         assert_eq!(McRejectionReason::from(99), McRejectionReason::Unspecified);
     }
 
-    #[test]
-    fn test_mc_client_new() {
+    #[tokio::test]
+    async fn test_mc_client_new() {
         let (_tx, rx) = watch::channel(SecretString::from("test-token"));
         let token_receiver = TokenReceiver::from_watch_receiver(rx);
-        let client = McClient::new(token_receiver);
+        let tls = common::tls::testing::TestTls::new("mc-service.test");
+        let client = McClient::new(token_receiver, tls.grpc_connector());
         assert_eq!(client.token_receiver.token().expose_secret(), "test-token");
     }
 }

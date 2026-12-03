@@ -87,6 +87,11 @@ impl Drop for MockMcHandle {
     }
 }
 
+fn mc_tls() -> &'static common::tls::testing::TestTls {
+    static TLS: std::sync::OnceLock<common::tls::testing::TestTls> = std::sync::OnceLock::new();
+    TLS.get_or_init(|| common::tls::testing::TestTls::new("mc-service.test"))
+}
+
 async fn start_mock_mc(metadata_tx: mpsc::Sender<MetadataMap>) -> MockMcHandle {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -94,7 +99,9 @@ async fn start_mock_mc(metadata_tx: mpsc::Sender<MetadataMap>) -> MockMcHandle {
     let addr = listener.local_addr().expect("failed to read local addr");
     let cancel = CancellationToken::new();
     let cancel_clone = cancel.clone();
-    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    // GC dials MC over TLS only (ADR-0041): the mock serves with the test CA
+    // and the client below verifies the MC service at 127.0.0.1.
+    let incoming = mc_tls().grpc_incoming(listener);
 
     let server = TonicServer::builder()
         .add_service(MeetingControllerServiceServer::new(MockMc { metadata_tx }))
@@ -134,8 +141,8 @@ async fn inbound_http_traceparent_bridges_to_outbound_mc_grpc_call() {
 
     let (_tx, rx) = watch::channel(SecretString::from("test-service-token"));
     let token_receiver = TokenReceiver::from_watch_receiver(rx);
-    let mc_client = Arc::new(McClient::new(token_receiver));
-    let mc_endpoint = format!("http://{}", mock_mc.addr);
+    let mc_client = Arc::new(McClient::new(token_receiver, mc_tls().grpc_connector()));
+    let mc_endpoint = format!("https://{}", mock_mc.addr);
 
     // Handler closure captures the real mock endpoint (the top-level `handler`
     // fn above documents intent; this closure is what's actually routed, so

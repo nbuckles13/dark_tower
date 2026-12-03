@@ -418,6 +418,23 @@ spec:
             configMapKeyRef:
               name: mh-service-config
               key: INTERNAL_TLS_RELOAD_INTERVAL_SECONDS
+        # ADR-0041: the gRPC listener's certificate and key (the internal-tls volume).
+        - name: INTERNAL_TLS_CERT_PATH
+          valueFrom:
+            configMapKeyRef:
+              name: mh-service-config
+              key: INTERNAL_TLS_CERT_PATH
+        - name: INTERNAL_TLS_KEY_PATH
+          valueFrom:
+            configMapKeyRef:
+              name: mh-service-config
+              key: INTERNAL_TLS_KEY_PATH
+        # ADR-0041: the service every MC gRPC endpoint this service dials must prove to be.
+        - name: MC_GRPC_TLS_NAME
+          valueFrom:
+            configMapKeyRef:
+              name: mh-service-config
+              key: MC_GRPC_TLS_NAME
         # TLS certificate paths for WebTransport (QUIC/HTTP3)
         - name: MH_TLS_CERT_PATH
           valueFrom:
@@ -445,7 +462,7 @@ spec:
               fieldPath: status.podIP
         # gRPC advertise address uses pod IP (cluster-internal, unchanged)
         - name: MH_GRPC_ADVERTISE_ADDRESS
-          value: "grpc://$(POD_IP):50053"
+          value: "https://$(POD_IP):50053"
         # Per-SLOT WebTransport advertise address. HARD ref (never optional).
         # The name here is the template-input placeholder generator
         # (slot-template.env), which deploy.sh NEVER applies: mh.sh rewrites this
@@ -504,6 +521,9 @@ spec:
         - name: internal-ca
           mountPath: /etc/internal-ca
           readOnly: true
+        - name: internal-tls
+          mountPath: /etc/internal-tls
+          readOnly: true
       volumes:
       - name: tmp
         emptyDir: {}
@@ -517,3 +537,9 @@ spec:
       - name: internal-ca
         configMap:
           name: internal-ca-bundle
+      # MH's internal server certificate (ADR-0041 §1), issued and renewed by
+      # cert-manager (certificate.yaml). Re-read on renewal.
+      - name: internal-tls
+        secret:
+          secretName: mh-service-internal-tls
+          defaultMode: 0400

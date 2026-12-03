@@ -88,6 +88,12 @@ spec:
             configMapKeyRef:
               name: gc-service-config
               key: INTERNAL_TLS_KEY_PATH
+        # ADR-0041: the service every registered MC gRPC endpoint must prove to be.
+        - name: MC_GRPC_TLS_NAME
+          valueFrom:
+            configMapKeyRef:
+              name: gc-service-config
+              key: MC_GRPC_TLS_NAME
         - name: INTERNAL_TLS_RELOAD_INTERVAL_SECONDS
           valueFrom:
             configMapKeyRef:
@@ -255,21 +261,6 @@ spec:
             configMapKeyRef:
               name: gc-service-config
               key: GC_MH_WT_ALLOWED_PORTS
-        - name: GC_MH_GRPC_ALLOWED_SCHEMES
-          valueFrom:
-            configMapKeyRef:
-              name: gc-service-config
-              key: GC_MH_GRPC_ALLOWED_SCHEMES
-        - name: GC_MH_GRPC_ALLOWED_CIDRS
-          valueFrom:
-            configMapKeyRef:
-              name: gc-service-config
-              key: GC_MH_GRPC_ALLOWED_CIDRS
-        - name: GC_MH_GRPC_ALLOWED_PORTS
-          valueFrom:
-            configMapKeyRef:
-              name: gc-service-config
-              key: GC_MH_GRPC_ALLOWED_PORTS
         # DATABASE_URL is COMPOSED from the credential's one owner, postgres-secret
         # (infra/services/postgres/secret.yaml) — never a second literal copy. Kubernetes
         # dependent env vars: PG_* MUST be declared before DATABASE_URL, or `$(PG_*)`

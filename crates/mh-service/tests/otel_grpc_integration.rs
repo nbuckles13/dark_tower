@@ -79,8 +79,11 @@ async fn test_mc_client_notify_connected_injects_traceparent_matching_ambient_sp
     )
     .await;
 
-    let mc_url = format!("http://{}", mc.addr);
-    let client = McClient::new(test_token_receiver());
+    let mc_url = format!("https://{}", mc.addr);
+    let client = McClient::new(
+        test_token_receiver(),
+        test_common::mock_mc::mc_tls().grpc_connector(),
+    );
 
     let span = tracing::info_span!("test_notify_connected_root");
     assert!(span.set_parent(known_remote_context()).is_ok());
@@ -124,8 +127,11 @@ async fn test_mc_client_notify_connected_no_otel_layer_sends_no_traceparent() {
     )
     .await;
 
-    let mc_url = format!("http://{}", mc.addr);
-    let client = McClient::new(test_token_receiver());
+    let mc_url = format!("https://{}", mc.addr);
+    let client = McClient::new(
+        test_token_receiver(),
+        test_common::mock_mc::mc_tls().grpc_connector(),
+    );
 
     let result = client
         .notify_participant_connected(&mc_url, "meeting-1", "user-1", "mh-1", "conn-1")
@@ -162,8 +168,11 @@ async fn test_mc_client_retry_injects_same_traceparent_on_every_attempt() {
     )
     .await;
 
-    let mc_url = format!("http://{}", mc.addr);
-    let client = McClient::new(test_token_receiver());
+    let mc_url = format!("https://{}", mc.addr);
+    let client = McClient::new(
+        test_token_receiver(),
+        test_common::mock_mc::mc_tls().grpc_connector(),
+    );
 
     let span = tracing::info_span!("test_retry_root");
     assert!(span.set_parent(known_remote_context()).is_ok());
@@ -246,7 +255,7 @@ async fn test_inbound_register_meeting_reparents_handler_span_to_injected_trace(
     let mut request = Request::new(RegisterMeetingRequest {
         meeting_id: "otel-inbound-meeting".to_string(),
         mc_id: "otel-inbound-mc".to_string(),
-        mc_grpc_endpoint: "http://mc:50052".to_string(),
+        mc_grpc_endpoint: "https://mc:50052".to_string(),
         egress_streams: Vec::new(),
         selection_rules: None,
         policy_generation: 0,
@@ -318,7 +327,7 @@ async fn test_inbound_register_meeting_no_traceparent_gets_fresh_trace_id() {
     let mut request = Request::new(RegisterMeetingRequest {
         meeting_id: "otel-inbound-meeting-noop".to_string(),
         mc_id: "otel-inbound-mc-noop".to_string(),
-        mc_grpc_endpoint: "http://mc:50052".to_string(),
+        mc_grpc_endpoint: "https://mc:50052".to_string(),
         egress_streams: Vec::new(),
         selection_rules: None,
         policy_generation: 0,

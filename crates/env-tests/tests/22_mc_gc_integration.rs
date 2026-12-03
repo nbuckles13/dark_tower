@@ -202,6 +202,10 @@ async fn test_error_responses_sanitized() {
             let sensitive_patterns = [
                 "grpc://",
                 "gRPC",
+                // Internal gRPC endpoints are `https://<pod-ip>:<port>` (ADR-0041).
+                ":50051",
+                ":50052",
+                ":50053",
                 "postgres://",
                 "DATABASE_URL",
                 "stack trace",

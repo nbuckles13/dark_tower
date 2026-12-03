@@ -160,7 +160,7 @@ mod tests {
         MhCandidate {
             handler_id: id.to_string(),
             webtransport_endpoint: format!("https://{id}:443"),
-            grpc_endpoint: format!("grpc://{id}:50051"),
+            grpc_endpoint: format!("https://{id}:50051"),
             load_ratio: load,
         }
     }
@@ -195,14 +195,14 @@ mod tests {
         let info = MhAssignmentInfo {
             mh_id: "mh-1".to_string(),
             webtransport_endpoint: "https://mh-1:443".to_string(),
-            grpc_endpoint: "grpc://mh-1:50051".to_string(),
+            grpc_endpoint: "https://mh-1:50051".to_string(),
         };
         let by_ref = MhAssignment::from(&info);
         let by_value = MhAssignment::from(info);
         assert_eq!(by_ref, by_value);
         assert_eq!(by_value.mh_id, "mh-1");
         assert_eq!(by_value.webtransport_endpoint, "https://mh-1:443");
-        assert_eq!(by_value.grpc_endpoint, "grpc://mh-1:50051");
+        assert_eq!(by_value.grpc_endpoint, "https://mh-1:50051");
     }
 
     #[test]

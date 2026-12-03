@@ -2,14 +2,20 @@
 //! (ADR-0039 §7; the rule is stated once above `RegisterMHRequest` in
 //! `proto/dark_tower/internal/v1/internal.proto`).
 //!
-//! Two zones, each config-driven (keys in `config.rs`, all REQUIRED):
+//! Two zones:
 //!
-//! - **Client-facing** (`webtransport_endpoint`): scheme `https` only (fixed
-//!   here, deliberately NOT configurable), host in `GC_MH_WT_ALLOWED_HOSTS`
-//!   (exact entries or `.suffix` entries), port in `GC_MH_WT_ALLOWED_PORTS`.
-//! - **Internal** (`grpc_endpoint`): scheme in `GC_MH_GRPC_ALLOWED_SCHEMES`,
-//!   host an IP literal inside `GC_MH_GRPC_ALLOWED_CIDRS`, port in
-//!   `GC_MH_GRPC_ALLOWED_PORTS`.
+//! - **Client-facing** (`webtransport_endpoint`), config-driven (keys in
+//!   `config.rs`, REQUIRED): scheme `https` only (fixed here, deliberately NOT
+//!   configurable), host in `GC_MH_WT_ALLOWED_HOSTS` (exact entries or
+//!   `.suffix` entries), port in `GC_MH_WT_ALLOWED_PORTS`. A browser verifies a
+//!   PUBLIC certificate, which proves a host owns its name, not that it is one
+//!   of our MHs — so which hosts users may be sent to is a list.
+//! - **Internal** (`grpc_endpoint`): canonical form, scheme `https` only
+//!   (ADR-0041 §4) and an IP literal, with no address range or port list. MC dials it over TLS and sends
+//!   nothing unless the endpoint presents the MH service's certificate, which
+//!   is a stronger bound than an address range was: an address an attacker
+//!   controls cannot present that certificate. (ADR-0041 amends ADR-0039 §7:
+//!   the `GC_MH_GRPC_ALLOWED_*` scheme, CIDR and port lists are gone.)
 //!
 //! # Canonical form, not normalisation
 //!
@@ -28,17 +34,9 @@
 //! - an explicit decimal port in 1..=65535 without leading zeros (no implicit
 //!   default port).
 //!
-//! `url::Url` is deliberately not used: it treats `grpc://` as an opaque
-//! scheme (no IP classification) and normalises `https` hosts, so the parsed
-//! value would differ from the stored string the rule compares.
-//!
-//! # What this is not
-//!
-//! The allowlist bounds where MC will send its credential (MC dials
-//! `grpc_endpoint` with its bearer). It is NOT peer authentication and does not
-//! close S6 (`docs/TODO.md` §Media Path Obligations).
+//! `url::Url` is deliberately not used: it normalises `https` hosts, so the
+//! parsed value would differ from the stored string the rule compares.
 
-use ipnet::IpNet;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -47,6 +45,9 @@ use std::str::FromStr;
 /// The only client-facing (WebTransport) scheme. Fixed, not configurable:
 /// browsers dial it, and it is https by definition.
 pub const WT_SCHEME: &str = "https";
+
+/// The only internal (gRPC) scheme: internal links are TLS-only (ADR-0041 §4).
+pub const GRPC_SCHEME: &str = "https";
 
 /// Which registration field an endpoint came from (its zone).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,40 +150,22 @@ struct Endpoint<'a> {
 pub struct MhEndpointAllowlist {
     wt_hosts: Vec<HostEntry>,
     wt_ports: BTreeSet<u16>,
-    grpc_schemes: Vec<String>,
-    grpc_cidrs: Vec<IpNet>,
-    grpc_ports: BTreeSet<u16>,
 }
 
 /// Parsed `GC_MH_WT_ALLOWED_HOSTS`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WtHosts(Vec<HostEntry>);
-/// A parsed port set (`GC_MH_WT_ALLOWED_PORTS`, `GC_MH_GRPC_ALLOWED_PORTS`).
+/// A parsed port set (`GC_MH_WT_ALLOWED_PORTS`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortSet(BTreeSet<u16>);
-/// Parsed `GC_MH_GRPC_ALLOWED_SCHEMES`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SchemeSet(Vec<String>);
-/// Parsed `GC_MH_GRPC_ALLOWED_CIDRS`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CidrSet(Vec<IpNet>);
 
 impl MhEndpointAllowlist {
-    /// Assemble from the five parsed keys.
+    /// Assemble from the two parsed keys.
     #[must_use]
-    pub fn new(
-        wt_hosts: WtHosts,
-        wt_ports: PortSet,
-        grpc_schemes: SchemeSet,
-        grpc_cidrs: CidrSet,
-        grpc_ports: PortSet,
-    ) -> Self {
+    pub fn new(wt_hosts: WtHosts, wt_ports: PortSet) -> Self {
         Self {
             wt_hosts: wt_hosts.0,
             wt_ports: wt_ports.0,
-            grpc_schemes: grpc_schemes.0,
-            grpc_cidrs: grpc_cidrs.0,
-            grpc_ports: grpc_ports.0,
         }
     }
 
@@ -198,11 +181,10 @@ impl MhEndpointAllowlist {
                 field: EndpointField::WebTransport,
                 component,
             })?;
-        self.check_grpc(grpc)
-            .map_err(|component| EndpointRejection {
-                field: EndpointField::Grpc,
-                component,
-            })
+        Self::check_grpc(grpc).map_err(|component| EndpointRejection {
+            field: EndpointField::Grpc,
+            component,
+        })
     }
 
     fn check_wt(&self, endpoint: &str) -> Result<(), RejectedComponent> {
@@ -223,22 +205,22 @@ impl MhEndpointAllowlist {
         Ok(())
     }
 
-    fn check_grpc(&self, endpoint: &str) -> Result<(), RejectedComponent> {
+    /// The internal endpoint: canonical form (it is stored and compared as a
+    /// string by arms 1 and 2), TLS only, and an IP literal. WHICH address it
+    /// names is not checked here — the dial verifies the MH service's
+    /// certificate.
+    fn check_grpc(endpoint: &str) -> Result<(), RejectedComponent> {
         let ep = parse_endpoint(endpoint).ok_or(RejectedComponent::Syntax)?;
         // Whole-token exact equality, never a prefix match.
-        if !self.grpc_schemes.iter().any(|s| s == ep.scheme) {
+        if ep.scheme != GRPC_SCHEME {
             return Err(RejectedComponent::Scheme);
         }
-        // An IP literal only: a DNS name would defeat the CIDR check
-        // (rebinding / resolver control), so it is rejected outright.
-        let Host::Ip(ip) = ep.host else {
+        // An IP literal only: an MH registers its pod IP. A DNS name would hand
+        // the registrant (through the resolver) a say in where MC opens
+        // connections on every call, which a certificate check on the far end
+        // does not take away.
+        if !matches!(ep.host, Host::Ip(_)) {
             return Err(RejectedComponent::Host);
-        };
-        if !self.grpc_cidrs.iter().any(|net| net.contains(&ip)) {
-            return Err(RejectedComponent::Host);
-        }
-        if !self.grpc_ports.contains(&ep.port) {
-            return Err(RejectedComponent::Port);
         }
         Ok(())
     }
@@ -398,7 +380,7 @@ pub fn parse_wt_hosts(raw: &str) -> Result<WtHosts, String> {
         .map(WtHosts)
 }
 
-/// Parse a port set (`GC_MH_WT_ALLOWED_PORTS`, `GC_MH_GRPC_ALLOWED_PORTS`).
+/// Parse a port set (`GC_MH_WT_ALLOWED_PORTS`).
 ///
 /// # Errors
 ///
@@ -414,78 +396,21 @@ pub fn parse_port_set(raw: &str) -> Result<PortSet, String> {
         .map(PortSet)
 }
 
-/// Parse `GC_MH_GRPC_ALLOWED_SCHEMES`.
-///
-/// Grammar only (a lowercase RFC 3986 scheme token), NOT a closed in-code
-/// list: ADR-0039 §7 says the scheme flips "by config only" to a TLS scheme
-/// when S6 mTLS lands, spelling decided then. Today's value is `grpc`, which
-/// means **cleartext h2c, unauthenticated**: no TLS and no peer authentication
-/// of the MH server, so MC's bearer crosses that channel in cleartext (S6).
-///
-/// # Errors
-///
-/// The offending entry, for an empty list or a non-token entry (incl. `*`).
-pub fn parse_scheme_set(raw: &str) -> Result<SchemeSet, String> {
-    split_list(raw)?
-        .into_iter()
-        .map(|entry| {
-            if is_scheme_token(entry) {
-                Ok(entry.to_string())
-            } else {
-                Err(format!(
-                    "entry '{entry}' is not a lowercase URI scheme token"
-                ))
-            }
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(SchemeSet)
-}
-
-/// Parse `GC_MH_GRPC_ALLOWED_CIDRS`.
-///
-/// # Errors
-///
-/// The offending entry, for an empty list, a non-CIDR, a CIDR with host bits
-/// set (a typo must not silently widen the range), or a `/0` wildcard.
-pub fn parse_cidr_set(raw: &str) -> Result<CidrSet, String> {
-    split_list(raw)?
-        .into_iter()
-        .map(|entry| {
-            let net = IpNet::from_str(entry)
-                .map_err(|_| format!("entry '{entry}' is not a CIDR (address/prefix)"))?;
-            if net.trunc() != net {
-                return Err(format!(
-                    "entry '{entry}' has host bits set (did you mean {}?)",
-                    net.trunc()
-                ));
-            }
-            if net.prefix_len() == 0 {
-                return Err(format!("entry '{entry}' is a /0 wildcard"));
-            }
-            Ok(net)
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(CidrSet)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// WT zone: exact gateway IP + `.mh.example.com`, ports 4440/4441.
-    /// gRPC zone: `grpc`, 192.168.0.0/16, port 50053.
+    /// gRPC zone: no list — canonical `https` only.
     fn allowlist() -> MhEndpointAllowlist {
         MhEndpointAllowlist::new(
             parse_wt_hosts("172.18.0.1,.mh.example.com,[2001:db8::1]").unwrap(),
             parse_port_set("4440,4441").unwrap(),
-            parse_scheme_set("grpc").unwrap(),
-            parse_cidr_set("192.168.0.0/16").unwrap(),
-            parse_port_set("50053").unwrap(),
         )
     }
 
     const GOOD_WT: &str = "https://172.18.0.1:4440";
-    const GOOD_GRPC: &str = "grpc://192.168.3.7:50053";
+    const GOOD_GRPC: &str = "https://192.168.3.7:50053";
 
     fn wt(ep: &str) -> Result<(), EndpointRejection> {
         allowlist().check(ep, GOOD_GRPC)
@@ -568,31 +493,38 @@ mod tests {
     #[test]
     fn grpc_zone_table() {
         let cases: &[(&str, Result<(), EndpointRejection>, &str)] = &[
-            ("grpc://192.168.255.254:50053", Ok(()), "inside CIDR"),
-            ("grpc://10.0.0.1:50053", rej(G, H), "outside CIDR"),
+            // No address list (ADR-0041): any canonical https endpoint passes.
+            ("https://192.168.255.254:50053", Ok(()), "an address"),
+            ("https://10.0.0.1:50053", Ok(()), "any address"),
+            ("https://192.168.3.7:50054", Ok(()), "any port"),
             (
-                "grpc://mh.example.com:50053",
+                "https://mh.example.com:50053",
                 rej(G, H),
-                "hostname rejected outright",
+                "a hostname is refused: pod IPs only",
             ),
-            ("https://192.168.3.7:50053", rej(G, S), "scheme not listed"),
+            // TLS only: every plaintext scheme is refused, whole-token.
             (
-                "grpcs://192.168.3.7:50053",
+                "grpc://192.168.3.7:50053",
                 rej(G, S),
-                "prefix-sharing scheme not listed",
+                "the old cleartext scheme",
             ),
-            ("grpc://192.168.3.7:50054", rej(G, P), "port not listed"),
-            ("grpc://192.168.3.7", rej(G, X), "implicit port"),
-            ("grpc://192.168.3.7:50053/", rej(G, X), "trailing slash"),
+            ("http://192.168.3.7:50053", rej(G, S), "http"),
             (
-                "grpc://[::ffff:192.168.3.7]:50053",
+                "httpsx://192.168.3.7:50053",
+                rej(G, S),
+                "prefix-sharing scheme",
+            ),
+            ("https://192.168.3.7", rej(G, X), "implicit port"),
+            ("https://192.168.3.7:50053/", rej(G, X), "trailing slash"),
+            (
+                "https://[::ffff:192.168.3.7]:50053",
                 rej(G, X),
                 "IPv4-mapped IPv6",
             ),
-            ("grpc://[fe80::1%eth0]:50053", rej(G, X), "zone id"),
-            ("grpc://0300.0250.3.7:50053", rej(G, X), "octal IPv4"),
+            ("https://[fe80::1%eth0]:50053", rej(G, X), "zone id"),
+            ("https://0300.0250.3.7:50053", rej(G, X), "octal IPv4"),
             (
-                "grpc://192.168.3:50053",
+                "https://192.168.3:50053",
                 rej(G, X),
                 "short IPv4 (numeric last label)",
             ),
@@ -602,14 +534,11 @@ mod tests {
         }
     }
 
-    /// Cross-zone distinguishing inputs: an address valid in one zone is
-    /// rejected in the other.
+    /// The client-facing zone keeps its list: an internal address is not a
+    /// place users may be sent.
     #[test]
-    fn cross_zone_inputs_rejected() {
-        // The gRPC zone's address presented as a WT endpoint.
+    fn an_internal_address_is_not_a_client_facing_endpoint() {
         assert_eq!(wt("https://192.168.3.7:50053"), rej(W, H));
-        // The WT zone's address presented as a gRPC endpoint.
-        assert_eq!(grpc("grpc://172.18.0.1:4440"), rej(G, H));
     }
 
     #[test]
@@ -617,9 +546,6 @@ mod tests {
         let a = MhEndpointAllowlist::new(
             parse_wt_hosts(".mh.example.com").unwrap(),
             parse_port_set("4440").unwrap(),
-            parse_scheme_set("grpc").unwrap(),
-            parse_cidr_set("192.168.0.0/16").unwrap(),
-            parse_port_set("50053").unwrap(),
         );
         assert!(a.check("https://x.mh.example.com:4440", GOOD_GRPC).is_ok());
         assert_eq!(
@@ -658,30 +584,5 @@ mod tests {
             assert!(parse_port_set(raw).is_err(), "ports {raw:?}");
         }
         assert!(parse_port_set("1,65535").is_ok());
-        for raw in ["", "*", "GRPC", "grpc,", "1grpc", "gr pc"] {
-            assert!(parse_scheme_set(raw).is_err(), "schemes {raw:?}");
-        }
-        assert!(parse_scheme_set("grpc,grpc+tls").is_ok());
-        for raw in [
-            "",
-            "0.0.0.0/0",
-            "::/0",
-            "10.0.0.1/8",
-            "10.0.0/8",
-            "10.0.0.0",
-            "10.0.0.0/33",
-        ] {
-            assert!(parse_cidr_set(raw).is_err(), "cidrs {raw:?}");
-        }
-        assert!(parse_cidr_set("10.0.0.0/8,fd00::/8").is_ok());
-    }
-
-    #[test]
-    fn config_error_names_offending_entry() {
-        let e = parse_cidr_set("10.0.0.1/8").unwrap_err();
-        assert!(
-            e.contains("'10.0.0.1/8'") && e.contains("10.0.0.0/8"),
-            "{e}"
-        );
     }
 }

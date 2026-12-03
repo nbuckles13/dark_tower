@@ -49,7 +49,10 @@ use test_common::wt_client::{connect_and_open_bi, write_mh_connect};
 // ---------------------------------------------------------------------------
 
 fn make_mc_client() -> Arc<McClient> {
-    Arc::new(McClient::new(test_token_receiver()))
+    Arc::new(McClient::new(
+        test_token_receiver(),
+        test_common::mock_mc::mc_tls().grpc_connector(),
+    ))
 }
 
 /// This rig's handler id — the `aud` its dial tokens carry.

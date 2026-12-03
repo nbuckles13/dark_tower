@@ -21,7 +21,7 @@
 //! 3. **`mc_id` and `mc_grpc_endpoint` constructor args.** MC's accept loop
 //!    forwards these (via `MediaRoutingDeps`) to each meeting actor's
 //!    per-handler push worker so it can identify itself to MH; MH has
-//!    no equivalent. Defaulted to `"mc-test"` / `"http://mc-test:50052"`
+//!    no equivalent. Defaulted to `"mc-test"` / `"https://mc-test:50052"`
 //!    matching the deleted `join_tests.rs:213-246` accept-loop fork.
 //!
 //! Otherwise: byte-identical `WebTransportServer::bind() → accept_loop()`
@@ -89,7 +89,7 @@ impl AcceptLoopRig {
             jwt_validator,
             mh_reg_client,
             "mc-test".to_string(),
-            "http://mc-test:50052".to_string(),
+            "https://mc-test:50052".to_string(),
             32,
         )
         .await

@@ -167,10 +167,11 @@ impl MediaHandlerStubHandle {
             .clone()
     }
 
-    /// `http://<addr>`, ready to hand to `MhClient`.
+    /// `https://<addr>`, ready to hand to an `MhClient` built with
+    /// [`mh_tls`]`().grpc_connector()`.
     #[must_use]
     pub fn endpoint(&self) -> String {
-        format!("http://{}", self.addr)
+        format!("https://{}", self.addr)
     }
 
     /// Every `policy_generation` received, in order.
@@ -233,6 +234,16 @@ impl Default for MediaHandlerStubBuilder {
             end_meeting_status: None,
         }
     }
+}
+
+/// The TLS fixture every mock MH serves with and every `MhClient` under test
+/// verifies against: MC dials MH over TLS only (ADR-0041), so the tests do
+/// too. Clients dial 127.0.0.1 and verify the service name.
+///
+/// Call it from within a tokio runtime (the first call loads the fixture).
+pub fn mh_tls() -> &'static common::tls::testing::TestTls {
+    static TLS: std::sync::OnceLock<common::tls::testing::TestTls> = std::sync::OnceLock::new();
+    TLS.get_or_init(|| common::tls::testing::TestTls::new("mh-service.test"))
 }
 
 impl MediaHandlerStubBuilder {
@@ -361,7 +372,7 @@ impl MediaHandlerStubBuilder {
             .await
             .expect("MediaHandlerStub: bind ephemeral port");
         let addr = listener.local_addr().expect("MediaHandlerStub: local_addr");
-        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let incoming = mh_tls().grpc_incoming(listener);
 
         tokio::spawn(async move {
             let _ = tonic::transport::Server::builder()

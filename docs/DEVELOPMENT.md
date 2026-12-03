@@ -644,7 +644,7 @@ export RUST_LOG="info,mc_service=debug"
 # MC reads MC_WEBTRANSPORT_BIND_ADDRESS, not the unprefixed BIND_ADDRESS (which it ignores).
 export MC_WEBTRANSPORT_BIND_ADDRESS="0.0.0.0:4433"
 # Advertised addresses (required). gRPC is what GC dials; WebTransport is what clients dial.
-export MC_GRPC_ADVERTISE_ADDRESS="http://localhost:50052"
+export MC_GRPC_ADVERTISE_ADDRESS="https://localhost:50052"
 export MC_WEBTRANSPORT_ADVERTISE_ADDRESS="https://localhost:4433"
 # TLS for WebTransport (required). Generate with ./scripts/generate-dev-certs.sh.
 export MC_TLS_CERT_PATH="infra/docker/certs/mc-webtransport.crt"
@@ -710,7 +710,7 @@ export RUST_LOG="info,mh_service=debug"
 # MH reads MH_WEBTRANSPORT_BIND_ADDRESS, not the unprefixed BIND_ADDRESS (which it ignores).
 export MH_WEBTRANSPORT_BIND_ADDRESS="0.0.0.0:4434"
 # Advertised addresses (required). gRPC is what MC dials; WebTransport is what clients dial.
-export MH_GRPC_ADVERTISE_ADDRESS="grpc://localhost:50053"
+export MH_GRPC_ADVERTISE_ADDRESS="https://localhost:50053"
 export MH_WEBTRANSPORT_ADVERTISE_ADDRESS="https://localhost:4434"
 # TLS for WebTransport (required). Generate with ./scripts/generate-dev-certs.sh.
 export MH_TLS_CERT_PATH="infra/docker/certs/mh-webtransport.crt"

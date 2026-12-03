@@ -69,7 +69,7 @@ impl TestServer {
             Arc::clone(&stack.jwt_validator),
             Arc::clone(&stack.mh_reg_client) as Arc<dyn MhRegistrationClient>,
             "mc-test".to_string(),
-            "http://mc-test:50052".to_string(),
+            "https://mc-test:50052".to_string(),
             32,
         )
         .await;
@@ -1165,8 +1165,8 @@ async fn test_first_participant_triggers_register_meeting() {
     );
     assert_eq!(calls[0].meeting_id, "meeting-reg");
     assert_eq!(calls[0].mc_id, "mc-test");
-    assert_eq!(calls[0].mc_grpc_endpoint, "http://mc-test:50052");
-    assert_eq!(calls[0].mh_grpc_endpoint, "http://mh-test-1:50053");
+    assert_eq!(calls[0].mc_grpc_endpoint, "https://mc-test:50052");
+    assert_eq!(calls[0].mh_grpc_endpoint, "https://mh-test-1:50053");
 }
 
 // ============================================================================
@@ -1302,6 +1302,6 @@ async fn test_join_multiple_mh_handlers_offers_the_full_set_and_registers_all() 
     );
     let grpc_endpoints: std::collections::HashSet<String> =
         calls.iter().map(|c| c.mh_grpc_endpoint.clone()).collect();
-    assert!(grpc_endpoints.contains("http://mh-alpha:50053"));
-    assert!(grpc_endpoints.contains("http://mh-beta:50053"));
+    assert!(grpc_endpoints.contains("https://mh-alpha:50053"));
+    assert!(grpc_endpoints.contains("https://mh-beta:50053"));
 }

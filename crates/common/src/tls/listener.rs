@@ -24,11 +24,12 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Completed connections waiting for the server to take them.
 const ACCEPT_QUEUE: usize = 64;
-/// Connections that may be between `accept(2)` and being handed to the server
-/// at once. Beyond it the loop stops accepting and the kernel backlog applies,
-/// as it does for a plain listener: peers that connect and say nothing can hold
-/// at most this many sockets and tasks, each for at most [`HANDSHAKE_TIMEOUT`].
-const MAX_PENDING_CONNECTIONS: usize = 512;
+/// Connections that may be mid-handshake (or waiting to be handed to the
+/// server) at once. A connection accepted beyond this is dropped at once, not
+/// queued: peers that connect and say nothing can hold at most this many
+/// sockets and tasks, each for at most [`HANDSHAKE_TIMEOUT`], and they never
+/// make a real client WAIT behind them — the loop keeps accepting.
+const MAX_PENDING_CONNECTIONS: usize = 4096;
 /// Pause after a failed `accept(2)` (for example out of file descriptors), so
 /// the loop does not spin.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
@@ -167,11 +168,6 @@ async fn accept_loop(
 ) {
     let pending = Arc::new(Semaphore::new(MAX_PENDING_CONNECTIONS));
     loop {
-        // Held from before the accept until the connection is handed over or
-        // dropped. The semaphore is never closed.
-        let Ok(permit) = Arc::clone(&pending).acquire_owned().await else {
-            return;
-        };
         let (stream, remote) = match tcp.accept().await {
             Ok(accepted) => accepted,
             Err(error) => {
@@ -179,6 +175,16 @@ async fn accept_loop(
                 tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                 continue;
             }
+        };
+        // Held until the connection is handed over or dropped. Never awaited:
+        // accepting must not stall behind slow handshakes.
+        let Ok(permit) = Arc::clone(&pending).try_acquire_owned() else {
+            tracing::warn!(target: "common.tls", limit = MAX_PENDING_CONNECTIONS, "too many pending TLS handshakes; dropping a new connection");
+            events.emit(TlsEvent::HandshakeFailed {
+                side: Side::Server,
+                reason: HandshakeFailure::Other,
+            });
+            continue;
         };
         // What tonic and hyper set on their own TCP listeners; without it small
         // responses wait on Nagle.

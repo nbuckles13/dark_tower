@@ -63,7 +63,7 @@ fn req_with_bearer(token: Option<&str>) -> Request<RegisterMeetingRequest> {
     let mut request = Request::new(RegisterMeetingRequest {
         meeting_id: "meeting-auth-test".to_string(),
         mc_id: "mc-auth-test".to_string(),
-        mc_grpc_endpoint: "http://mc-auth-test:50052".to_string(),
+        mc_grpc_endpoint: "https://mc-auth-test:50052".to_string(),
         egress_streams: Vec::new(),
         selection_rules: None,
         policy_generation: 0,
@@ -146,7 +146,7 @@ async fn valid_mc_token_over_grpc_succeeds_and_reaches_handler() {
             .get_mc_endpoint("meeting-auth-test")
             .await
             .as_deref(),
-        Some("http://mc-auth-test:50052"),
+        Some("https://mc-auth-test:50052"),
     );
 
     snap.counter("mh_jwt_validations_total")

@@ -870,7 +870,7 @@ pub fn mh_handler(mh_id: &str) -> MhEndpointInfo {
     MhEndpointInfo {
         mh_id: mh_id.to_string(),
         webtransport_endpoint: format!("wt://{mh_id}:4433"),
-        grpc_endpoint: format!("http://{mh_id}:50053"),
+        grpc_endpoint: format!("https://{mh_id}:50053"),
     }
 }
 
@@ -1174,7 +1174,7 @@ pub fn join_media_configured(
             mh_client,
             policy_generations: Arc::new(PolicyGenerations::new()),
             mc_id: "mc-test".to_string(),
-            mc_grpc_endpoint: "http://mc-test:50052".to_string(),
+            mc_grpc_endpoint: "https://mc-test:50052".to_string(),
             stream_policy: mc_service::media_signaling::MediaStreamPolicy::new(
                 client_media_config().audio_encoding,
                 client_media_config().video_encoding,

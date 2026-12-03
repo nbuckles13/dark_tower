@@ -117,7 +117,7 @@ fn request(meeting_id: &str) -> AssignMeetingWithMhRequest {
         mh_assignments: vec![MhAssignment {
             mh_id: "mh-a".to_string(),
             webtransport_endpoint: "wt://mh-a:4433".to_string(),
-            grpc_endpoint: "http://mh-a:50053".to_string(),
+            grpc_endpoint: "https://mh-a:50053".to_string(),
         }],
         requesting_gc_id: "gc-test".to_string(),
         assignment_id: ::common::meeting_lifecycle::AssignmentId::new_v4().to_string(),

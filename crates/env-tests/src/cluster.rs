@@ -119,15 +119,19 @@ pub const AC_TLS_NAME: &str = "ac-service.dark-tower.svc.cluster.local";
 /// [`AC_TLS_NAME`].
 pub const GC_TLS_NAME: &str = "gc-service.dark-tower.svc.cluster.local";
 
-/// The internal CA bundle, read once from the cluster (the ConfigMap
-/// trust-manager publishes; the same one every in-cluster client mounts).
+/// The DNS name MH's internal certificate is verified for. Copies and guard as
+/// [`AC_TLS_NAME`] (here the other copy is MC's `MH_GRPC_TLS_NAME`).
+pub const MH_TLS_NAME: &str = "mh-service.dark-tower.svc.cluster.local";
+
+/// The internal CA bundle (PEM), read once from the cluster: the ConfigMap
+/// trust-manager publishes, the same one every in-cluster client mounts.
 ///
 /// # Panics
 ///
 /// PRECONDITION: `kubectl` cannot read it, or it holds no certificate.
-pub fn internal_ca_certificates() -> &'static [reqwest::Certificate] {
-    static CERTS: std::sync::OnceLock<Vec<reqwest::Certificate>> = std::sync::OnceLock::new();
-    CERTS.get_or_init(|| {
+pub fn internal_ca_bundle_pem() -> &'static [u8] {
+    static PEM: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    PEM.get_or_init(|| {
         let output = std::process::Command::new("kubectl")
             .args([
                 "get",
@@ -146,7 +150,23 @@ pub fn internal_ca_certificates() -> &'static [reqwest::Certificate] {
             crate::NAMESPACE,
             String::from_utf8_lossy(&output.stderr).trim()
         );
-        let certs = reqwest::Certificate::from_pem_bundle(&output.stdout)
+        assert!(
+            !output.stdout.is_empty(),
+            "PRECONDITION: the internal CA bundle is empty"
+        );
+        output.stdout
+    })
+}
+
+/// [`internal_ca_bundle_pem`] as reqwest root certificates.
+///
+/// # Panics
+///
+/// PRECONDITION: the bundle is unreadable or holds no certificate.
+pub fn internal_ca_certificates() -> &'static [reqwest::Certificate] {
+    static CERTS: std::sync::OnceLock<Vec<reqwest::Certificate>> = std::sync::OnceLock::new();
+    CERTS.get_or_init(|| {
+        let certs = reqwest::Certificate::from_pem_bundle(internal_ca_bundle_pem())
             .unwrap_or_else(|e| panic!("PRECONDITION: the internal CA bundle is not PEM: {e}"));
         assert!(
             !certs.is_empty(),
@@ -154,6 +174,67 @@ pub fn internal_ca_certificates() -> &'static [reqwest::Certificate] {
         );
         certs
     })
+}
+
+/// A tonic channel to an internal gRPC server reached at a forwarded address
+/// (`https://127.0.0.1:<port>`), over TLS 1.3, with the server's certificate
+/// verified against the internal CA bundle FOR `service_name` — the same rule
+/// every internal client follows (ADR-0041 §2): dial the address, verify the
+/// service. The suite links no service crate, so this is its own small
+/// connector rather than `common::tls`; that also means it checks the servers
+/// with an independent implementation.
+///
+/// # Errors
+///
+/// A description of the URL, TCP, TLS or HTTP/2 failure.
+pub async fn connect_internal_grpc(
+    url: &str,
+    service_name: &'static str,
+    connect_timeout: Duration,
+    rpc_timeout: Duration,
+) -> Result<tonic::transport::Channel, String> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(internal_ca_bundle_pem()) {
+        roots
+            .add(cert.map_err(|e| format!("internal CA bundle: {e}"))?)
+            .map_err(|e| format!("internal CA bundle: {e}"))?;
+    }
+    let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|e| e.to_string())?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let server_name = ServerName::try_from(service_name).map_err(|e| e.to_string())?;
+
+    tonic::transport::Endpoint::from_shared(url.to_owned())
+        .map_err(|e| e.to_string())?
+        .connect_timeout(connect_timeout)
+        .timeout(rpc_timeout)
+        .connect_with_connector(tower::service_fn(move |uri: tonic::transport::Uri| {
+            let connector = connector.clone();
+            let server_name = server_name.clone();
+            async move {
+                let host = uri.host().unwrap_or_default().to_owned();
+                let port = uri.port_u16().unwrap_or(443);
+                let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+                let tls = connector.connect(server_name, tcp).await?;
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(tls))
+            }
+        }))
+        .await
+        .map_err(|e| {
+            format!(
+                "{e}: {}",
+                std::error::Error::source(&e).map_or_else(String::new, ToString::to_string)
+            )
+        })
 }
 
 /// A client builder for the suite's calls to internal services over TLS

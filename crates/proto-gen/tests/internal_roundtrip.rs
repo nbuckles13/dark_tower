@@ -123,7 +123,7 @@ fn egress_stream_carries_edge_and_behaviours_in_one_message() {
     let req = RegisterMeetingRequest {
         meeting_id: "meeting-1".to_string(),
         mc_id: "mc-1".to_string(),
-        mc_grpc_endpoint: "http://mc:50052".to_string(),
+        mc_grpc_endpoint: "https://mc:50052".to_string(),
         egress_streams: vec![EgressStream {
             egress_stream_id: 9,
             subscriber: Some(SubscriberSlot {
@@ -177,7 +177,7 @@ fn empty_egress_stream_set_is_legal_and_survives() {
     let req = RegisterMeetingRequest {
         meeting_id: "meeting-1".to_string(),
         mc_id: "mc-1".to_string(),
-        mc_grpc_endpoint: "http://mc:50052".to_string(),
+        mc_grpc_endpoint: "https://mc:50052".to_string(),
         egress_streams: Vec::new(),
         selection_rules: None,
         policy_generation: 1,
@@ -202,7 +202,7 @@ fn selection_rules_presence_is_distinguishable_from_absence() {
     let base = RegisterMeetingRequest {
         meeting_id: "meeting-1".to_string(),
         mc_id: "mc-1".to_string(),
-        mc_grpc_endpoint: "http://mc:50052".to_string(),
+        mc_grpc_endpoint: "https://mc:50052".to_string(),
         egress_streams: Vec::new(),
         selection_rules: None,
         policy_generation: 1,
@@ -241,7 +241,7 @@ fn applied_generation_is_independent_of_the_requested_generation() {
     let sent = roundtrip(&RegisterMeetingRequest {
         meeting_id: "meeting-1".to_string(),
         mc_id: "mc-1".to_string(),
-        mc_grpc_endpoint: "http://mc:50052".to_string(),
+        mc_grpc_endpoint: "https://mc:50052".to_string(),
         egress_streams: Vec::new(),
         selection_rules: None,
         policy_generation: 7,
@@ -424,7 +424,7 @@ fn populated_request() -> RegisterMeetingRequest {
     RegisterMeetingRequest {
         meeting_id: "meeting-1".to_string(),
         mc_id: "mc-1".to_string(),
-        mc_grpc_endpoint: "http://mc:50052".to_string(),
+        mc_grpc_endpoint: "https://mc:50052".to_string(),
         egress_streams: vec![EgressStream {
             egress_stream_id: 1,
             subscriber: Some(SubscriberSlot {
@@ -1241,7 +1241,7 @@ fn default_acquire_response_carries_no_assignment() {
     let granted = MhAssignment {
         mh_id: "mh-c".to_string(),
         webtransport_endpoint: "https://mh-c.example:443".to_string(),
-        grpc_endpoint: "grpc://10.0.0.3:50053".to_string(),
+        grpc_endpoint: "https://10.0.0.3:50053".to_string(),
     };
     let out = roundtrip(&AcquireMediaHandlerResponse {
         assignment: Some(granted.clone()),

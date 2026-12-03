@@ -349,14 +349,11 @@ mod integration_tests {
         MhEndpointAllowlist::new(
             p::parse_wt_hosts(".mh.test").unwrap(),
             p::parse_port_set("4440").unwrap(),
-            p::parse_scheme_set("grpc").unwrap(),
-            p::parse_cidr_set("10.244.0.0/16").unwrap(),
-            p::parse_port_set("50053").unwrap(),
         )
     }
 
     const WT: &str = "https://mh.mh.test:4440";
-    const GRPC: &str = "grpc://10.244.0.1:50053";
+    const GRPC: &str = "https://10.244.0.1:50053";
 
     fn service(pool: PgPool) -> MhService {
         MhService::new(Arc::new(pool), &registry(2500), allowlist())

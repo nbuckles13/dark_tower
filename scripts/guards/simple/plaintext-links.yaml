@@ -38,24 +38,20 @@ pending:
     because: "OTLP (row 11)"
   - file: infra/services/mc-service/mc-0-deployment.yaml
     rule: plaintext-url
-    count: 2
-    because: "advertised MC gRPC endpoint (row 5); Redis (row 10)"
+    count: 1
+    because: "Redis (row 10)"
   - file: infra/services/mc-service/mc-0-deployment.yaml
     rule: tls-verification-off
     count: 2
     because: "MC probes `scheme: HTTP` (row 6)"
   - file: infra/services/mc-service/mc-1-deployment.yaml
     rule: plaintext-url
-    count: 2
-    because: "advertised MC gRPC endpoint (row 5); Redis (row 10)"
+    count: 1
+    because: "Redis (row 10)"
   - file: infra/services/mc-service/mc-1-deployment.yaml
     rule: tls-verification-off
     count: 2
     because: "MC probes `scheme: HTTP` (row 6)"
-  - file: infra/services/mh-service/deployment.yaml
-    rule: plaintext-url
-    count: 1
-    because: "advertised MH gRPC endpoint (row 5)"
   - file: infra/services/mh-service/deployment.yaml
     rule: tls-verification-off
     count: 2

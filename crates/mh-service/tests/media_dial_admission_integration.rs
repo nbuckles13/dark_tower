@@ -90,7 +90,10 @@ impl Suite {
 
     async fn build(replies: SenderReplies, gated: bool, behavior: MockBehavior) -> Self {
         let sm = SessionManagerHandle::new_for_tests(mh_test_utils::admission::never_binding());
-        let mc_client = Arc::new(McClient::new(test_token_receiver()));
+        let mc_client = Arc::new(McClient::new(
+            test_token_receiver(),
+            test_common::mock_mc::mc_tls().grpc_connector(),
+        ));
         let wt = AcceptLoopRig::start_with(
             sm.clone(),
             mc_client,
@@ -154,7 +157,7 @@ impl Suite {
                 meeting.to_string(),
                 MeetingRegistration {
                     mc_id: "mc-dial-test".to_string(),
-                    mc_grpc_endpoint: format!("http://{}", self.mc.addr),
+                    mc_grpc_endpoint: format!("https://{}", self.mc.addr),
                     heartbeat_interval: mh_test_utils::media_policy::TEST_HEARTBEAT_INTERVAL,
                     registered_at: Instant::now(),
                     media_dial_key: MediaDialKey::from_wire(key).unwrap(),

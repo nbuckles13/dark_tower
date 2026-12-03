@@ -1705,35 +1705,30 @@ if [[ -n "$REAL_KUBECTL" ]]; then
   # GC's RegisterMH endpoint allowlists (GC-2) land in the RENDERED gc-service-config, and the
   # GC Deployment references that merged generation. Every expectation is read from the
   # artifact that owns it in THIS run, never typed: hosts = the fixture gateway this case
-  # built GW_KIND_CONFIG for; ports = the slot table's; CIDR = the kind config's podSubnet
-  # (kind_pod_subnet, itself pinned to the file in D2d); gRPC port = the MH template's
-  # MH_GRPC_ADVERTISE_ADDRESS read from the plain root render's mh-template (not via
-  # gc_mh_allowlist_literals; MC's grpc://$(POD_IP):<port> must not leak in).
+  # built GW_KIND_CONFIG for; ports = the slot table's. (The internal gRPC endpoint has no
+  # allowlist to render: ADR-0041.)
   # gc_allow_case <label> <render-dir> <gateway> <slot-rows> <kind-config>
   gc_allow_case() {
-    local label="$1" rdir="$2" gw="$3" rows="$4" kcfg="$5" json cm data dep_refs want_ports want_cidr want_grpc key want got
+    local label="$1" rdir="$2" gw="$3" rows="$4" kcfg="$5" json cm data dep_refs want_ports key want got
     json="$(src_run "$DEPLOY" 'yaml_docs_to_json' < "${rdir}.yaml")"
     cm="$(jq -r 'select(.kind == "ConfigMap" and (.metadata.name | startswith("gc-service-config-"))) | .metadata.name' <<< "$json")"
     assert_rc "${label}-gc-config-exactly-one" 0 "$([[ "$(grep -c . <<< "$cm")" -eq 1 ]] && echo 0 || echo "1 (${cm})")"
     data="$(jq -c --arg n "$cm" 'select(.kind == "ConfigMap" and .metadata.name == $n) | .data' <<< "$json")"
     want_ports="$(awk '{print $2}' <<< "$rows" | sort -n -u | paste -sd, -)"
-    want_cidr="$(awk '/^[[:space:]]*podSubnet:/ { gsub(/"/, "", $2); print $2; exit }' "$kcfg")"
-    want_grpc="$(src_run "$DEPLOY" 'yaml_docs_to_json' < "${RWORK}/root.yaml" \
-      | jq -r 'select(.kind == "Deployment" and .metadata.name == "mh-template") | .spec.template.spec.containers[].env[]? | select(.name == "MH_GRPC_ADVERTISE_ADDRESS") | .value' \
-      | sed -nE 's#^[a-z][a-z0-9+]*://\$\(POD_IP\):([0-9]+)$#\1#p')"
-    # Input controls: each expectation was actually read (non-empty, well-formed).
+    # Input control: the expectation was actually read (non-empty, well-formed).
     assert_rc "${label}-gc-allow-expectations-read" 0 \
-      "$([[ "$want_ports" =~ ^[0-9]+(,[0-9]+)+$ && "$want_cidr" =~ ^[0-9.]+/[0-9]+$ && "$want_grpc" =~ ^[0-9]+$ ]] && echo 0 || echo "1 (ports='${want_ports}' cidr='${want_cidr}' grpc='${want_grpc}')")"
-    for key in GC_MH_WT_ALLOWED_HOSTS GC_MH_WT_ALLOWED_PORTS GC_MH_GRPC_ALLOWED_CIDRS GC_MH_GRPC_ALLOWED_PORTS; do
+      "$([[ "$want_ports" =~ ^[0-9]+(,[0-9]+)+$ ]] && echo 0 || echo "1 (ports='${want_ports}')")"
+    for key in GC_MH_WT_ALLOWED_HOSTS GC_MH_WT_ALLOWED_PORTS; do
       case "$key" in
         GC_MH_WT_ALLOWED_HOSTS) want="$gw" ;;
         GC_MH_WT_ALLOWED_PORTS) want="$want_ports" ;;
-        GC_MH_GRPC_ALLOWED_CIDRS) want="$want_cidr" ;;
-        GC_MH_GRPC_ALLOWED_PORTS) want="$want_grpc" ;;
       esac
       got="$(jq -r --arg k "$key" '.[$k] // "<absent>"' <<< "$data")"
       assert_rc "${label}-gc-${key}" 0 "$([[ -n "$want" && "$got" == "$want" ]] && echo 0 || echo "1 (got '${got}', want '${want}')")"
     done
+    # ADR-0041: the internal gRPC endpoint has no allowlist — no scheme, CIDR or port key
+    # reaches GC (the dial verifies the MH service's certificate instead).
+    assert_rc "${label}-gc-no-internal-endpoint-allowlist" 0 "$(jq -e 'keys | any(startswith("GC_MH_GRPC_ALLOWED"))' <<< "$data" >/dev/null && echo 1 || echo 0)"
     # A merge, not a replace: a base key survives (positive control on the base data).
     assert_rc "${label}-gc-config-base-keys-kept" 0 "$(jq -e '.BIND_ADDRESS // empty | length > 0' <<< "$data" >/dev/null && echo 0 || echo 1)"
     # The GC Deployment's configMapKeyRefs all name THIS generation (the merge rolls GC).
@@ -1798,22 +1793,6 @@ if [[ -n "$REAL_KUBECTL" ]]; then
   static_host="$(awk '/listenAddress:/ { gsub(/"/, "", $2); print $2 }' "$STATIC_KIND_CONFIG" | sort -u)"
   assert_rc "static-gc-allow-host-read" 0 "$([[ "$(grep -c . <<< "$static_host")" -eq 1 ]] && echo 0 || echo "1 (${static_host})")"
   gc_allow_case "static" "${RWORK}/static-r" "$static_host" "$static_rows" "$STATIC_KIND_CONFIG"
-  # The gRPC port is DERIVED from the MH template: a malformed or missing
-  # MH_GRPC_ADVERTISE_ADDRESS fails the render loudly, naming the function (never a default).
-  for c in \
-    "no-port|s#value: \"grpc://\$(POD_IP):[0-9]*\"#value: \"grpc://\$(POD_IP)\"#" \
-    "hostname|s#value: \"grpc://\$(POD_IP):#value: \"grpc://mh.local:#" \
-    "missing|/name: MH_GRPC_ADVERTISE_ADDRESS/,+1d"; do
-    IFS='|' read -r cname cexpr <<< "$c"
-    GCP="${RWORK}/gcadv-${cname}"; deploy_tree_copy "$GCP"
-    sed -i -e "$cexpr" "$GCP/infra/services/mh-service/deployment.yaml"
-    # Control: the mutation actually changed the file (else the case is vacuous).
-    assert_rc "gc-allow-bad-grpc-advertise-${cname}-mutated" 1 "$(cmp -s "$GCP/infra/services/mh-service/deployment.yaml" "${REPO_ROOT}/infra/services/mh-service/deployment.yaml" && echo 0 || echo 1)"
-    GCW="${RWORK}/gcadv-${cname}-wrap"; mkdir -p "$GCW"
-    out="$(src_run -u DT_HOST_GATEWAY_IP -u DT_KIND_CONFIG "$GCP/infra/kind/scripts/deploy.sh" "$RUN_RENDER" "$GCW" 2>&1)"
-    assert_rc "gc-allow-bad-grpc-advertise-${cname}-rejected" 1 "$?"
-    assert_status "gc-allow-bad-grpc-advertise-${cname}-named" "gc_mh_allowlist_literals: the mh-template Deployment must carry exactly one MH_GRPC_ADVERTISE_ADDRESS" "$out"
-  done
   # S4a: a Kind-loaded first-party image is never pulled.
   pull_policies="$(grep -A1 'image: localhost/' <<< "$static_r" | grep -o 'imagePullPolicy: [A-Za-z]*' | sort -u)"
   assert_rc "wrapper-pullpolicy-never" 0 "$([[ "$pull_policies" == "imagePullPolicy: Never" ]] && echo 0 || echo "1 (${pull_policies})")"
@@ -1894,9 +1873,6 @@ if [[ -n "$REAL_KUBECTL" ]]; then
     assert_rc "mh-slot-table-${cname}-rejected" 1 "$crc"
     assert_status "mh-slot-table-${cname}-named" "$cmsg" "$cout"
   done
-  # The pod subnet comes from the SAME kind config (GC-2's CIDR input), never retyped.
-  subnet="$(src_run -u DT_KIND_CONFIG "$DEPLOY" 'kind_pod_subnet')"
-  assert_rc "kind-pod-subnet-read" 0 "$([[ "$subnet" =~ ^[0-9.]+/[0-9]+$ ]] && grep -qF "podSubnet: \"${subnet}\"" "$STATIC_KIND_CONFIG" && echo 0 || echo "1 (${subnet})")"
 
   # The template, from the SAME wrapper render deploy applies (D2b's static wrapper).
   docs="$(src_run "$DEPLOY" 'render_env_root_json "${ARGS[0]}"' "$STATIC")"
@@ -2933,6 +2909,18 @@ gc_tls_names="$(
 assert_rc "gc-tls-name-four-copies-found" 4 "$(grep -c . <<< "$gc_tls_names")"
 assert_rc "gc-tls-name-copies-agree" 1 "$(sort -u <<< "$gc_tls_names" | grep -c .)"
 assert_rc "gc-tls-name-is-on-the-certificate" 0 "$(grep -qxF "    - $(head -n1 <<< "$gc_tls_names")" "${REPO_ROOT}/infra/services/gc-service/certificate.yaml" && echo 0 || echo 1)"
+# MC and MH are dialled at pod IPs and verified by the name in the DIALLER's config
+# (MC_GRPC_TLS_NAME in GC and MH, MH_GRPC_TLS_NAME in MC; the env-tests' copy for MH).
+# Each must be a name on the dialled service's certificate, and the copies must agree.
+cfg_val() { sed -nE "s/^$2=(.*)\$/\1/p" "${REPO_ROOT}/infra/services/$1/config.env"; }
+mc_tls_names="$(cfg_val gc-service MC_GRPC_TLS_NAME; cfg_val mh-service MC_GRPC_TLS_NAME)"
+mh_tls_names="$(cfg_val mc-service MH_GRPC_TLS_NAME; sed -nE 's/^pub const MH_TLS_NAME: &str = "([^"]+)";$/\1/p' "${REPO_ROOT}/crates/env-tests/src/cluster.rs")"
+for pair in "mc|${mc_tls_names}" "mh|${mh_tls_names}"; do
+  svc="${pair%%|*}"; names="${pair#*|}"
+  assert_rc "${svc}-tls-name-two-copies-found" 2 "$(grep -c . <<< "$names")"
+  assert_rc "${svc}-tls-name-copies-agree" 1 "$(sort -u <<< "$names" | grep -c .)"
+  assert_rc "${svc}-tls-name-is-on-the-certificate" 0 "$(grep -qxF "    - $(head -n1 <<< "$names")" "${REPO_ROOT}/infra/services/${svc}-service/certificate.yaml" && echo 0 || echo 1)"
+done
 
 # service_host_url DERIVES the address (render nodePort -> kind-config host mapping): a devloop
 # cluster's config moves it to the gateway, and a config that does not publish the node port is
