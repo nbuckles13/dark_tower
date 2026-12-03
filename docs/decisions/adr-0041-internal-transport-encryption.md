@@ -123,7 +123,9 @@ Service tokens and scopes stay as ADR-0003 defines them. Two things change.
 - **A caller now requests a separate token for each service it calls, carrying only that
   recipient's scope**, using the token endpoint's existing `scope` parameter. A token received
   by MC is then useless at any other service class.
-- No new claim and no AC change; each service's token manager holds one token per peer.
+- No new claim; each service's token manager holds one token per peer.
+- AC enforces it rather than trusting callers: a service token carries at most one
+  `service.write.*` scope. A request that omits `scope` or names several is refused.
 
 What stays true: a token is a bearer credential. A compromised service that receives one can
 replay it to other instances of its own class until it expires.
@@ -131,8 +133,8 @@ replay it to other instances of its own class until it expires.
 **Deployed services hold no client secret.** GC, MC and MH authenticate to AC with their pod's
 Kubernetes service account token instead of `client_id` / `client_secret`:
 
-- GC, MC and MH each run as their own ServiceAccount (today every workload runs as
-  `default`). A client record's subject must be unique and must not be a `default` account;
+- GC, MC and MH each run as their own ServiceAccount (today they and the datastores run
+  as `default`). A client record's subject must be unique and must not be a `default` account;
   AC refuses to store or match otherwise.
 - Each pod mounts a projected service account token with audience `ac-service`. The kubelet
   issues it, rotates it (1-hour lifetime) and binds it to the pod; nothing is stored in git, a
@@ -290,7 +292,7 @@ listener's probes and Prometheus scrape config, manifests, tests, runbooks and T
 | 4 | GC listeners (HTTP 8080, gRPC 50051) on TLS: MC/MH → GC clients; GC probes and scrape; Vite proxy and env-tests for GC | ❌ Pending | |
 | 5 | MC and MH gRPC listeners (50052, 50053) on TLS: GC → MC, MC → MH and MH → MC dials with the expected service name; TLS-only registered endpoints; delete GC's internal MH endpoint allowlists (`GC_MH_GRPC_ALLOWED_*`: config, policy, tests, slot-model guard) and mark ADR-0039 §7 amended | ❌ Pending | S6 encryption half |
 | 6 | MC and MH health/metrics listeners (8081, 8083) on TLS; probes; scrape | ❌ Pending | |
-| 7 | One token per recipient (§3) in GC, MC, MH | ❌ Pending | |
+| 7 | One token per recipient (§3) in GC, MC, MH; AC refuses a service token with more than one `service.write.*` scope | ❌ Pending | |
 | 8 | Service account authentication (§3): per-service ServiceAccounts; AC assertion path, TokenReview RBAC and API-server egress; client record subject; projected token mounts; GC/MC/MH token managers; delete their client secrets and seeded hashes; `iterate.sh` host-run uses `kubectl create token` | ❌ Pending | after row 3 |
 | 9 | Postgres: server TLS and key permissions; clients on `verify-full`; db-migrate image with a TLS backend; reload sidecar | ❌ Pending | |
 | 10 | Redis | ❌ Pending | |
@@ -318,7 +320,8 @@ listener's probes and Prometheus scrape config, manifests, tests, runbooks and T
 - **Per-pod server certificates** (pod IP or pod UID in the SAN). Not needed to verify the
   service class, and pod IPs are reused and shared under `hostNetwork`.
 - **A new `aud` claim for audience restriction.** Not needed: scopes are already per recipient,
-  so one token per recipient with one scope achieves it with no AC change.
+  so one token per recipient with one scope achieves it; AC only has to refuse
+  multi-recipient tokens.
 - **Keeping the dev certificate script (`scripts/generate-dev-certs.sh`) for internal
   certificates.** Rejected: production would need a different mechanism, and it has no renewal.
 - **Keeping a plaintext or permissive mode during rollout.** Rejected by the brief; nothing is
