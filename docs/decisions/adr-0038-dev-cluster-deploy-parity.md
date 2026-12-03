@@ -267,7 +267,7 @@ Until then, today's behaviour (a full rebuild on every gate) stays: slow but cor
   (`provision.sh`), not in Rust: ONE render (`blueprint_render`) serves the check, the build and
   deploy's own guard (`provision.sh --check`), for the helper and the host alike.
 - **What the render contains.** The rendered kind config (the helper's per-slug render via
-  `DT_KIND_CONFIG`), `kind version` (which pins the node image), the provider, every
+  `DT_KIND_CONFIG`), `kind version`, the node image pin (`KIND_NODE_IMAGE` in provision.sh), the provider, every
   `PROVISION_INPUT` hashed whole (`provision.sh`, `lib/common.sh`, the TLS recipe
   `scripts/generate-dev-certs.sh`, and `infra/services/postgres/secret.yaml`, from which AC's
   `DATABASE_URL` is derived so the credential has one owner), and the PUBLIC MC/MH WebTransport

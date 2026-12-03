@@ -26,7 +26,8 @@ brew install kind
 go install sigs.k8s.io/kind@latest
 
 # Or download binary
-curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.20.0/kind-linux-amd64
+# (v0.33.0 or newer: provision.sh pins a Kubernetes 1.35 node image)
+curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
 chmod +x ./kind
 sudo mv ./kind /usr/local/bin/kind
 

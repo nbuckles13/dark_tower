@@ -106,12 +106,6 @@ ${MH_SLOT_PORT_MAPPINGS}
         listenAddress: "${HOST_GATEWAY_IP}"
         protocol: TCP
 
-# Use containerd as the container runtime
-containerdConfigPatches:
-  - |-
-    [plugins."io.containerd.grpc.v1.cri".registry.mirrors."localhost:5001"]
-      endpoint = ["http://kind-registry:5000"]
-
 # Networking configuration for Calico
 networking:
   # K8s API bound to host-gateway IP (ADR-0030).

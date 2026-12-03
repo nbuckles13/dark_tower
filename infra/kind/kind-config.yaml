@@ -114,12 +114,6 @@ nodes:
         listenAddress: "127.0.0.1"
         protocol: UDP
 
-# Use containerd as the container runtime
-containerdConfigPatches:
-  - |-
-    [plugins."io.containerd.grpc.v1.cri".registry.mirrors."localhost:5001"]
-      endpoint = ["http://kind-registry:5000"]
-
 # Networking configuration for Calico
 networking:
   # Pod subnet - must match Calico's default
