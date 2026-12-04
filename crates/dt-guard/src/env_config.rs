@@ -361,6 +361,8 @@ const NO_POD_SPEC_KINDS: &[&str] = &[
     "ServiceAccount",
     "Role",
     "RoleBinding",
+    // A binding to a built-in ClusterRole (ADR-0041 §3: AC's TokenReview right).
+    "ClusterRoleBinding",
     "Ingress",
     "HorizontalPodAutoscaler",
     // cert-manager Certificate (ADR-0041 §1): a request for a TLS Secret, no pod template.

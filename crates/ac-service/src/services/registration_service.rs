@@ -415,6 +415,20 @@ pub async fn rotate_service_secret(
     if !credential.is_active {
         return Err(refuse_rotation_of_inactive(pool, credential_id, actor_sub).await);
     }
+    // A credential that authenticates as a service account has no secret, and
+    // must never gain one (ADR-0041 §3: a subject or a secret, never both).
+    if credential.subject.is_some() {
+        log_admin_event(
+            pool,
+            AuthEventType::ServiceSecretRotated,
+            credential_id,
+            false,
+            Some("service_account_credential"),
+            serde_json::json!({ "actor_sub": actor_sub }),
+        )
+        .await;
+        return Err(AcError::Conflict(SERVICE_ACCOUNT_ROTATION_MESSAGE));
+    }
 
     // Generate new client_secret (32 bytes, CSPRNG, base64) and hash it.
     let new_secret = crypto::generate_client_secret()?;
@@ -438,6 +452,10 @@ pub async fn rotate_service_secret(
     .await;
     Ok((rotated, new_secret))
 }
+
+/// The message of a refused rotation of a service-account credential.
+pub const SERVICE_ACCOUNT_ROTATION_MESSAGE: &str =
+    "This client authenticates as a Kubernetes service account and has no secret to rotate";
 
 /// The message of a refused revoke of the bootstrap admin credential.
 pub const BOOTSTRAP_ADMIN_PROTECTED_MESSAGE: &str =
@@ -585,10 +603,12 @@ pub async fn ensure_bootstrap_admin(
             found: existing.scopes,
         });
     }
-    if !crypto::verify_client_secret(
-        admin.client_secret.expose_secret(),
-        &existing.client_secret_hash,
-    )? {
+    // The auth-admin type is created only here, always with a secret. A row
+    // without one is not this credential, whatever its other columns say.
+    let Some(hash) = existing.client_secret_hash.as_deref() else {
+        return Err(BootstrapAdminError::SecretMismatch);
+    };
+    if !crypto::verify_client_secret(admin.client_secret.expose_secret(), hash)? {
         return Err(BootstrapAdminError::SecretMismatch);
     }
     tracing::info!(
@@ -1500,6 +1520,8 @@ mod tests {
         // Bcrypt hash format: $2b$XX$... where XX is the cost
         let cost_min = credential_min
             .client_secret_hash
+            .as_deref()
+            .expect("a secret credential")
             .split('$')
             .nth(2)
             .expect("Hash should have cost field");
@@ -1515,6 +1537,8 @@ mod tests {
 
         let cost_max = credential_max
             .client_secret_hash
+            .as_deref()
+            .expect("a secret credential")
             .split('$')
             .nth(2)
             .expect("Hash should have cost field");
@@ -1524,14 +1548,20 @@ mod tests {
         assert!(
             crypto::verify_client_secret(
                 response_min.client_secret.expose_secret(),
-                &credential_min.client_secret_hash
+                credential_min
+                    .client_secret_hash
+                    .as_deref()
+                    .expect("a secret credential")
             )?,
             "Should verify with cost 10 hash"
         );
         assert!(
             crypto::verify_client_secret(
                 response_max.client_secret.expose_secret(),
-                &credential_max.client_secret_hash
+                credential_max
+                    .client_secret_hash
+                    .as_deref()
+                    .expect("a secret credential")
             )?,
             "Should verify with cost 14 hash"
         );
@@ -1602,9 +1632,13 @@ mod tests {
         assert_eq!(row.scopes, vec![ADMIN_SERVICES_SCOPE.to_string()]);
         assert!(row.is_active);
         assert!(row.region.is_none());
-        assert!(
-            crypto::verify_client_secret(ADMIN_SECRET, &row.client_secret_hash).expect("verify")
-        );
+        assert!(crypto::verify_client_secret(
+            ADMIN_SECRET,
+            row.client_secret_hash
+                .as_deref()
+                .expect("a secret credential")
+        )
+        .expect("verify"));
         assert_eq!(bootstrap_audit_rows(&pool).await, 1);
 
         let metadata: serde_json::Value =
@@ -1653,9 +1687,14 @@ mod tests {
 
         let after = admin_row(&pool).await;
         assert_eq!(after.client_secret_hash, before.client_secret_hash);
-        assert!(
-            crypto::verify_client_secret(ADMIN_SECRET, &after.client_secret_hash).expect("verify")
-        );
+        assert!(crypto::verify_client_secret(
+            ADMIN_SECRET,
+            after
+                .client_secret_hash
+                .as_deref()
+                .expect("a secret credential")
+        )
+        .expect("verify"));
     }
 
     /// Scopes other than exactly `admin:services` refuse boot, unrepaired.

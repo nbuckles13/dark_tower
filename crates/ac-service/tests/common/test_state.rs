@@ -60,8 +60,13 @@ pub fn make_app_state(pool: PgPool) -> Arc<AppState> {
         cluster_name: "test-cluster".to_string(),
         drain_seconds: 0,
         bootstrap_admin: None,
+        token_review: ac_service::config::TokenReviewConfig::default(),
     };
-    Arc::new(AppState { pool, config })
+    Arc::new(AppState {
+        pool,
+        config,
+        token_review: None,
+    })
 }
 
 /// Initialize a signing key in the test DB using the standard `test_master_key()`.

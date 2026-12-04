@@ -8,10 +8,8 @@
 //! MH uses OAuth 2.0 client credentials for authenticating to GC via AC.
 //! Required environment variables:
 //! - `AC_ENDPOINT`: Authentication Controller endpoint (e.g., `http://localhost:8082`)
-//! - `MH_CLIENT_ID`: OAuth client ID for MH
-//! - `MH_CLIENT_SECRET`: OAuth client secret for MH
+//! - `AC_CLIENT_ASSERTION_PATH`: this pod's service account token, its credential to AC
 
-use common::secret::SecretString;
 use std::collections::HashMap;
 use std::env;
 use std::fmt;
@@ -1696,12 +1694,11 @@ pub struct Config {
     /// Authentication Controller endpoint for OAuth token acquisition.
     pub ac_endpoint: String,
 
-    /// OAuth client ID for MH (used for client credentials flow to AC).
-    pub client_id: String,
-
-    /// OAuth client secret for MH (used for client credentials flow to AC).
-    /// Protected by `SecretString` to prevent accidental logging.
-    pub client_secret: SecretString,
+    /// Path of this pod's projected Kubernetes service account token (audience
+    /// `ac-service`), which it presents to AC as its client assertion
+    /// (ADR-0041 §3). REQUIRED. There is no client id or secret: the kubelet
+    /// issues and rotates the token, and the file is re-read on every refresh.
+    pub ac_client_assertion_path: String,
 
     /// Path to TLS certificate file (PEM) for WebTransport server.
     pub tls_cert_path: String,
@@ -1891,8 +1888,7 @@ impl fmt::Debug for Config {
             .field("gc_grpc_url", &self.gc_grpc_url)
             .field("handler_id", &self.handler_id)
             .field("ac_endpoint", &self.ac_endpoint)
-            .field("client_id", &self.client_id)
-            .field("client_secret", &"[REDACTED]")
+            .field("ac_client_assertion_path", &self.ac_client_assertion_path)
             .field("tls_cert_path", &self.tls_cert_path)
             .field("tls_key_path", &self.tls_key_path)
             .field("grpc_advertise_address", &self.grpc_advertise_address)
@@ -2307,16 +2303,12 @@ impl Config {
             .ok_or_else(|| ConfigError::MissingEnvVar("AC_ENDPOINT".to_string()))?
             .clone();
 
-        let client_id = vars
-            .get("MH_CLIENT_ID")
-            .ok_or_else(|| ConfigError::MissingEnvVar("MH_CLIENT_ID".to_string()))?
+        // REQUIRED (ADR-0041 §3): this service authenticates to AC with its
+        // pod's service account token, not a client secret.
+        let ac_client_assertion_path = vars
+            .get("AC_CLIENT_ASSERTION_PATH")
+            .ok_or_else(|| ConfigError::MissingEnvVar("AC_CLIENT_ASSERTION_PATH".to_string()))?
             .clone();
-
-        let client_secret = SecretString::from(
-            vars.get("MH_CLIENT_SECRET")
-                .ok_or_else(|| ConfigError::MissingEnvVar("MH_CLIENT_SECRET".to_string()))?
-                .clone(),
-        );
 
         let tls_cert_path = vars
             .get("MH_TLS_CERT_PATH")
@@ -2957,8 +2949,7 @@ impl Config {
             gc_grpc_url,
             handler_id,
             ac_endpoint,
-            client_id,
-            client_secret,
+            ac_client_assertion_path,
             tls_cert_path,
             tls_key_path,
             grpc_advertise_address,
@@ -3024,7 +3015,6 @@ impl Config {
 )]
 mod tests {
     use super::*;
-    use common::secret::ExposeSecret;
 
     /// ADR-0041 §4: a plaintext URL on an internal link that is on TLS stops
     /// startup, naming the key; https passes.
@@ -3082,10 +3072,9 @@ mod tests {
                 "AC_ENDPOINT".to_string(),
                 "http://localhost:8082".to_string(),
             ),
-            ("MH_CLIENT_ID".to_string(), "media-handler".to_string()),
             (
-                "MH_CLIENT_SECRET".to_string(),
-                "media-handler-secret-dev-003".to_string(),
+                "AC_CLIENT_ASSERTION_PATH".to_string(),
+                "/var/run/secrets/ac-service/token".to_string(),
             ),
             ("MH_TLS_CERT_PATH".to_string(), "/dev/null".to_string()),
             ("MH_TLS_KEY_PATH".to_string(), "/dev/null".to_string()),
@@ -3916,10 +3905,9 @@ mod tests {
         assert_eq!(config.gc_grpc_url, "http://localhost:50051");
         assert!(config.handler_id.starts_with("mh-"));
         assert_eq!(config.ac_endpoint, "http://localhost:8082");
-        assert_eq!(config.client_id, "media-handler");
         assert_eq!(
-            config.client_secret.expose_secret(),
-            "media-handler-secret-dev-003"
+            config.ac_client_assertion_path,
+            "/var/run/secrets/ac-service/token"
         );
         assert_eq!(config.grpc_advertise_address, "https://localhost:50053");
         assert_eq!(
@@ -3991,21 +3979,14 @@ mod tests {
     }
 
     #[test]
-    fn test_from_vars_missing_client_id() {
+    fn test_from_vars_missing_client_assertion_path() {
         let mut vars = base_vars();
-        vars.remove("MH_CLIENT_ID");
+        vars.remove("AC_CLIENT_ASSERTION_PATH");
 
         let result = Config::from_vars(&vars);
-        assert!(matches!(result, Err(ConfigError::MissingEnvVar(v)) if v == "MH_CLIENT_ID"));
-    }
-
-    #[test]
-    fn test_from_vars_missing_client_secret() {
-        let mut vars = base_vars();
-        vars.remove("MH_CLIENT_SECRET");
-
-        let result = Config::from_vars(&vars);
-        assert!(matches!(result, Err(ConfigError::MissingEnvVar(v)) if v == "MH_CLIENT_SECRET"));
+        assert!(
+            matches!(result, Err(ConfigError::MissingEnvVar(v)) if v == "AC_CLIENT_ASSERTION_PATH")
+        );
     }
 
     #[test]
@@ -4055,17 +4036,16 @@ mod tests {
     }
 
     #[test]
-    fn test_debug_redacts_sensitive_fields() {
+    fn test_debug_shows_the_token_path_and_holds_no_secret() {
         let vars = base_vars();
         let config = Config::from_vars(&vars).expect("Config should load successfully");
 
         let debug_output = format!("{config:?}");
 
-        // Sensitive fields should be redacted
-        assert!(debug_output.contains("[REDACTED]"));
-        assert!(!debug_output.contains("media-handler-secret-dev-003"));
-        // Non-sensitive fields should be visible
-        assert!(debug_output.contains("media-handler"));
+        // MH's config holds no secret at all (ADR-0041 §3): its credential to
+        // AC is a file, and only the file's PATH is here.
+        assert!(!debug_output.contains("[REDACTED]"));
+        assert!(debug_output.contains("/var/run/secrets/ac-service/token"));
         assert!(debug_output.contains("http://localhost:8082"));
     }
 
@@ -4075,10 +4055,9 @@ mod tests {
         let config = Config::from_vars(&vars).expect("Config should load successfully");
 
         assert_eq!(config.ac_endpoint, "http://localhost:8082");
-        assert_eq!(config.client_id, "media-handler");
         assert_eq!(
-            config.client_secret.expose_secret(),
-            "media-handler-secret-dev-003"
+            config.ac_client_assertion_path,
+            "/var/run/secrets/ac-service/token"
         );
     }
 

@@ -8,8 +8,7 @@
 //! MC uses OAuth 2.0 client credentials for authenticating to GC via AC.
 //! Required environment variables:
 //! - `AC_ENDPOINT`: Authentication Controller endpoint (e.g., `https://ac.example.com`)
-//! - `MC_CLIENT_ID`: OAuth client ID for MC
-//! - `MC_CLIENT_SECRET`: OAuth client secret for MC
+//! - `AC_CLIENT_ASSERTION_PATH`: this pod's service account token, its credential to AC
 
 use common::secret::SecretString;
 use std::collections::HashMap;
@@ -322,12 +321,11 @@ pub struct Config {
     /// Must use HTTPS in production (enforced by TokenManager::new_secure).
     pub ac_endpoint: String,
 
-    /// OAuth client ID for MC (used for client credentials flow to AC).
-    pub client_id: String,
-
-    /// OAuth client secret for MC (used for client credentials flow to AC).
-    /// Protected by `SecretString` to prevent accidental logging.
-    pub client_secret: SecretString,
+    /// Path of this pod's projected Kubernetes service account token (audience
+    /// `ac-service`), which it presents to AC as its client assertion
+    /// (ADR-0041 §3). REQUIRED. There is no client id or secret: the kubelet
+    /// issues and rotates the token, and the file is re-read on every refresh.
+    pub ac_client_assertion_path: String,
 
     /// URL to Auth Controller's JWKS endpoint for meeting token validation.
     /// Required environment variable: `AC_JWKS_URL`.
@@ -552,8 +550,7 @@ impl fmt::Debug for Config {
             )
             .field("binding_token_secret", &"[REDACTED]")
             .field("ac_endpoint", &self.ac_endpoint)
-            .field("client_id", &self.client_id)
-            .field("client_secret", &"[REDACTED]")
+            .field("ac_client_assertion_path", &self.ac_client_assertion_path)
             .field("ac_jwks_url", &self.ac_jwks_url)
             .field("internal_ca_bundle_path", &self.internal_ca_bundle_path)
             .field("internal_tls_cert_path", &self.internal_tls_cert_path)
@@ -669,16 +666,12 @@ impl Config {
             .ok_or_else(|| ConfigError::MissingEnvVar("AC_ENDPOINT".to_string()))?
             .clone();
 
-        let client_id = vars
-            .get("MC_CLIENT_ID")
-            .ok_or_else(|| ConfigError::MissingEnvVar("MC_CLIENT_ID".to_string()))?
+        // REQUIRED (ADR-0041 §3): this service authenticates to AC with its
+        // pod's service account token, not a client secret.
+        let ac_client_assertion_path = vars
+            .get("AC_CLIENT_ASSERTION_PATH")
+            .ok_or_else(|| ConfigError::MissingEnvVar("AC_CLIENT_ASSERTION_PATH".to_string()))?
             .clone();
-
-        let client_secret = SecretString::from(
-            vars.get("MC_CLIENT_SECRET")
-                .ok_or_else(|| ConfigError::MissingEnvVar("MC_CLIENT_SECRET".to_string()))?
-                .clone(),
-        );
 
         let ac_jwks_url = vars
             .get("AC_JWKS_URL")
@@ -1248,8 +1241,7 @@ impl Config {
             quic_max_idle_timeout_seconds,
             binding_token_secret,
             ac_endpoint,
-            client_id,
-            client_secret,
+            ac_client_assertion_path,
             ac_jwks_url,
             internal_ca_bundle_path,
             internal_tls_cert_path,
@@ -1470,10 +1462,9 @@ mod tests {
                 "AC_ENDPOINT".to_string(),
                 "https://ac.example.com".to_string(),
             ),
-            ("MC_CLIENT_ID".to_string(), "mc-service".to_string()),
             (
-                "MC_CLIENT_SECRET".to_string(),
-                "test-client-secret".to_string(),
+                "AC_CLIENT_ASSERTION_PATH".to_string(),
+                "/var/run/secrets/ac-service/token".to_string(),
             ),
             (
                 "AC_JWKS_URL".to_string(),
@@ -2312,21 +2303,14 @@ mod tests {
     }
 
     #[test]
-    fn test_from_vars_missing_client_id() {
+    fn test_from_vars_missing_client_assertion_path() {
         let mut vars = base_vars();
-        vars.remove("MC_CLIENT_ID");
+        vars.remove("AC_CLIENT_ASSERTION_PATH");
 
         let result = Config::from_vars(&vars);
-        assert!(matches!(result, Err(ConfigError::MissingEnvVar(v)) if v == "MC_CLIENT_ID"));
-    }
-
-    #[test]
-    fn test_from_vars_missing_client_secret() {
-        let mut vars = base_vars();
-        vars.remove("MC_CLIENT_SECRET");
-
-        let result = Config::from_vars(&vars);
-        assert!(matches!(result, Err(ConfigError::MissingEnvVar(v)) if v == "MC_CLIENT_SECRET"));
+        assert!(
+            matches!(result, Err(ConfigError::MissingEnvVar(v)) if v == "AC_CLIENT_ASSERTION_PATH")
+        );
     }
 
     #[test]
@@ -2335,8 +2319,10 @@ mod tests {
         let config = Config::from_vars(&vars).expect("Config should load successfully");
 
         assert_eq!(config.ac_endpoint, "https://ac.example.com");
-        assert_eq!(config.client_id, "mc-service");
-        assert_eq!(config.client_secret.expose_secret(), "test-client-secret");
+        assert_eq!(
+            config.ac_client_assertion_path,
+            "/var/run/secrets/ac-service/token"
+        );
     }
 
     #[test]
@@ -2350,10 +2336,9 @@ mod tests {
         assert!(debug_output.contains("[REDACTED]"));
         assert!(!debug_output.contains("redis://"));
         assert!(!debug_output.contains("dGVzdC1zZWNyZXQ"));
-        assert!(!debug_output.contains("test-client-secret"));
-        // ac_endpoint and client_id are not sensitive
+        // ac_endpoint and the token PATH are not sensitive
         assert!(debug_output.contains("https://ac.example.com"));
-        assert!(debug_output.contains("mc-service"));
+        assert!(debug_output.contains("/var/run/secrets/ac-service/token"));
         // ac_jwks_url is not sensitive
         assert!(debug_output.contains(".well-known/jwks.json"));
     }

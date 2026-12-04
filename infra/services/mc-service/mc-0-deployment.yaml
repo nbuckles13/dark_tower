@@ -33,6 +33,10 @@ spec:
         component: signaling
         instance: mc-0
     spec:
+      # Its own identity (serviceaccount.yaml), and no Kubernetes API token: the
+      # only token mounted is the one for AC below.
+      serviceAccountName: mc-service
+      automountServiceAccountToken: false
       # COUPLED to mc-service: SHUTDOWN_TERMINATION_GRACE_SECONDS in
       # crates/mc-service/src/media_routing/teardown.rs must equal this (a unit
       # test reads this file and fails on drift). It sizes the graceful-shutdown
@@ -143,13 +147,13 @@ spec:
         # OAuth 2.0 client credentials for AC authentication (ADR-0010)
         - name: AC_ENDPOINT
           value: "https://ac-service.dark-tower:8082"
-        - name: MC_CLIENT_ID
-          value: "meeting-controller"
-        - name: MC_CLIENT_SECRET
+        # This pod's credential to AC is its service account token (ADR-0041 §3):
+        # no client id, no client secret.
+        - name: AC_CLIENT_ASSERTION_PATH
           valueFrom:
-            secretKeyRef:
-              name: mc-service-secrets
-              key: MC_CLIENT_SECRET
+            configMapKeyRef:
+              name: mc-service-config
+              key: AC_CLIENT_ASSERTION_PATH
         # TLS certificate paths for WebTransport (QUIC/HTTP3)
         - name: MC_TLS_CERT_PATH
           valueFrom:
@@ -496,6 +500,9 @@ spec:
         - name: internal-ca
           mountPath: /etc/internal-ca
           readOnly: true
+        - name: ac-client-assertion
+          mountPath: /var/run/secrets/ac-service
+          readOnly: true
         - name: internal-tls
           mountPath: /etc/internal-tls
           readOnly: true
@@ -512,6 +519,17 @@ spec:
       - name: internal-ca
         configMap:
           name: internal-ca-bundle
+      # This pod's credential to AC (ADR-0041 §3): a service account token the
+      # kubelet issues for the audience `ac-service` only, bound to this pod and
+      # rotated before it expires. Nothing is stored in git or a Secret.
+      - name: ac-client-assertion
+        projected:
+          defaultMode: 0440
+          sources:
+          - serviceAccountToken:
+              audience: ac-service
+              expirationSeconds: 3600
+              path: token
       # MC's internal server certificate (ADR-0041 §1), issued and renewed by
       # cert-manager (certificate.yaml). Re-read on renewal.
       - name: internal-tls

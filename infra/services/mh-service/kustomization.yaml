@@ -8,8 +8,9 @@ resources:
   # hostPort slot (mh-s<k>). See the header of deployment.yaml.
   - deployment.yaml
   - service.yaml
-  # mh-service-secrets ONLY
-  - secret.yaml
+  # MH's identity (ADR-0041 §3). There is no mh-service-secrets: MH's
+  # credential to AC is its service account token.
+  - serviceaccount.yaml
   # mh-service-tls NOT listed — created imperatively by
   # infra/kind/scripts/provision.sh:create_tls_secret() from the certs
   # scripts/generate-dev-certs.sh generates, because listing it would commit

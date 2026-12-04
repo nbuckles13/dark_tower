@@ -1070,7 +1070,11 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_handle_register_service_invalid_type(pool: sqlx::PgPool) {
         let config = test_config();
-        let state = Arc::new(AppState { pool, config });
+        let state = Arc::new(AppState {
+            pool,
+            config,
+            token_review: None,
+        });
 
         let payload = RegisterServiceRequest {
             service_type: "invalid-service-type".to_string(),
@@ -1099,7 +1103,11 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_handle_register_service_valid_global_controller(pool: sqlx::PgPool) {
         let config = test_config();
-        let state = Arc::new(AppState { pool, config });
+        let state = Arc::new(AppState {
+            pool,
+            config,
+            token_review: None,
+        });
 
         let payload = RegisterServiceRequest {
             service_type: "global-controller".to_string(),
@@ -1126,7 +1134,11 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_handle_register_service_valid_meeting_controller(pool: sqlx::PgPool) {
         let config = test_config();
-        let state = Arc::new(AppState { pool, config });
+        let state = Arc::new(AppState {
+            pool,
+            config,
+            token_review: None,
+        });
 
         let payload = RegisterServiceRequest {
             service_type: "meeting-controller".to_string(),
@@ -1146,7 +1158,11 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_handle_register_service_valid_media_handler(pool: sqlx::PgPool) {
         let config = test_config();
-        let state = Arc::new(AppState { pool, config });
+        let state = Arc::new(AppState {
+            pool,
+            config,
+            token_review: None,
+        });
 
         let payload = RegisterServiceRequest {
             service_type: "media-handler".to_string(),
@@ -1169,7 +1185,11 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_handle_register_service_case_sensitive(pool: sqlx::PgPool) {
         let config = test_config();
-        let state = Arc::new(AppState { pool, config });
+        let state = Arc::new(AppState {
+            pool,
+            config,
+            token_review: None,
+        });
 
         let payload = RegisterServiceRequest {
             service_type: "Global-Controller".to_string(), // Wrong case
@@ -1186,7 +1206,11 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_handle_register_service_empty_service_type(pool: sqlx::PgPool) {
         let config = test_config();
-        let state = Arc::new(AppState { pool, config });
+        let state = Arc::new(AppState {
+            pool,
+            config,
+            token_review: None,
+        });
 
         let payload = RegisterServiceRequest {
             service_type: "".to_string(),
@@ -1202,7 +1226,11 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_handle_register_service_whitespace_service_type(pool: sqlx::PgPool) {
         let config = test_config();
-        let state = Arc::new(AppState { pool, config });
+        let state = Arc::new(AppState {
+            pool,
+            config,
+            token_review: None,
+        });
 
         let payload = RegisterServiceRequest {
             service_type: " global-controller ".to_string(),
@@ -1244,7 +1272,11 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_handle_create_client_success(pool: sqlx::PgPool) {
         let config = test_config();
-        let state = Arc::new(AppState { pool, config });
+        let state = Arc::new(AppState {
+            pool,
+            config,
+            token_review: None,
+        });
 
         let payload = CreateClientRequest {
             service_type: "global-controller".to_string(),
@@ -1269,7 +1301,11 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_handle_create_client_invalid_service_type(pool: sqlx::PgPool) {
         let config = test_config();
-        let state = Arc::new(AppState { pool, config });
+        let state = Arc::new(AppState {
+            pool,
+            config,
+            token_review: None,
+        });
 
         let payload = CreateClientRequest {
             service_type: "invalid-service".to_string(),
@@ -1292,7 +1328,11 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_handle_create_client_empty_service_type(pool: sqlx::PgPool) {
         let config = test_config();
-        let state = Arc::new(AppState { pool, config });
+        let state = Arc::new(AppState {
+            pool,
+            config,
+            token_review: None,
+        });
 
         let payload = CreateClientRequest {
             service_type: "".to_string(),
@@ -1312,7 +1352,11 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_handle_list_clients_empty(pool: sqlx::PgPool) {
         let config = test_config();
-        let state = Arc::new(AppState { pool, config });
+        let state = Arc::new(AppState {
+            pool,
+            config,
+            token_review: None,
+        });
 
         let result = handle_list_clients(State(state)).await;
 
@@ -1327,6 +1371,7 @@ mod tests {
         let state = Arc::new(AppState {
             pool: pool.clone(),
             config,
+            token_review: None,
         });
 
         // Create multiple clients
@@ -1371,6 +1416,7 @@ mod tests {
         let state = Arc::new(AppState {
             pool: pool.clone(),
             config,
+            token_review: None,
         });
 
         // Create a client
@@ -1398,7 +1444,11 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_handle_get_client_not_found(pool: sqlx::PgPool) {
         let config = test_config();
-        let state = Arc::new(AppState { pool, config });
+        let state = Arc::new(AppState {
+            pool,
+            config,
+            token_review: None,
+        });
 
         // Try to get nonexistent client
         let random_uuid = Uuid::new_v4();
@@ -1423,6 +1473,7 @@ mod tests {
         let state = Arc::new(AppState {
             pool: pool.clone(),
             config,
+            token_review: None,
         });
 
         // Create a client
@@ -1459,7 +1510,11 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_handle_update_client_not_found(pool: sqlx::PgPool) {
         let config = test_config();
-        let state = Arc::new(AppState { pool, config });
+        let state = Arc::new(AppState {
+            pool,
+            config,
+            token_review: None,
+        });
 
         let random_uuid = Uuid::new_v4();
         let update_payload = UpdateClientRequest {
@@ -1489,6 +1544,7 @@ mod tests {
         let state = Arc::new(AppState {
             pool: pool.clone(),
             config,
+            token_review: None,
         });
 
         // Create a client
@@ -1533,6 +1589,7 @@ mod tests {
         let state = Arc::new(AppState {
             pool: pool.clone(),
             config,
+            token_review: None,
         });
 
         // Create a client
@@ -1577,6 +1634,7 @@ mod tests {
         let state = Arc::new(AppState {
             pool: pool.clone(),
             config,
+            token_review: None,
         });
 
         // Seed through the create handler so a `service_registered` auth_events
@@ -1609,7 +1667,11 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_handle_delete_client_not_found(pool: sqlx::PgPool) {
         let config = test_config();
-        let state = Arc::new(AppState { pool, config });
+        let state = Arc::new(AppState {
+            pool,
+            config,
+            token_review: None,
+        });
 
         let random_uuid = Uuid::new_v4();
         let result = handle_delete_client(State(state), admin_claims(), Path(random_uuid)).await;
@@ -1629,6 +1691,7 @@ mod tests {
         let state = Arc::new(AppState {
             pool: pool.clone(),
             config,
+            token_review: None,
         });
 
         let payload = CreateClientRequest {
@@ -1670,6 +1733,7 @@ mod tests {
         let state = Arc::new(AppState {
             pool: pool.clone(),
             config,
+            token_review: None,
         });
 
         // Create a client
@@ -1704,7 +1768,11 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_handle_rotate_client_secret_not_found(pool: sqlx::PgPool) {
         let config = test_config();
-        let state = Arc::new(AppState { pool, config });
+        let state = Arc::new(AppState {
+            pool,
+            config,
+            token_review: None,
+        });
 
         let random_uuid = Uuid::new_v4();
         let result =
@@ -1725,6 +1793,7 @@ mod tests {
         let state = Arc::new(AppState {
             pool: pool.clone(),
             config,
+            token_review: None,
         });
 
         // Create a client

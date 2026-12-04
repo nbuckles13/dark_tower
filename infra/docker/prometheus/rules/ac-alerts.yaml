@@ -71,6 +71,24 @@ groups:
           impact: "None until the material in use expires; then every internal client refuses AC."
           runbook_url: "docs/runbooks/ac-service-incident-response.md#internal-tls"
 
+      - alert: ACClientAssertionReviewUnavailable
+        # AC could not have the cluster review a service's service account token
+        # (ADR-0041 §3): the API server is unreachable from AC, or refuses AC
+        # (its own token, its RBAC, its egress rule). The counter is
+        # zero-initialized, so an absent series is a scrape break, not zero.
+        expr: |
+          sum(increase(ac_client_assertions_total{job="ac-service",outcome="review_unavailable"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: ac-service
+          component: auth
+        annotations:
+          summary: "AC cannot validate service account tokens"
+          description: "Auth Controller could not complete {{ $value | humanize }} TokenReview requests in the last 10 minutes."
+          impact: "GC, MC and MH cannot obtain or refresh service tokens. Tokens already issued keep working until they expire (1 hour)."
+          runbook_url: "docs/runbooks/ac-service-incident-response.md#service-account-authentication"
+
       - alert: ACTlsHandshakeFailures
         # Sustained failed handshakes on AC's listener. One-off failures (a port
         # scan, a pod restarting mid-handshake) are normal; a steady rate means a

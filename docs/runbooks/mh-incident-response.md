@@ -645,10 +645,10 @@ kubectl logs -n dark-tower -l app=mh-service --tail=500 | grep -iE "token|refres
 **Common Root Causes** (by `error_type`):
 
 1. **`http`** — Network / AC endpoint unreachable
-2. **`auth_rejected`** — MH credentials rejected; may need client-secret rotation
+2. **`auth_rejected`** — AC refused MH's service account token (MH holds no client secret, ADR-0041): see `ac-service-incident-response.md`, "Service account authentication" (`ac_client_assertions_total{outcome}` names why). A 503 from AC is `http`/`acquisition_failed`: AC cannot reach the cluster's TokenReview API
 3. **`invalid_response`** — AC returned unexpected payload; AC Team
 4. **`acquisition_failed`** — OAuth flow failed; AC Team
-5. **`configuration`** — MH config missing AC endpoint / client id; check ConfigMap
+5. **`configuration`** — MH config missing the AC endpoint, or the service account token file (`AC_CLIENT_ASSERTION_PATH`) is missing or empty: check the ConfigMap and the pod's `ac-client-assertion` volume
 6. **`channel_closed`** — internal channel shut down; restart MH
 
 **Recovery**:

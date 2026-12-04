@@ -45,6 +45,8 @@ async fn handle_service_token_success_emits_grant_type_client_credentials_status
             client_id: Some("tok-svc-success".to_string()),
             client_secret: Some(TEST_CLIENT_SECRET.to_string().into()),
             scope: None,
+            client_assertion_type: None,
+            client_assertion: None,
         }),
     )
     .await;
@@ -83,6 +85,8 @@ async fn handle_service_token_invalid_grant_type_emits_status_error(pool: PgPool
             client_id: Some("anything".to_string()),
             client_secret: Some("anything".to_string().into()),
             scope: None,
+            client_assertion_type: None,
+            client_assertion: None,
         }),
     )
     .await
@@ -119,6 +123,8 @@ async fn handle_service_token_bad_credentials_emits_status_error(pool: PgPool) {
             client_id: Some("tok-svc-bad-creds".to_string()),
             client_secret: Some("wrong-secret".to_string().into()),
             scope: None,
+            client_assertion_type: None,
+            client_assertion: None,
         }),
     )
     .await

@@ -180,10 +180,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tls_reload_interval = config.internal_tls_reload_interval;
     let drain_seconds = config.drain_seconds;
 
+    // ADR-0041 §3: deployed services authenticate with their Kubernetes service
+    // account token, which this cluster's API server validates (TokenReview).
+    // Built before serving: an unreadable cluster CA or a missing service
+    // account token stops startup instead of failing every service's first
+    // token request.
+    let token_review_trust =
+        common::tls::TrustBundle::load(&config.token_review.ca_path, tls_reload_interval, None)
+            .map_err(|e| format!("token review CA ({}): {e}", config.token_review.ca_path))?;
+    let token_review = Arc::new(ac_service::services::token_review::AssertionGate::new(
+        Arc::new(ac_service::services::token_review::KubeTokenReview::new(
+            config.token_review.url.clone(),
+            &token_review_trust,
+            config.token_review.token_path.clone(),
+            config.token_review.audience.clone(),
+        )?),
+        // The same bound the secret path applies per client (AC_RATE_LIMIT_*),
+        // applied here per source address.
+        u32::try_from(config.rate_limit_max_attempts).unwrap_or(u32::MAX),
+        Duration::from_secs(u64::try_from(config.rate_limit_window_minutes).unwrap_or(0) * 60),
+    ));
+
     // Create application state
     let state = Arc::new(AppState {
         pool: db_pool,
         config,
+        token_review: Some(token_review),
     });
 
     // Build application routes with HTTP request timeout

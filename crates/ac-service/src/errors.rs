@@ -52,6 +52,12 @@ pub enum AcError {
         message: String,
     },
 
+    /// A dependency AC needs to answer this request is unavailable (the
+    /// cluster's TokenReview API). The caller did nothing wrong and should
+    /// retry. Same `&'static str` body contract as [`AcError::BadRequest`].
+    #[error("Service unavailable: {0}")]
+    Unavailable(&'static str),
+
     #[error("Internal server error")]
     Internal,
 }
@@ -67,6 +73,7 @@ impl AcError {
             AcError::BadRequest(_) => 400,
             AcError::Conflict(_) => 409,
             AcError::RateLimitExceeded | AcError::TooManyRequests { .. } => 429,
+            AcError::Unavailable(_) => 503,
         }
     }
 }
@@ -178,6 +185,14 @@ impl IntoResponse for AcError {
                 None,
                 None,
                 Some(*retry_after_seconds),
+            ),
+            AcError::Unavailable(message) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                (*message).to_string(),
+                None,
+                None,
+                None,
             ),
             AcError::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,

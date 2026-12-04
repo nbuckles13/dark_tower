@@ -185,8 +185,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Spawn TokenManager for OAuth 2.0 client credentials flow
     let token_config = TokenManagerConfig::new_secure(
         config.ac_internal_url.clone(),
-        config.gc_client_id.clone(),
-        config.gc_client_secret.clone(),
+        config.ac_client_assertion_path.clone(),
         common::jwt::SCOPE_CALL_MC,
         Arc::clone(&trust),
     )

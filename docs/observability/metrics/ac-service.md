@@ -102,6 +102,20 @@ stack (`common::tls`). Every label value is a variant of a closed enum there.
 
 ---
 
+## Client Assertion Metrics (ADR-0041 §3)
+
+### `ac_client_assertions_total`
+- **Type**: Counter
+- **Description**: Outcomes of client assertions: a deployed service (GC, MC, MH) authenticating with its pod's Kubernetes service account token instead of a client secret
+- **Labels**:
+  - `outcome`: `accepted`; `malformed` (not a token); `unknown_subject` (does not claim a registered service account; no review was asked for); `not_authenticated` (the cluster does not vouch for it: signature, expiry, audience, or its pod is gone); `subject_mismatch` (the cluster vouches for it as a different account than it claims); `inactive` (the client is deactivated); `review_unavailable` (the cluster's TokenReview API could not be asked; says nothing about the token); `rate_limited` (this source address was refused `AC_RATE_LIMIT_MAX_ATTEMPTS` times within `AC_RATE_LIMIT_WINDOW_MINUTES`; nothing was reviewed or audited)
+- **Cardinality**: Low (8 series)
+- **Usage**: `review_unavailable` means AC cannot reach or is refused by the Kubernetes API server, and no deployed service can obtain or refresh a token until it clears. Alert: `ACClientAssertionReviewUnavailable`. `not_authenticated` at a steady rate from one service means its token mount or audience is wrong.
+- **Call Sites**: `token_service::issue_service_token_for_assertion`
+- **Zero-init**: yes, every outcome
+
+---
+
 ## Key Management Metrics
 
 ### `ac_key_rotation_total`

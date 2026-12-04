@@ -19,6 +19,10 @@ spec:
         app: ac-service
         component: auth
     spec:
+      # AC's own identity (serviceaccount.yaml). Its API token IS mounted: AC
+      # presents it to the API server when it asks for a TokenReview (ADR-0041 §3).
+      serviceAccountName: ac-service
+      automountServiceAccountToken: true
       terminationGracePeriodSeconds: 35
       securityContext:
         runAsNonRoot: true
@@ -101,6 +105,26 @@ spec:
             configMapKeyRef:
               name: ac-service-config
               key: AC_DRAIN_SECONDS
+        - name: AC_TOKEN_REVIEW_URL
+          valueFrom:
+            configMapKeyRef:
+              name: ac-service-config
+              key: AC_TOKEN_REVIEW_URL
+        - name: AC_TOKEN_REVIEW_CA_PATH
+          valueFrom:
+            configMapKeyRef:
+              name: ac-service-config
+              key: AC_TOKEN_REVIEW_CA_PATH
+        - name: AC_TOKEN_REVIEW_TOKEN_PATH
+          valueFrom:
+            configMapKeyRef:
+              name: ac-service-config
+              key: AC_TOKEN_REVIEW_TOKEN_PATH
+        - name: AC_CLIENT_ASSERTION_AUDIENCE
+          valueFrom:
+            configMapKeyRef:
+              name: ac-service-config
+              key: AC_CLIENT_ASSERTION_AUDIENCE
         - name: AC_RATE_LIMIT_WINDOW_MINUTES
           valueFrom:
             configMapKeyRef:

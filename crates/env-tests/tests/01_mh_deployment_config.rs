@@ -166,9 +166,9 @@
 //! scrapes a `Debug` render of a config struct, which would inherit
 //! `SecretString` redaction as an assumption rather than checking it.
 //!
-//! This is safe *today* only because MH's sole credential (`MH_CLIENT_SECRET`)
-//! arrives via `secretKeyRef`, so the pod object holds a reference rather than
-//! a value, and `mh-service-config` holds no secrets — one future
+//! This is safe *today* only because MH's sole credential (its service account
+//! token for AC, ADR-0041) is a mounted FILE, so the pod object holds a volume
+//! rather than a value, and `mh-service-config` holds no secrets — one future
 //! literal-valued env var or secret-bearing ConfigMap key would turn a
 //! diagnostic dump into a credential leak in CI logs. Extract the scalars
 //! first, then format. The ConfigMap and gauge reads are in scope of this policy.

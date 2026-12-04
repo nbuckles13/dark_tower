@@ -338,6 +338,8 @@ async fn validate_token(
 
 ### Component 8: Service Credentials (Client Credentials Flow)
 
+**[Amended by ADR-0041 §3, 2026-12-04: deployed services hold no client secret. GC, MC and MH authenticate to AC with their pod's Kubernetes service account token, sent as a client assertion on the same `client_credentials` grant; AC validates it with the cluster's TokenReview API and issues the same service token. The registration and Basic-auth exchange below still describe clients that are not pods (the bootstrap admin, clients created through the admin API).]**
+
 **Service Registration** (at deployment):
 ```
 1. Deploy new MC instance

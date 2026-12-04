@@ -675,8 +675,7 @@ possibly the "hit its per-tick batch cap" WARN. This is expected, not a bug.
 | `INTERNAL_TLS_CERT_PATH` / `INTERNAL_TLS_KEY_PATH` | **Yes** | The certificate and key GC's HTTP and gRPC listeners serve (ADR-0041): the mounted `gc-service-internal-tls` Secret. There is no plaintext listener; missing or unusable files stop startup. Re-read on renewal. | None | `/etc/internal-tls/tls.crt`, `/etc/internal-tls/tls.key` |
 | `INTERNAL_TLS_RELOAD_INTERVAL_SECONDS` | **Yes** | How often the mounted TLS files are checked for a renewal or rotation. 1..3600. | None | `30` |
 | `MC_GRPC_TLS_NAME` | **Yes** | The DNS name every registered MC gRPC endpoint must present a certificate for (ADR-0041 §2). MC endpoints are pod IPs; GC sends nothing, its bearer included, to one that does not prove to be an MC. | None | `mc-service.dark-tower.svc.cluster.local` |
-| `GC_CLIENT_ID` | **Yes** | OAuth client ID for GC service | None | `gc-service` |
-| `GC_CLIENT_SECRET` | **Yes** | OAuth client secret for GC service | None | Secret value |
+| `AC_CLIENT_ASSERTION_PATH` | **Yes** | GC's credential to AC (ADR-0041 §3): the path of the pod's projected Kubernetes service account token (audience `ac-service`, the `ac-client-assertion` volume), sent to AC as a client assertion and re-read on every refresh. There is no client id or secret. A missing or empty file stops startup. | None | `/var/run/secrets/ac-service/token` |
 | `BIND_ADDRESS` | **Yes** | TCP bind address for the HTTP server | Reference `0.0.0.0:8080` (config.env) | `0.0.0.0:8080` |
 | `GC_GRPC_BIND_ADDRESS` | **Yes** | TCP bind address for the gRPC server (MC/MH registration, heartbeats, `NotifyMeetingEnded`) | Reference `0.0.0.0:50051` | `0.0.0.0:50051` |
 | `GC_REGION` | **Yes** | This GC's deployment region (MC/MH placement, MH availability gauge) | Reference `local` (Kind) | `us-east-1` |
@@ -766,47 +765,11 @@ Until then there are no selectable MHs, so expect a brief burst of meeting refus
 
 ### Kubernetes Secrets
 
-**Secret: `gc-service-secrets`** (namespace: `dark-tower`)
+GC has **no Secret of its own**.
 
-```yaml
-apiVersion: v1
-kind: Secret
-metadata:
-  name: gc-service-secrets
-  namespace: dark-tower
-type: Opaque
-data:
-  DATABASE_URL: <base64-encoded-connection-string>
-  GC_CLIENT_SECRET: <base64-encoded-secret>
-```
-
-**Creating secrets:**
-
-```bash
-# Create DATABASE_URL (adjust credentials and host)
-DATABASE_URL="postgresql://gc_user:REPLACE_PASSWORD@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full"
-
-# Create secret
-kubectl create secret generic gc-service-secrets \
-  --from-literal=DATABASE_URL="${DATABASE_URL}" \
-  --from-literal=GC_CLIENT_SECRET="${GC_CLIENT_SECRET}" \
-  --namespace dark-tower \
-  --dry-run=client -o yaml | kubectl apply -f -
-```
-
-**Rotating secrets:**
-
-```bash
-# Update secret
-kubectl create secret generic gc-service-secrets \
-  --from-literal=DATABASE_URL="${NEW_DATABASE_URL}" \
-  --from-literal=GC_CLIENT_SECRET="${NEW_GC_CLIENT_SECRET}" \
-  --namespace dark-tower \
-  --dry-run=client -o yaml | kubectl apply -f -
-
-# Restart pods to pick up new secret
-kubectl rollout restart deployment/gc-service -n dark-tower
-```
+- **Database**: `deployment.yaml` composes `DATABASE_URL` from `postgres-secret` (the credential's one owner), so there is no second copy to drift.
+- **AC credential**: none is stored. GC runs as ServiceAccount `gc-service` and authenticates to AC with its pod's projected service account token (ADR-0041 §3; `AC_CLIENT_ASSERTION_PATH`). The kubelet issues and rotates it; there is nothing to create or rotate by hand. AC's client record for GC names that service account (`subject`).
+- **TLS**: `gc-service-internal-tls`, issued and renewed by cert-manager (see "Internal TLS").
 
 ### Kubernetes ConfigMap
 
@@ -824,7 +787,6 @@ metadata:
 data:
   AC_JWKS_URL: "https://ac-service.dark-tower:8082/.well-known/jwks.json"
   AC_TOKEN_URL: "https://ac-service.dark-tower.svc.cluster.local:8082/api/v1/auth/service/token"
-  GC_CLIENT_ID: "gc-service"
   JWT_CLOCK_SKEW_SECONDS: "60"
 ```
 
@@ -884,12 +846,9 @@ resources:
 **Resolution:**
 
 ```bash
-# Verify Secret exists and is mounted
-kubectl get secret gc-service-secrets -n dark-tower
+# GC composes DATABASE_URL from postgres-secret: verify it exists
+kubectl get secret postgres-secret -n dark-tower
 kubectl describe pod <gc-pod> -n dark-tower | grep -A 5 "Mounts:"
-
-# Check Secret contents (base64 decode)
-kubectl get secret gc-service-secrets -n dark-tower -o jsonpath='{.data.DATABASE_URL}' | base64 -d
 
 # Test database connectivity from pod
 kubectl exec -it <gc-pod> -n dark-tower -- psql $DATABASE_URL -c "SELECT 1"
@@ -954,7 +913,8 @@ kubectl get configmap -n dark-tower -o yaml \
 
 **Causes:**
 - AC service rejecting token requests
-- `GC_CLIENT_ID` or `GC_CLIENT_SECRET` incorrect
+- GC's service account token is refused: wrong ServiceAccount, wrong token audience, or AC's client record for GC names another subject
+- AC cannot reach the cluster's TokenReview API (AC answers 503)
 - AC rate limiting GC requests
 - Network connectivity issues to AC token endpoint
 
@@ -964,19 +924,20 @@ kubectl get configmap -n dark-tower -o yaml \
 # Check TokenManager logs
 kubectl logs deployment/gc-service -n dark-tower --tail=100 | grep -i "token"
 
-# Test token endpoint directly
-# (one recipient per token, ADR-0041: GC holds one for MCs and one for AC —
-#  repeat with "scope":"internal:meeting-token")
-kubectl exec -it <gc-pod> -n dark-tower -- curl --cacert /etc/internal-ca/ca-bundle.pem -X POST $AC_TOKEN_URL \
-  -u "${GC_CLIENT_ID}:${GC_CLIENT_SECRET}" \
-  -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials","scope":"service.write.mc"}'
+# Obtain a token the way gc-service does (from a machine with cluster access; `ac` is the
+# helper at the top of this runbook). One recipient per token (ADR-0041): GC holds one for MCs and one for AC — repeat with scope internal:meeting-token.
+SA_TOKEN=$(kubectl create token gc-service -n dark-tower --audience ac-service)
+ac -i -X POST $AC/api/v1/auth/service/token -H 'Content-Type: application/json' \
+  -d "{\"grant_type\":\"client_credentials\",\"client_assertion_type\":\"urn:ietf:params:oauth:client-assertion-type:jwt-bearer\",\"client_assertion\":\"$SA_TOKEN\",\"scope\":\"service.write.mc\"}"
+# 200: the path works end to end. 401: see ac-service-incident-response.md
+# "Service account authentication". 503: AC cannot reach the cluster's TokenReview API.
 
 # Check AC service logs for rejection reasons
 kubectl logs deployment/ac-service -n dark-tower --tail=100 | grep -i "rejected\|invalid"
 ```
 
 **Fix:**
-1. Verify `GC_CLIENT_ID` and `GC_CLIENT_SECRET` are correct
+1. Verify the pod runs as ServiceAccount `gc-service` and mounts the `ac-client-assertion` volume (`kubectl describe pod`)
 2. Check AC service credentials table for GC service registration
 3. Review AC rate limiting configuration
 

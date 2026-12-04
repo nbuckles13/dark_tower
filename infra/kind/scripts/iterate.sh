@@ -168,6 +168,43 @@ load_internal_tls_material() {
     export INTERNAL_CA_BUNDLE_PATH="${INTERNAL_TLS_DIR}/ca-bundle.pem"
 }
 
+# ADR-0041 §3: a host-run service has no pod, so no kubelet-mounted service
+# account token. It gets the same thing from the cluster by name: a token for
+# the ServiceAccount its pods run as (`kubectl create token`), written beside
+# the TLS material and pointed at by the keys the service reads. Valid for 8
+# hours (the API server may cap it lower): restart the run when it expires.
+#  - AC: its own token and the cluster CA, with which it asks the API server
+#    for TokenReviews (`kubernetes.default.svc` resolves through Telepresence).
+#  - GC, MC, MH: a token for the audience AC requires, their credential to AC.
+load_service_account_material() {
+    local token_file="${INTERNAL_TLS_DIR}/service-account-token"
+    if [[ -n "${AC_TOKEN_REVIEW_TOKEN_PATH:-}" ]]; then
+        if ! (umask 077; kubectl create token "${STATEFULSET}" -n "${NAMESPACE}" --duration 8h > "${token_file}") \
+            || [[ ! -s "${token_file}" ]]; then
+            log_error "could not create a token for ServiceAccount ${NAMESPACE}/${STATEFULSET} (AC's TokenReview credential; ADR-0041)"
+            exit 1
+        fi
+        if ! kubectl get configmap kube-root-ca.crt -n "${NAMESPACE}" \
+            -o 'jsonpath={.data.ca\.crt}' > "${INTERNAL_TLS_DIR}/cluster-ca.crt" \
+            || [[ ! -s "${INTERNAL_TLS_DIR}/cluster-ca.crt" ]]; then
+            log_error "could not read the cluster CA (ConfigMap ${NAMESPACE}/kube-root-ca.crt; ADR-0041)"
+            exit 1
+        fi
+        export AC_TOKEN_REVIEW_TOKEN_PATH="${token_file}"
+        export AC_TOKEN_REVIEW_CA_PATH="${INTERNAL_TLS_DIR}/cluster-ca.crt"
+    fi
+    if [[ -n "${AC_CLIENT_ASSERTION_PATH:-}" ]]; then
+        local audience
+        audience="$(sed -nE 's/^AC_CLIENT_ASSERTION_AUDIENCE=(.+)$/\1/p' "${PROJECT_ROOT}/infra/services/ac-service/config.env")"
+        if [[ -z "${audience}" ]] || ! (umask 077; kubectl create token "${STATEFULSET}" -n "${NAMESPACE}" \
+            --audience "${audience}" --duration 8h > "${token_file}") || [[ ! -s "${token_file}" ]]; then
+            log_error "could not create a token for ServiceAccount ${NAMESPACE}/${STATEFULSET} with AC's audience '${audience}' (the service's credential to AC; ADR-0041)"
+            exit 1
+        fi
+        export AC_CLIENT_ASSERTION_PATH="${token_file}"
+    fi
+}
+
 run_local_service() {
     log_step "Starting local ${BINARY}..."
     echo ""
@@ -204,6 +241,7 @@ run_local_service() {
     export RUST_LOG="info,${BINARY//-/_}=debug"
     export BIND_ADDRESS="0.0.0.0:${PORT}"
     load_internal_tls_material
+    load_service_account_material
     # Disable drain period for fast local shutdown (production uses 30s)
     export AC_DRAIN_SECONDS=0
 

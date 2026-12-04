@@ -47,6 +47,10 @@ spec:
         app: mh-service
         component: media
     spec:
+      # Its own identity (serviceaccount.yaml), and no Kubernetes API token: the
+      # only token mounted is the one for AC below.
+      serviceAccountName: mh-service
+      automountServiceAccountToken: false
       # SINGLE SOURCE OF TRUTH for every MH's planned drain (ADR-0039 §7).
       # A kustomize replacement (kustomization.yaml) copies this value into the
       # MH_TERMINATION_GRACE_SECONDS env entry below, and MH drains for
@@ -446,14 +450,13 @@ spec:
             configMapKeyRef:
               name: mh-service-config
               key: MH_TLS_KEY_PATH
-        # OAuth 2.0 client credentials for AC authentication (ADR-0010)
-        - name: MH_CLIENT_ID
-          value: "media-handler"
-        - name: MH_CLIENT_SECRET
+        # This pod's credential to AC is its service account token (ADR-0041 §3):
+        # no client id, no client secret.
+        - name: AC_CLIENT_ASSERTION_PATH
           valueFrom:
-            secretKeyRef:
-              name: mh-service-secrets
-              key: MH_CLIENT_SECRET
+            configMapKeyRef:
+              name: mh-service-config
+              key: AC_CLIENT_ASSERTION_PATH
         # Pod IP for gRPC advertise address (downward API)
         - name: POD_IP
           valueFrom:
@@ -521,6 +524,9 @@ spec:
         - name: internal-ca
           mountPath: /etc/internal-ca
           readOnly: true
+        - name: ac-client-assertion
+          mountPath: /var/run/secrets/ac-service
+          readOnly: true
         - name: internal-tls
           mountPath: /etc/internal-tls
           readOnly: true
@@ -537,6 +543,17 @@ spec:
       - name: internal-ca
         configMap:
           name: internal-ca-bundle
+      # This pod's credential to AC (ADR-0041 §3): a service account token the
+      # kubelet issues for the audience `ac-service` only, bound to this pod and
+      # rotated before it expires. Nothing is stored in git or a Secret.
+      - name: ac-client-assertion
+        projected:
+          defaultMode: 0440
+          sources:
+          - serviceAccountToken:
+              audience: ac-service
+              expirationSeconds: 3600
+              path: token
       # MH's internal server certificate (ADR-0041 §1), issued and renewed by
       # cert-manager (certificate.yaml). Re-read on renewal.
       - name: internal-tls

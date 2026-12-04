@@ -7,6 +7,7 @@ resources:
   - pdb.yaml
   - network-policy.yaml
   - certificate.yaml
+  - serviceaccount.yaml
   # service-monitor.yaml NOT listed — requires Prometheus Operator CRD
 
 # The internal certificate policy (ADR-0041 §1), applied to this base's Certificate(s).

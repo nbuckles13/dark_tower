@@ -47,6 +47,9 @@ hex = { workspace = true }
 # Local dependencies
 # `db`: the shared Postgres connect path (`common::db`); only AC and GC enable it.
 common = { path = "../common", features = ["db"] }
+# The TokenReview call to the cluster API server (ADR-0041 §3).
+reqwest = { workspace = true }
+async-trait = { workspace = true }
 
 [dev-dependencies]
 # Testing utilities
@@ -60,7 +63,6 @@ common = { path = "../common", features = ["test-utils", "db"] }
 
 # Test framework
 tokio = { workspace = true, features = ["test-util"] }
-reqwest = { workspace = true }
 http-body-util = { workspace = true }
 
 # Request-span / inbound trace-context tests (tests/otel_*.rs): exported-span

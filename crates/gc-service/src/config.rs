@@ -6,7 +6,6 @@
 use crate::mh_endpoint_policy::MhEndpointAllowlist;
 use axum::http::HeaderValue;
 use common::jwt::MAX_CLOCK_SKEW;
-use common::secret::SecretString;
 use std::collections::HashMap;
 use std::env;
 use std::fmt;
@@ -723,11 +722,11 @@ pub struct Config {
     /// Used for assignment tracking and debugging.
     pub gc_id: String,
 
-    /// OAuth client ID for GC to authenticate with AC.
-    pub gc_client_id: String,
-
-    /// OAuth client secret for GC to authenticate with AC (SecretString prevents logging).
-    pub gc_client_secret: SecretString,
+    /// Path of this pod's projected Kubernetes service account token (audience
+    /// `ac-service`), which it presents to AC as its client assertion
+    /// (ADR-0041 §3). REQUIRED. There is no client id or secret: the kubelet
+    /// issues and rotates the token, and the file is re-read on every refresh.
+    pub ac_client_assertion_path: String,
 
     /// In-cluster OTel collector endpoint for the telemetry proxy (R-2).
     ///
@@ -804,8 +803,7 @@ impl fmt::Debug for Config {
             .field("meeting_release", &self.meeting_release)
             .field("drain", &self.drain)
             .field("gc_id", &self.gc_id)
-            .field("gc_client_id", &self.gc_client_id)
-            .field("gc_client_secret", &"[REDACTED]")
+            .field("ac_client_assertion_path", &self.ac_client_assertion_path)
             .field("otel_collector_endpoint", &self.otel_collector_endpoint)
             .field("telemetry_proxy_max_bytes", &self.telemetry_proxy_max_bytes)
             .field(
@@ -1132,15 +1130,11 @@ impl Config {
             format!("{}-{}-{}", DEFAULT_GC_ID_PREFIX, hostname, short_suffix)
         });
 
-        // Parse OAuth client credentials (required for TokenManager)
-        let gc_client_id = vars
-            .get("GC_CLIENT_ID")
-            .ok_or_else(|| ConfigError::MissingEnvVar("GC_CLIENT_ID".to_string()))?
-            .clone();
-
-        let gc_client_secret = vars
-            .get("GC_CLIENT_SECRET")
-            .ok_or_else(|| ConfigError::MissingEnvVar("GC_CLIENT_SECRET".to_string()))?
+        // REQUIRED (ADR-0041 §3): this service authenticates to AC with its
+        // pod's service account token, not a client secret.
+        let ac_client_assertion_path = vars
+            .get("AC_CLIENT_ASSERTION_PATH")
+            .ok_or_else(|| ConfigError::MissingEnvVar("AC_CLIENT_ASSERTION_PATH".to_string()))?
             .clone();
 
         // Telemetry proxy: in-cluster OTel collector endpoint (R-2). Bare
@@ -1255,8 +1249,7 @@ impl Config {
             meeting_release,
             drain,
             gc_id,
-            gc_client_id,
-            gc_client_secret: SecretString::from(gc_client_secret),
+            ac_client_assertion_path,
             otel_collector_endpoint,
             telemetry_proxy_max_bytes,
             telemetry_proxy_rate_limit_per_minute,
@@ -1290,7 +1283,6 @@ impl Config {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use common::secret::ExposeSecret;
 
     /// ADR-0041 §4: a plaintext URL on an internal link that is on TLS stops
     /// startup, naming the key; https passes.
@@ -1331,8 +1323,10 @@ mod tests {
                 "DATABASE_URL".to_string(),
                 "postgresql://localhost/gc_test".to_string(),
             ),
-            ("GC_CLIENT_ID".to_string(), "test-gc-client".to_string()),
-            ("GC_CLIENT_SECRET".to_string(), "test-gc-secret".to_string()),
+            (
+                "AC_CLIENT_ASSERTION_PATH".to_string(),
+                "/var/run/secrets/ac-service/token".to_string(),
+            ),
             // Test-local values for every REQUIRED behaviour/topology key
             // (the shipped values are config.env's).
             ("BIND_ADDRESS".to_string(), "0.0.0.0:8080".to_string()),
@@ -1658,8 +1652,7 @@ mod tests {
     /// one fails startup with `MissingEnvVar` naming it.
     const REQUIRED_KEYS: &[&str] = &[
         "DATABASE_URL",
-        "GC_CLIENT_ID",
-        "GC_CLIENT_SECRET",
+        "AC_CLIENT_ASSERTION_PATH",
         "BIND_ADDRESS",
         "GC_GRPC_BIND_ADDRESS",
         "GC_REGION",
@@ -1736,9 +1729,11 @@ mod tests {
         );
         // GC ID should be auto-generated
         assert!(config.gc_id.starts_with("gc-"));
-        // OAuth client credentials should be loaded
-        assert_eq!(config.gc_client_id, "test-gc-client");
-        assert_eq!(config.gc_client_secret.expose_secret(), "test-gc-secret");
+        // The service account token GC presents to AC
+        assert_eq!(
+            config.ac_client_assertion_path,
+            "/var/run/secrets/ac-service/token"
+        );
         assert_eq!(
             config.otel_collector_endpoint,
             "http://otel-collector.test:4318"
@@ -2052,21 +2047,14 @@ mod tests {
     }
 
     #[test]
-    fn test_from_vars_missing_gc_client_id() {
+    fn test_from_vars_missing_client_assertion_path() {
         let mut vars = base_vars();
-        vars.remove("GC_CLIENT_ID");
+        vars.remove("AC_CLIENT_ASSERTION_PATH");
 
         let result = Config::from_vars(&vars);
-        assert!(matches!(result, Err(ConfigError::MissingEnvVar(v)) if v == "GC_CLIENT_ID"));
-    }
-
-    #[test]
-    fn test_from_vars_missing_gc_client_secret() {
-        let mut vars = base_vars();
-        vars.remove("GC_CLIENT_SECRET");
-
-        let result = Config::from_vars(&vars);
-        assert!(matches!(result, Err(ConfigError::MissingEnvVar(v)) if v == "GC_CLIENT_SECRET"));
+        assert!(
+            matches!(result, Err(ConfigError::MissingEnvVar(v)) if v == "AC_CLIENT_ASSERTION_PATH")
+        );
     }
 
     #[test]
@@ -2199,18 +2187,16 @@ mod tests {
     }
 
     #[test]
-    fn test_debug_redacts_gc_client_secret() {
+    fn test_debug_redacts_only_the_database_url() {
         let vars = base_vars();
         let config = Config::from_vars(&vars).expect("Config should load successfully");
 
         let debug_output = format!("{:?}", config);
 
-        // gc_client_id should be visible, gc_client_secret should be redacted
-        assert!(debug_output.contains("test-gc-client"));
-        assert!(!debug_output.contains("test-gc-secret"));
-        // Should have two [REDACTED] entries (database_url and gc_client_secret)
+        // The token PATH is not a secret; GC holds no client secret at all.
+        assert!(debug_output.contains("/var/run/secrets/ac-service/token"));
         let redacted_count = debug_output.matches("[REDACTED]").count();
-        assert_eq!(redacted_count, 2);
+        assert_eq!(redacted_count, 1);
     }
 
     // ============================================================================

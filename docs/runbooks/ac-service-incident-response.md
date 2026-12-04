@@ -633,6 +633,30 @@ openssl s_client -connect ac-service.dark-tower:8082 -servername ac-service.dark
 
 **Escalation**: Infrastructure for cert-manager / trust-manager faults; Security if a certificate was issued that should not have been.
 
+<a id="service-account-authentication"></a>
+
+### Scenario 9: Service account authentication (TokenReview)
+
+GC, MC and MH hold no client secret (ADR-0041 §3). Each sends its pod's Kubernetes service account token (audience `ac-service`) to AC as a client assertion; AC asks this cluster's API server to validate it (TokenReview) and issues a service token to the client record whose `subject` is that service account. `ac_client_assertions_total{outcome}` counts every attempt.
+
+| Symptom | Means | Do |
+|---|---|---|
+| `ACClientAssertionReviewUnavailable`; services log 503 from AC | AC cannot complete a TokenReview | AC logs `The cluster could not review a client assertion` with a `reason`. *could not be reached*: the API server is down, or AC's NetworkPolicy has no egress rule to it (Kind: `network-policy-apiserver-patch.yaml`). *refused the review request*: AC's ServiceAccount lost its `system:auth-delegator` binding (`kubectl get clusterrolebinding dark-tower-ac-service-token-review`), or its own token is unreadable. |
+| `outcome="not_authenticated"` from one service | The cluster does not vouch for that service's token | The pod's `ac-client-assertion` volume has the wrong `audience` (must equal AC's `AC_CLIENT_ASSERTION_AUDIENCE`), or the token is stale (a pod that was deleted). `kubectl describe pod` shows the projected volume. |
+| `outcome="unknown_subject"` | The token names a service account no client record has | The service runs as the wrong ServiceAccount (`default` is never accepted), or its record's `subject` is wrong: `SELECT client_id, subject FROM service_credentials WHERE subject IS NOT NULL;` |
+| `outcome="rate_limited"`; a service gets 429 | That pod's address was refused `AC_RATE_LIMIT_MAX_ATTEMPTS` times within `AC_RATE_LIMIT_WINDOW_MINUTES`, so AC stopped reviewing its tokens | Fix what was refusing it (the rows above), then wait out the window or replace the pod (a new pod has a new address). The count is per AC pod, in memory: restarting AC clears it. From an address that is not a service: something is probing the token endpoint. |
+| `outcome="inactive"` | The client record was deactivated | Reactivation is not offered by the admin API; restore the row deliberately. |
+
+Tokens already issued keep working until they expire (1 hour), so an API server outage shorter than a service's remaining token lifetime is invisible to meetings. There is no secret to rotate for these clients: `POST /api/v1/admin/clients/{id}/rotate-secret` answers 409 for them.
+
+To obtain a token as a service, from a machine with cluster access:
+
+```bash
+SA_TOKEN=$(kubectl create token mc-service -n dark-tower --audience ac-service)
+ac -X POST $AC/api/v1/auth/service/token -H 'Content-Type: application/json' \
+  -d "{\"grant_type\":\"client_credentials\",\"client_assertion_type\":\"urn:ietf:params:oauth:client-assertion-type:jwt-bearer\",\"client_assertion\":\"$SA_TOKEN\",\"scope\":\"service.write.mh\"}"
+```
+
 ---
 
 ## Diagnostic Commands
