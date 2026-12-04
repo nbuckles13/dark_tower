@@ -638,8 +638,12 @@ else
     n_ipblock="$(grep -c 'ipBlock:' <<<"$np" || true)"
     cidr="$(sed -nE 's/^[[:space:]]*cidr:[[:space:]]*([^[:space:]]+).*$/\1/p' <<<"$np")"
     excepts="$(awk '/^[[:space:]]*except:/ { f = 1; next } f && /^[[:space:]]*- / { sub(/^[[:space:]]*- /, ""); print; next } { f = 0 }' <<<"$np")"
-    if [[ "$n_ipblock" != "1" || "$cidr" != "0.0.0.0/0" || "$excepts" != "$ps_static" ]]; then
-      netpol_fail+=("rendered ${svc} NetworkPolicy (Kind overlay) must carry exactly ONE ipBlock {cidr: 0.0.0.0/0, except: [${ps_static}]} (the kind podSubnet); got ipBlocks=${n_ipblock} cidr='${cidr}' except='${excepts//$'\n'/,}'")
+    # AC carries a second rule of the SAME shape: egress to the API server
+    # (network-policy-apiserver-patch.yaml, ADR-0041 §3 TokenReview).
+    want_ipblocks=1; [[ "$svc" != "ac-service" ]] || want_ipblocks=2
+    cidrs="$(sort -u <<<"$cidr")"; excepts="$(sort -u <<<"$excepts")"
+    if [[ "$n_ipblock" != "$want_ipblocks" || "$cidrs" != "0.0.0.0/0" || "$excepts" != "$ps_static" ]]; then
+      netpol_fail+=("rendered ${svc} NetworkPolicy (Kind overlay) must carry exactly ${want_ipblocks} ipBlock(s), each {cidr: 0.0.0.0/0, except: [${ps_static}]} (the kind podSubnet); got ipBlocks=${n_ipblock} cidr='${cidrs//$'\n'/,}' except='${excepts//$'\n'/,}'")
     fi
   done
 fi
@@ -649,7 +653,7 @@ else
   FAIL=$((FAIL + 1))
   for __m in "${netpol_fail[@]}"; do FAILURES+=("[kind-netpol-podsubnet-sync] ${__m}"); done
 fi
-unset netpol_fail ps_static ps_tmpl svc base_np rendered np n_ipblock cidr excepts __m
+unset netpol_fail ps_static ps_tmpl svc base_np rendered np n_ipblock cidr cidrs excepts want_ipblocks __m
 
 # --- devloop.sh launch-time slug cap 41. Reject exits BEFORE any container/cluster creation:
 #     run in a NON-git temp dir ($WORK) so a passing slug can't proceed to real work, and prove
@@ -1900,7 +1904,10 @@ if [[ -n "$REAL_KUBECTL" ]]; then
   assert_rc "mh-template-strategy-recreate" 0 "$([[ "$(jq -r .spec.strategy.type <<< "$tpl")" == Recreate ]] && echo 0 || echo 1)"
   # S5: refs only — no Secret material inlined.
   assert_absent "mh-template-no-pem" "BEGIN" "$tpl"
-  assert_rc "mh-template-client-secret-is-a-ref" 0 "$(jq -e '[.spec.template.spec.containers[].env[] | select(.name == "MH_CLIENT_SECRET") | .valueFrom.secretKeyRef.name] == ["mh-service-secrets"]' <<< "$tpl" >/dev/null && echo 0 || echo 1)"
+  # ADR-0041 §3: MH holds no client secret. Its credential to AC is a projected service
+  # account token for the audience AC requires, and it gets no Kubernetes API token.
+  assert_rc "mh-template-has-no-client-secret" 0 "$(jq -e '[.spec.template.spec.containers[].env[] | select(.name | test("CLIENT_(ID|SECRET)$"))] | length == 0' <<< "$tpl" >/dev/null && echo 0 || echo 1)"
+  assert_rc "mh-template-assertion-token-is-projected" 0 "$(jq -e '.spec.template.spec.serviceAccountName == "mh-service" and .spec.template.spec.automountServiceAccountToken == false and ([.spec.template.spec.volumes[] | select(.name == "ac-client-assertion") | .projected.sources[].serviceAccountToken | select(.audience == "ac-service" and .path == "token")] | length == 1)' <<< "$tpl" >/dev/null && echo 0 || echo 1)"
   # S4: shareProcessNamespace is Kind-only test instrumentation: in the Kind template, absent
   # from the base render.
   assert_rc "mh-template-kind-shares-pid-namespace" 0 "$(jq -e '.spec.template.spec.shareProcessNamespace == true' <<< "$tpl" >/dev/null && echo 0 || echo 1)"
@@ -2017,6 +2024,9 @@ case "\${args[0]:-}" in
   delete)
     printf '%s\n' "\${args[*]}" >> "${MARK}/deleted"
     exit 0 ;;
+  patch)
+    printf '%s\n' "\${args[*]}" >> "${MARK}/patched"
+    exit 0 ;;
   rollout)
     case "\${args[1]:-}" in
       restart) printf '%s\n' "\${args[2]}" >> "${MARK}/restarted"; exit 0 ;;
@@ -2073,6 +2083,11 @@ case "\${args[0]:-}" in
       [[ -z "\${STUB_READYZ_FAIL:-}" ]] || { echo "kubectl stub: readyz timed out" >&2; exit 1; }
       [[ -z "\${STUB_READYZ_HANG:-}" ]] || { sleep 30; exit 0; }
       echo ok; exit 0
+    fi
+    # ADR-0041 §3: deploy.sh reads MC's Secret to see whether the retired client-secret key is still there.
+    if [[ "\${args[1]:-}" == secret && "\${args[2]:-}" == mc-service-secrets ]]; then
+      [[ -z "\${STUB_RETIRED_READ_FAIL:-}" ]] || { echo "kubectl stub: secret read failed" >&2; exit 1; }
+      printf '%s' "\${STUB_RETIRED_KEY:-}"; exit 0
     fi
     [[ -n "\${STUB_GET_FAIL:-}" && "\${args[1]:-}" != "events" ]] && { echo "kubectl stub: get failed" >&2; exit 1; }
     case "\${args[1]:-}" in
@@ -2882,6 +2897,24 @@ assert_rc "mh-removed-gc-route-extracted" 0 "$([[ "$(grep -c . <<< "$gc_route_sr
 assert_rc "mh-removed-scope-is-gcs-required-scope" 0 "$([[ -n "$gc_scope_src" && "$deploy_scopes" == "[\"${gc_scope_src}\"]" ]] && echo 0 || echo "1 (deploy='${deploy_scopes}' gc='${gc_scope_src}')")"
 assert_rc "mh-removed-route-is-gcs-route" 0 "$([[ -n "$gc_route_src" && "$deploy_route" == "$gc_route_src" ]] && echo 0 || echo "1 (deploy='${deploy_route}' gc='${gc_route_src}')")"
 
+# ADR-0041 §3: the client secrets GC, MC and MH no longer hold are removed from a cluster
+# deployed before the change. The two whole Secrets are deleted by name; MC's Secret keeps its
+# binding-token key and loses only the retired one; a cluster without the key is patched not at
+# all; and a FAILED read fails the step instead of passing as "already gone".
+reset_marks
+out="$(dstep remove_retired_client_secrets)"; rc=$?
+assert_rc "retired-secrets-absent-key-ok" 0 "$rc"
+assert_status "retired-secrets-deleted-by-name" "delete secret gc-service-secrets mh-service-secrets -n dark-tower --ignore-not-found" "$(cat "${MARK}/deleted" 2>/dev/null)"
+assert_rc "retired-secrets-absent-key-not-patched" 0 "$([[ ! -e "${MARK}/patched" ]] && echo 0 || echo 1)"
+reset_marks
+out="$(STUB_RETIRED_KEY=c2VjcmV0 dstep remove_retired_client_secrets)"; rc=$?
+assert_rc "retired-secrets-present-key-ok" 0 "$rc"
+assert_status "retired-secrets-present-key-removed" 'patch secret mc-service-secrets -n dark-tower --type=json -p [{"op":"remove","path":"/data/MC_CLIENT_SECRET"}]' "$(cat "${MARK}/patched" 2>/dev/null)"
+reset_marks
+out="$(STUB_RETIRED_READ_FAIL=1 dstep remove_retired_client_secrets)"; rc=$?
+assert_rc "retired-secrets-read-failure-fails-the-step" 1 "$([[ "$rc" -ne 0 ]] && echo 1 || echo 0)"
+assert_rc "retired-secrets-read-failure-patches-nothing" 0 "$([[ ! -e "${MARK}/patched" ]] && echo 0 || echo 1)"
+
 # upgrade OK without its contract `replaced` array: cannot tell whether it removed an MH.
 reset_marks
 out="$(STUB_JOBS="$JOBS_OK" STUB_MH_INITIAL=2 STUB_MH_REPLACED=null dstep converge_mh_pool)"; rc=$?
@@ -2925,6 +2958,25 @@ for pair in "mc|${mc_tls_names}" "mh|${mh_tls_names}"; do
   assert_rc "${svc}-tls-name-copies-agree" 1 "$(sort -u <<< "$names" | grep -c .)"
   assert_rc "${svc}-tls-name-is-on-the-certificate" 0 "$(grep -qxF "    - $(head -n1 <<< "$names")" "${REPO_ROOT}/infra/services/${svc}-service/certificate.yaml" && echo 0 || echo 1)"
 done
+
+# ADR-0041 §3: service-account authentication restates three facts in places that cannot
+# be derived from one another. Guard the drift:
+#  - the audience AC requires == the audience of every workload's projected token;
+#  - the token path each service reads == where that volume is mounted;
+#  - each seeded client record's subject == a ServiceAccount its workloads run as.
+sa_audience="$(cfg_val ac-service AC_CLIENT_ASSERTION_AUDIENCE)"
+assert_rc "ac-assertion-audience-set" 0 "$([[ -n "$sa_audience" ]] && echo 0 || echo 1)"
+for wl in gc-service/deployment.yaml mc-service/mc-0-deployment.yaml mc-service/mc-1-deployment.yaml mh-service/deployment.yaml; do
+  svc="${wl%%/*}"; f="${REPO_ROOT}/infra/services/${wl}"
+  assert_rc "assertion-audience-matches-ac:${wl}" 0 "$([[ "$(sed -nE 's/^ +audience: (.+)$/\1/p' "$f")" == "$sa_audience" ]] && echo 0 || echo 1)"
+  mount="$(awk '/- name: ac-client-assertion$/ {f = 1; next} f && /mountPath:/ {print $2; exit}' "$f")"
+  tok="$(awk '/serviceAccountToken:/ {f = 1} f && /path:/ {print $2; exit}' "$f")"
+  assert_rc "assertion-path-is-the-mounted-token:${wl}" 0 "$([[ -n "$mount" && "$(cfg_val "$svc" AC_CLIENT_ASSERTION_PATH)" == "${mount}/${tok}" ]] && echo 0 || echo 1)"
+  sa="$(sed -nE 's/^ +serviceAccountName: (.+)$/\1/p' "$f")"
+  assert_rc "service-account-declared:${wl}" 0 "$(grep -qxF "  name: ${sa}" "${REPO_ROOT}/infra/services/${svc}/serviceaccount.yaml" && echo 0 || echo 1)"
+  assert_rc "service-account-is-a-seeded-subject:${wl}" 1 "$(grep -c "'system:serviceaccount:dark-tower:${sa}'" "${REPO_ROOT}/infra/kind/scripts/deploy.sh")"
+done
+assert_rc "seeded-subjects-are-three" 3 "$(grep -c "'system:serviceaccount:dark-tower:" "${REPO_ROOT}/infra/kind/scripts/deploy.sh")"
 
 # service_host_url DERIVES the address (render nodePort -> kind-config host mapping): a devloop
 # cluster's config moves it to the gateway, and a config that does not publish the node port is

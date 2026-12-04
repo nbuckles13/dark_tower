@@ -112,3 +112,8 @@ spec:
     ports:
     - protocol: TCP
       port: 4317
+  # AC also needs egress to the cluster's API SERVER (TokenReview, ADR-0041 §3).
+  # That is not a pod and its address is the cluster's own, so the rule is the
+  # environment overlay's to state (Kind: overlays/kind/services/ac-service/
+  # network-policy-apiserver-patch.yaml). Without one, every deployed service's
+  # token request fails 503.

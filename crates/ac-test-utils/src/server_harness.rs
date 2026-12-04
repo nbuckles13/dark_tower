@@ -57,7 +57,16 @@ impl TestAuthServer {
     /// * `Ok(TestAuthServer)` - Running server instance
     /// * `Err(anyhow::Error)` - If server spawn fails
     pub async fn spawn(pool: PgPool) -> Result<Self, anyhow::Error> {
-        Self::spawn_with_bootstrap_admin(pool, None).await
+        Self::spawn_with(pool, None, None).await
+    }
+
+    /// [`Self::spawn`] with a stand-in for the cluster's TokenReview API, so a
+    /// test can drive the service-account path (ADR-0041 §3) without a cluster.
+    pub async fn spawn_with_token_review(
+        pool: PgPool,
+        token_review: Arc<dyn ac_service::services::token_review::TokenReview>,
+    ) -> Result<Self, anyhow::Error> {
+        Self::spawn_with(pool, None, Some(token_review)).await
     }
 
     /// [`Self::spawn`] with `Config::bootstrap_admin` set, as AC runs when
@@ -68,6 +77,14 @@ impl TestAuthServer {
     pub async fn spawn_with_bootstrap_admin(
         pool: PgPool,
         bootstrap_admin: Option<ac_service::config::BootstrapAdmin>,
+    ) -> Result<Self, anyhow::Error> {
+        Self::spawn_with(pool, bootstrap_admin, None).await
+    }
+
+    async fn spawn_with(
+        pool: PgPool,
+        bootstrap_admin: Option<ac_service::config::BootstrapAdmin>,
+        token_review: Option<Arc<dyn ac_service::services::token_review::TokenReview>>,
     ) -> Result<Self, anyhow::Error> {
         // Use test master key from crypto_fixtures
         let master_key = test_master_key();
@@ -103,12 +120,22 @@ impl TestAuthServer {
             cluster_name: "test-cluster".to_string(),
             drain_seconds: 0,
             bootstrap_admin,
+            // The harness substitutes the reviewer (`spawn_with_token_review`)
+            // and never dials a cluster.
+            token_review: ac_service::config::TokenReviewConfig::default(),
         };
 
         // Create application state
         let state = Arc::new(AppState {
             pool: pool.clone(),
             config: config.clone(),
+            token_review: token_review.map(|reviewer| {
+                Arc::new(ac_service::services::token_review::AssertionGate::new(
+                    reviewer,
+                    u32::try_from(config.rate_limit_max_attempts).unwrap_or(u32::MAX),
+                    std::time::Duration::from_secs(60),
+                ))
+            }),
         });
 
         // Initialize metrics recorder for test server

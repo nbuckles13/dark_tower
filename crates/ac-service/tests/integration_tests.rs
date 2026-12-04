@@ -23,3 +23,6 @@ mod internal_token_tests;
 
 #[path = "integration/bootstrap_admin_tests.rs"]
 mod bootstrap_admin_tests;
+
+#[path = "integration/service_account_tests.rs"]
+mod service_account_tests;

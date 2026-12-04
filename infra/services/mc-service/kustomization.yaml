@@ -7,6 +7,7 @@ resources:
   - service.yaml
   # mc-service-secrets ONLY
   - secret.yaml
+  - serviceaccount.yaml
   # mc-service-tls NOT listed — created imperatively by
   # infra/kind/scripts/provision.sh:create_tls_secret() from the certs
   # scripts/generate-dev-certs.sh generates, because listing it would commit

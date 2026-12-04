@@ -95,8 +95,10 @@ impl TestServer {
                 "AC_JWKS_URL".to_string(),
                 format!("{}/.well-known/jwks.json", mock_server.uri()),
             ),
-            ("GC_CLIENT_ID".to_string(), "test-gc-client".to_string()),
-            ("GC_CLIENT_SECRET".to_string(), "test-gc-secret".to_string()),
+            (
+                "AC_CLIENT_ASSERTION_PATH".to_string(),
+                "/var/run/secrets/ac-service/token".to_string(),
+            ),
         ]);
         gc_test_utils::fill_required_config(&mut vars);
         let config = Config::from_vars(&vars)?;

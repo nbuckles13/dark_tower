@@ -23,6 +23,10 @@ spec:
         app: gc-service
         component: gateway
     spec:
+      # Its own identity (serviceaccount.yaml), and no Kubernetes API token: the
+      # only token mounted is the one for AC below.
+      serviceAccountName: gc-service
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 35
       securityContext:
         runAsNonRoot: true
@@ -283,14 +287,13 @@ spec:
               key: POSTGRES_DB
         - name: DATABASE_URL
           value: "postgresql://$(PG_USER):$(PG_PASSWORD)@postgres.dark-tower.svc.cluster.local:5432/$(PG_DB)"
-        # OAuth 2.0 client credentials for AC authentication (ADR-0010)
-        - name: GC_CLIENT_ID
-          value: "global-controller"
-        - name: GC_CLIENT_SECRET
+        # This pod's credential to AC is its service account token (ADR-0041 §3):
+        # no client id, no client secret.
+        - name: AC_CLIENT_ASSERTION_PATH
           valueFrom:
-            secretKeyRef:
-              name: gc-service-secrets
-              key: GC_CLIENT_SECRET
+            configMapKeyRef:
+              name: gc-service-config
+              key: AC_CLIENT_ASSERTION_PATH
         - name: RUST_LOG
           value: "info,gc_service=debug"
         resources:
@@ -334,6 +337,9 @@ spec:
         - name: internal-ca
           mountPath: /etc/internal-ca
           readOnly: true
+        - name: ac-client-assertion
+          mountPath: /var/run/secrets/ac-service
+          readOnly: true
         - name: internal-tls
           mountPath: /etc/internal-tls
           readOnly: true
@@ -346,6 +352,17 @@ spec:
       - name: internal-ca
         configMap:
           name: internal-ca-bundle
+      # This pod's credential to AC (ADR-0041 §3): a service account token the
+      # kubelet issues for the audience `ac-service` only, bound to this pod and
+      # rotated before it expires. Nothing is stored in git or a Secret.
+      - name: ac-client-assertion
+        projected:
+          defaultMode: 0440
+          sources:
+          - serviceAccountToken:
+              audience: ac-service
+              expirationSeconds: 3600
+              path: token
       # GC's internal server certificate (ADR-0041 §1), issued and renewed by
       # cert-manager (certificate.yaml). GC re-reads the files on renewal.
       - name: internal-tls

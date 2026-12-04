@@ -23,8 +23,10 @@ pub fn mc_app_state(pool: PgPool, max_exclude_handler_ids: Option<u32>) -> Arc<A
             "DATABASE_URL".to_string(),
             "postgresql://test/test".to_string(),
         ),
-        ("GC_CLIENT_ID".to_string(), "test-gc-client".to_string()),
-        ("GC_CLIENT_SECRET".to_string(), "test-gc-secret".to_string()),
+        (
+            "AC_CLIENT_ASSERTION_PATH".to_string(),
+            "/var/run/secrets/ac-service/token".to_string(),
+        ),
     ]);
     gc_test_utils::fill_required_config(&mut vars);
     if let Some(cap) = max_exclude_handler_ids {

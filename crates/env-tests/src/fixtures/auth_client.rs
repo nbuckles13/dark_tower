@@ -227,14 +227,33 @@ pub fn bootstrap_admin_secret() -> String {
     required_admin_var(ADMIN_CLIENT_SECRET_VAR)
 }
 
-/// OAuth 2.0 token request.
-#[derive(Debug, Serialize)]
+/// OAuth 2.0 token request: a client id and secret, OR a client assertion (a
+/// Kubernetes service account token, ADR-0041 §3) — never both.
+#[derive(Serialize)]
 pub struct TokenRequest {
     pub grant_type: String,
-    pub client_id: String,
-    pub client_secret: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_assertion_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_assertion: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+}
+
+/// Never the secret or the assertion: both are credentials.
+impl std::fmt::Debug for TokenRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenRequest")
+            .field("grant_type", &self.grant_type)
+            .field("client_id", &self.client_id)
+            .field("client_assertion_type", &self.client_assertion_type)
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TokenRequest {
@@ -247,13 +266,30 @@ impl TokenRequest {
         let scope_str = scope.into();
         Self {
             grant_type: "client_credentials".to_string(),
-            client_id: client_id.into(),
-            client_secret: client_secret.into(),
+            client_id: Some(client_id.into()),
+            client_secret: Some(client_secret.into()),
+            client_assertion_type: None,
+            client_assertion: None,
             scope: if scope_str.is_empty() {
                 None
             } else {
                 Some(scope_str)
             },
+        }
+    }
+
+    /// A client-credentials request that authenticates with a Kubernetes
+    /// service account token, as a deployed service does (ADR-0041 §3).
+    pub fn service_account(assertion: impl Into<String>, scope: impl Into<String>) -> Self {
+        Self {
+            grant_type: "client_credentials".to_string(),
+            client_id: None,
+            client_secret: None,
+            client_assertion_type: Some(
+                "urn:ietf:params:oauth:client-assertion-type:jwt-bearer".to_string(),
+            ),
+            client_assertion: Some(assertion.into()),
+            scope: Some(scope.into()),
         }
     }
 }

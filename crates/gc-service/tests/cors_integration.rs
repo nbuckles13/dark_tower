@@ -45,8 +45,10 @@ fn build_test_router(allowed_origins: &str) -> Router {
             "DATABASE_URL".to_string(),
             "postgresql://test/test".to_string(),
         ),
-        ("GC_CLIENT_ID".to_string(), "test-gc-client".to_string()),
-        ("GC_CLIENT_SECRET".to_string(), "test-gc-secret".to_string()),
+        (
+            "AC_CLIENT_ASSERTION_PATH".to_string(),
+            "/var/run/secrets/ac-service/token".to_string(),
+        ),
         (
             "CORS_ALLOWED_ORIGINS".to_string(),
             allowed_origins.to_string(),

@@ -6,6 +6,7 @@ use crate::middleware::org_extraction::OrgContext;
 use crate::models::TokenResponse;
 use crate::observability::metrics::{record_error, record_token_issuance};
 use crate::observability::ErrorCategory;
+use crate::services::token_review::AssertionGate;
 use crate::services::{token_service, user_service};
 use axum::{
     extract::{ConnectInfo, Extension, State},
@@ -73,13 +74,26 @@ pub struct ServiceTokenRequest {
     pub client_secret: Option<SecretString>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// RFC 7523 client assertion (ADR-0041 §3): a deployed service proves who
+    /// it is with its pod's Kubernetes service account token instead of
+    /// `client_id` / `client_secret`. Must be [`CLIENT_ASSERTION_TYPE_JWT_BEARER`].
+    pub client_assertion_type: Option<String>,
+    /// The service account token. A bearer credential: never logged.
+    pub client_assertion: Option<SecretString>,
 }
+
+/// The only `client_assertion_type` AC accepts (RFC 7523 §2.2).
+pub use common::token_manager::CLIENT_ASSERTION_TYPE_JWT_BEARER;
 
 /// Application state shared across handlers
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
     pub config: Config,
+    /// Validates the service account tokens deployed services authenticate
+    /// with (ADR-0041 §3). `None` only in test harnesses that do not exercise
+    /// that path: a client assertion is then answered 503, never accepted.
+    pub token_review: Option<Arc<AssertionGate>>,
 }
 
 /// Handle user token request (ADR-0020).
@@ -248,6 +262,35 @@ pub async fn handle_service_token(
         return Err(err);
     }
 
+    // Extract IP address and User-Agent
+    let ip_address = addr.ip().to_string();
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.to_string());
+
+    // A deployed service authenticates with its service account token
+    // (ADR-0041 §3). The two ways of proving identity never mix: an assertion
+    // alongside a client secret is refused, not resolved in favour of one.
+    if payload.client_assertion_type.is_some() || payload.client_assertion.is_some() {
+        let result = issue_for_assertion(&state, &headers, payload, &ip_address, user_agent).await;
+        let duration = start.elapsed();
+        let status = if result.is_ok() { "success" } else { "error" };
+        tracing::Span::current().record("status", status);
+        record_token_issuance("client_credentials", status, duration);
+        return match result {
+            Ok(token) => Ok(Json(token)),
+            Err(e) => {
+                record_error(
+                    "issue_service_token",
+                    ErrorCategory::from(&e).as_str(),
+                    e.status_code(),
+                );
+                Err(e)
+            }
+        };
+    }
+
     // Extract client credentials from Basic Auth or request body
     let (client_id, client_secret) = match extract_client_credentials(&headers, &payload) {
         Ok(creds) => creds,
@@ -263,13 +306,6 @@ pub async fn handle_service_token(
             return Err(e);
         }
     };
-
-    // Extract IP address and User-Agent
-    let ip_address = addr.ip().to_string();
-    let user_agent = headers
-        .get("user-agent")
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string());
 
     // Parse requested scopes
     let requested_scopes = payload.scope.map(|s| {
@@ -309,6 +345,52 @@ pub async fn handle_service_token(
             Err(e)
         }
     }
+}
+
+/// The client-assertion form of the client-credentials grant (ADR-0041 §3).
+async fn issue_for_assertion(
+    state: &AppState,
+    headers: &HeaderMap,
+    payload: ServiceTokenRequest,
+    ip_address: &str,
+    user_agent: Option<String>,
+) -> Result<TokenResponse, AcError> {
+    let has_basic_auth = headers
+        .get("authorization")
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|h| h.starts_with("Basic "));
+    if payload.client_assertion_type.as_deref() != Some(CLIENT_ASSERTION_TYPE_JWT_BEARER)
+        || payload.client_secret.is_some()
+        || payload.client_id.is_some()
+        || has_basic_auth
+    {
+        return Err(AcError::BadRequest(
+            "A client assertion is sent alone: client_assertion_type must be \
+             urn:ietf:params:oauth:client-assertion-type:jwt-bearer, with client_assertion \
+             and no client_id, client_secret or Basic credentials",
+        ));
+    }
+    let assertion = payload.client_assertion.ok_or(AcError::BadRequest(
+        "client_assertion is required with client_assertion_type",
+    ))?;
+    let gate = state.token_review.as_deref().ok_or(AcError::Unavailable(
+        "Client assertions are not configured on this Auth Controller",
+    ))?;
+    let requested_scopes = payload.scope.map(|s| {
+        s.split_whitespace()
+            .map(|scope| scope.to_string())
+            .collect()
+    });
+    token_service::issue_service_token_for_assertion(
+        &state.pool,
+        state.config.master_key.expose_secret(),
+        gate,
+        assertion.expose_secret(),
+        requested_scopes,
+        Some(ip_address),
+        user_agent.as_deref(),
+    )
+    .await
 }
 
 /// Extract client credentials from Basic Auth header or request body
@@ -373,6 +455,8 @@ mod tests {
             client_id: None,
             client_secret: None,
             scope: None,
+            client_assertion_type: None,
+            client_assertion: None,
         };
 
         let result = extract_client_credentials(&headers, &payload);
@@ -390,6 +474,8 @@ mod tests {
             client_id: Some("test_client".to_string()),
             client_secret: Some(SecretString::from("test_secret")),
             scope: None,
+            client_assertion_type: None,
+            client_assertion: None,
         };
 
         let result = extract_client_credentials(&headers, &payload);
@@ -413,6 +499,8 @@ mod tests {
             client_id: Some("body_client".to_string()),
             client_secret: Some(SecretString::from("body_secret")),
             scope: None,
+            client_assertion_type: None,
+            client_assertion: None,
         };
 
         let result = extract_client_credentials(&headers, &payload);
@@ -433,6 +521,8 @@ mod tests {
             client_id: None,
             client_secret: None,
             scope: None,
+            client_assertion_type: None,
+            client_assertion: None,
         };
 
         let result = extract_client_credentials(&headers, &payload);
@@ -454,6 +544,8 @@ mod tests {
             client_id: None,
             client_secret: None,
             scope: None,
+            client_assertion_type: None,
+            client_assertion: None,
         };
 
         let result = extract_client_credentials(&headers, &payload);
@@ -472,6 +564,8 @@ mod tests {
             client_id: None,
             client_secret: None,
             scope: None,
+            client_assertion_type: None,
+            client_assertion: None,
         };
 
         let result = extract_client_credentials(&headers, &payload);
@@ -489,6 +583,8 @@ mod tests {
             client_id: Some("body_client".to_string()),
             client_secret: Some(SecretString::from("body_secret")),
             scope: None,
+            client_assertion_type: None,
+            client_assertion: None,
         };
 
         let result = extract_client_credentials(&headers, &payload);
@@ -507,6 +603,8 @@ mod tests {
             client_id: None,
             client_secret: None,
             scope: None,
+            client_assertion_type: None,
+            client_assertion: None,
         };
 
         let result = extract_client_credentials(&headers, &payload);
@@ -522,6 +620,8 @@ mod tests {
             client_id: Some("test_client".to_string()),
             client_secret: None, // Missing secret
             scope: None,
+            client_assertion_type: None,
+            client_assertion: None,
         };
 
         let result = extract_client_credentials(&headers, &payload);
@@ -545,6 +645,8 @@ mod tests {
             client_id: None,
             client_secret: None,
             scope: None,
+            client_assertion_type: None,
+            client_assertion: None,
         };
 
         let result = extract_client_credentials(&headers, &payload);
@@ -578,6 +680,8 @@ mod tests {
             client_id: Some("fallback_client".to_string()),
             client_secret: Some(SecretString::from("fallback_secret")),
             scope: None,
+            client_assertion_type: None,
+            client_assertion: None,
         };
 
         let result = extract_client_credentials(&headers, &payload);
@@ -871,6 +975,8 @@ mod tests {
             client_id: Some("test-client".to_string()),
             client_secret: Some(SecretString::from("test-secret")),
             scope: Some("read write".to_string()),
+            client_assertion_type: None,
+            client_assertion: None,
         };
 
         let debug_str = format!("{:?}", req);
@@ -894,7 +1000,11 @@ mod tests {
         use std::net::SocketAddr;
 
         let config = test_config();
-        let state = Arc::new(AppState { pool, config });
+        let state = Arc::new(AppState {
+            pool,
+            config,
+            token_review: None,
+        });
 
         let headers = HeaderMap::new();
         let payload = ServiceTokenRequest {
@@ -902,6 +1012,8 @@ mod tests {
             client_id: Some("test-client".to_string()),
             client_secret: Some(SecretString::from("test-secret")),
             scope: None,
+            client_assertion_type: None,
+            client_assertion: None,
         };
 
         let addr = "127.0.0.1:8080".parse::<SocketAddr>().unwrap();
@@ -932,6 +1044,7 @@ mod tests {
         let state = Arc::new(AppState {
             pool: pool.clone(),
             config: config.clone(),
+            token_review: None,
         });
 
         // Initialize signing key first
@@ -964,6 +1077,8 @@ mod tests {
                 registration.client_secret.expose_secret().to_string(),
             )),
             scope: Some("service.write.mc".to_string()),
+            client_assertion_type: None,
+            client_assertion: None,
         };
 
         // Test with IPv4 address
@@ -992,6 +1107,7 @@ mod tests {
         let state = Arc::new(AppState {
             pool: pool.clone(),
             config: config.clone(),
+            token_review: None,
         });
 
         // Initialize signing key first
@@ -1022,6 +1138,8 @@ mod tests {
                 registration.client_secret.expose_secret().to_string(),
             )),
             scope: Some("service.write.mh".to_string()), // one recipient's scope (ADR-0041 §3)
+            client_assertion_type: None,
+            client_assertion: None,
         };
 
         let addr = "127.0.0.1:8080".parse::<SocketAddr>().unwrap();
@@ -1053,6 +1171,7 @@ mod tests {
         let state = Arc::new(AppState {
             pool: pool.clone(),
             config: config.clone(),
+            token_review: None,
         });
 
         // Initialize signing key first
@@ -1085,6 +1204,8 @@ mod tests {
                 registration.client_secret.expose_secret().to_string(),
             )),
             scope: Some("service.write.gc".to_string()),
+            client_assertion_type: None,
+            client_assertion: None,
         };
 
         let addr = "10.0.0.5:8080".parse::<SocketAddr>().unwrap();
@@ -1112,6 +1233,7 @@ mod tests {
         let state = Arc::new(AppState {
             pool: pool.clone(),
             config: config.clone(),
+            token_review: None,
         });
 
         // Initialize signing key first
@@ -1143,6 +1265,8 @@ mod tests {
                 registration.client_secret.expose_secret().to_string(),
             )),
             scope: Some("service.write.mc".to_string()),
+            client_assertion_type: None,
+            client_assertion: None,
         };
 
         let addr = "127.0.0.1:8080".parse::<SocketAddr>().unwrap();

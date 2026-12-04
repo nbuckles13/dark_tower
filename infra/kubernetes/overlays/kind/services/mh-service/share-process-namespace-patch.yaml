@@ -5,7 +5,7 @@
 # Lets the resilience env-tests' zombie leg freeze/resume the MH process
 # (SIGSTOP/SIGCONT from an ephemeral debug container) without killing it.
 # A shared PID namespace lets a co-container reach MH's /proc/<pid>/root (TLS
-# key) and /proc/<pid>/environ (MH_CLIENT_SECRET), so the MH pod stays
+# key, and its service account token for AC), so the MH pod stays
 # SINGLE-CONTAINER; the only other container that may ever share it is
 # Kind-only test tooling attached by the env-test fixture.
 apiVersion: apps/v1

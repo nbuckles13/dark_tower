@@ -270,6 +270,19 @@ pub fn record_audit_log_failure(event_type: AuthEventType, reason: &str) {
 }
 
 // ============================================================================
+// Client Assertion Metrics (ADR-0041 §3)
+// ============================================================================
+
+/// Record the outcome of one client assertion (a deployed service
+/// authenticating with its Kubernetes service account token).
+///
+/// Metric: `ac_client_assertions_total`
+/// Labels: `outcome` — the closed set `AssertionOutcome::ALL`.
+pub fn record_client_assertion(outcome: crate::services::token_service::AssertionOutcome) {
+    counter!("ac_client_assertions_total", "outcome" => outcome.as_str()).increment(1);
+}
+
+// ============================================================================
 // Error Metrics
 // ============================================================================
 
@@ -567,6 +580,9 @@ pub fn zero_initialize_counters() {
             counter!("ac_tls_reloads_total", "material" => material.as_str(), "outcome" => *outcome)
                 .increment(0);
         }
+    }
+    for outcome in crate::services::token_service::AssertionOutcome::ALL {
+        counter!("ac_client_assertions_total", "outcome" => outcome.as_str()).increment(0);
     }
     for gt in GRANT_TYPES {
         for st in STATUS_SUCCESS_ERROR {

@@ -167,17 +167,66 @@ fn error_category(err: &TokenError) -> &'static str {
 // Configuration
 // =============================================================================
 
+/// The only `client_assertion_type` AC accepts (RFC 7523 §2.2).
+pub const CLIENT_ASSERTION_TYPE_JWT_BEARER: &str =
+    "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+
+/// How a service proves who it is to AC (ADR-0041 §3).
+#[derive(Clone)]
+pub enum ClientAuth {
+    /// A deployed service: its pod's projected Kubernetes service account
+    /// token, sent as a client assertion. The kubelet rotates the file, so it
+    /// is read on every refresh. Nothing is held in config, git or a Secret.
+    ServiceAccountToken {
+        /// Path of the mounted token file.
+        path: String,
+    },
+    /// A client id and secret. TESTS ONLY: no deployed service holds a secret.
+    #[cfg(any(test, feature = "test-utils"))]
+    Secret {
+        /// OAuth client ID.
+        client_id: String,
+        /// OAuth client secret.
+        client_secret: SecretString,
+    },
+}
+
+impl ClientAuth {
+    /// A non-secret label for logs: which credential this is.
+    fn label(&self) -> &str {
+        match self {
+            Self::ServiceAccountToken { path } => path,
+            #[cfg(any(test, feature = "test-utils"))]
+            Self::Secret { client_id, .. } => client_id,
+        }
+    }
+}
+
+impl std::fmt::Debug for ClientAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ServiceAccountToken { path } => f
+                .debug_struct("ServiceAccountToken")
+                .field("path", path)
+                .finish(),
+            #[cfg(any(test, feature = "test-utils"))]
+            Self::Secret { client_id, .. } => f
+                .debug_struct("Secret")
+                .field("client_id", client_id)
+                .field("client_secret", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
 /// Configuration for the token manager.
 #[derive(Clone)]
 pub struct TokenManagerConfig {
     /// AC endpoint URL (e.g., `http://localhost:8082`).
     pub ac_endpoint: String,
 
-    /// OAuth client ID.
-    pub client_id: String,
-
-    /// OAuth client secret (as `SecretString`).
-    pub client_secret: SecretString,
+    /// How this service proves who it is to AC.
+    pub auth: ClientAuth,
 
     /// The scope requested for the token: the ONE recipient this token is for
     /// (ADR-0041 §3 — one token per recipient; e.g. [`crate::jwt::SCOPE_CALL_MC`]).
@@ -206,8 +255,7 @@ impl std::fmt::Debug for TokenManagerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TokenManagerConfig")
             .field("ac_endpoint", &self.ac_endpoint)
-            .field("client_id", &self.client_id)
-            .field("client_secret", &"[REDACTED]")
+            .field("auth", &self.auth)
             .field("scope", &self.scope)
             .field("refresh_threshold", &self.refresh_threshold)
             .field("http_timeout", &self.http_timeout)
@@ -218,6 +266,20 @@ impl std::fmt::Debug for TokenManagerConfig {
             .field("trust", &self.trust)
             .finish()
     }
+}
+
+/// Read the pod's service account token. The error names the path, never the
+/// content.
+fn read_service_account_token(path: &str) -> Result<SecretString, TokenError> {
+    let token = std::fs::read_to_string(path)
+        .map_err(|e| TokenError::Configuration(format!("service account token {path}: {e}")))?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(TokenError::Configuration(format!(
+            "service account token {path} is empty"
+        )));
+    }
+    Ok(SecretString::from(token.to_owned()))
 }
 
 /// One recipient per token (ADR-0041 §3): exactly one scope.
@@ -252,8 +314,10 @@ impl TokenManagerConfig {
     pub fn new(ac_endpoint: String, client_id: String, client_secret: SecretString) -> Self {
         Self {
             ac_endpoint,
-            client_id,
-            client_secret,
+            auth: ClientAuth::Secret {
+                client_id,
+                client_secret,
+            },
             scope: None,
             refresh_threshold: DEFAULT_REFRESH_THRESHOLD,
             http_timeout: DEFAULT_HTTP_TIMEOUT,
@@ -268,22 +332,26 @@ impl TokenManagerConfig {
     ///
     /// # Errors
     ///
-    /// Returns `TokenError::Configuration` if the URL doesn't use HTTPS, or if
-    /// `scope` is not exactly one scope.
+    /// Returns `TokenError::Configuration` if the URL doesn't use HTTPS, if
+    /// `scope` is not exactly one scope, or if the service account token file
+    /// is missing or empty.
     pub fn new_secure(
         ac_endpoint: String,
-        client_id: String,
-        client_secret: SecretString,
+        service_account_token_path: String,
         scope: &str,
         trust: std::sync::Arc<crate::tls::TrustBundle>,
     ) -> Result<Self, TokenError> {
+        // Read once here so a missing mount stops startup with the path in
+        // the message, not thirty seconds of retries later.
+        read_service_account_token(&service_account_token_path)?;
         let scope = single_scope(scope)?;
         crate::tls::require_https("the AC endpoint", &ac_endpoint)
             .map_err(TokenError::Configuration)?;
         Ok(Self {
             ac_endpoint,
-            client_id,
-            client_secret,
+            auth: ClientAuth::ServiceAccountToken {
+                path: service_account_token_path,
+            },
             scope: Some(scope),
             refresh_threshold: DEFAULT_REFRESH_THRESHOLD,
             http_timeout: DEFAULT_HTTP_TIMEOUT,
@@ -619,7 +687,7 @@ async fn token_refresh_loop(
                         // All receivers dropped, exit loop
                         debug!(
                             target: "common.token_manager",
-                            client_id = %config.client_id,
+                            client = %config.auth.label(),
                             "All receivers dropped, stopping refresh loop"
                         );
                         break;
@@ -628,14 +696,14 @@ async fn token_refresh_loop(
                     if initial_acquisition {
                         info!(
                             target: "common.token_manager",
-                            client_id = %config.client_id,
+                            client = %config.auth.label(),
                             "Initial token acquired successfully"
                         );
                         initial_acquisition = false;
                     } else {
                         debug!(
                             target: "common.token_manager",
-                            client_id = %config.client_id,
+                            client = %config.auth.label(),
                             "Token refreshed successfully"
                         );
                     }
@@ -655,7 +723,7 @@ async fn token_refresh_loop(
 
                     warn!(
                         target: "common.token_manager",
-                        client_id = %config.client_id,
+                        client = %config.auth.label(),
                         error = %e,
                         backoff_ms = backoff,
                         "Token acquisition failed, will retry"
@@ -704,18 +772,41 @@ async fn acquire_token(
 
     debug!(
         target: "common.token_manager",
-        client_id = %config.client_id,
+        client = %config.auth.label(),
         url = %url,
         "Requesting token from AC"
     );
 
     // Build JSON body for client credentials grant
     // AC expects JSON (application/json), not form-urlencoded
-    let mut json_body = serde_json::json!({
-        "grant_type": "client_credentials",
-        "client_id": config.client_id,
-        "client_secret": config.client_secret.expose_secret(),
-    });
+    // The service account token is read on every request: the kubelet
+    // replaces the file well before the token in it expires.
+    let mut json_body = match &config.auth {
+        ClientAuth::ServiceAccountToken { path } => {
+            // Off the async workers: a projected-volume read can stall.
+            let owned_path = path.clone();
+            let assertion =
+                tokio::task::spawn_blocking(move || read_service_account_token(&owned_path))
+                    .await
+                    .map_err(|e| {
+                        TokenError::Configuration(format!("service account token read: {e}"))
+                    })??;
+            serde_json::json!({
+                "grant_type": "client_credentials",
+                "client_assertion_type": CLIENT_ASSERTION_TYPE_JWT_BEARER,
+                "client_assertion": assertion.expose_secret(),
+            })
+        }
+        #[cfg(any(test, feature = "test-utils"))]
+        ClientAuth::Secret {
+            client_id,
+            client_secret,
+        } => serde_json::json!({
+            "grant_type": "client_credentials",
+            "client_id": client_id,
+            "client_secret": client_secret.expose_secret(),
+        }),
+    };
     if let (Some(scope), Some(body)) = (&config.scope, json_body.as_object_mut()) {
         body.insert("scope".to_owned(), serde_json::Value::String(scope.clone()));
     }
@@ -1268,11 +1359,14 @@ mod tests {
         );
         let trust = files.bundle(None);
 
+        let token_path = dir.path().join("sa-token");
+        std::fs::write(&token_path, "header.payload.signature\n").unwrap();
+        let token_path = token_path.to_str().unwrap().to_string();
+
         // HTTPS should work, and carries the bundle it will verify AC against.
         let result = TokenManagerConfig::new_secure(
             "https://ac.example.com".to_string(),
-            "client".to_string(),
-            SecretString::from("secret"),
+            token_path.clone(),
             crate::jwt::SCOPE_CALL_MC,
             std::sync::Arc::clone(&trust),
         );
@@ -1284,8 +1378,7 @@ mod tests {
         for bad in ["", "  ", "service.write.mc service.write.gc"] {
             let result = TokenManagerConfig::new_secure(
                 "https://ac.example.com".to_string(),
-                "client".to_string(),
-                SecretString::from("secret"),
+                token_path.clone(),
                 bad,
                 std::sync::Arc::clone(&trust),
             );
@@ -1305,13 +1398,87 @@ mod tests {
         // HTTP should fail
         let result = TokenManagerConfig::new_secure(
             "http://ac.example.com".to_string(),
-            "client".to_string(),
-            SecretString::from("secret"),
+            token_path,
             crate::jwt::SCOPE_CALL_MC,
-            trust,
+            std::sync::Arc::clone(&trust),
         );
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), TokenError::Configuration(_)));
+
+        // A missing or empty service account token stops configuration.
+        let empty = dir.path().join("empty-token");
+        std::fs::write(&empty, "\n").unwrap();
+        for path in [
+            dir.path()
+                .join("no-such-token")
+                .to_str()
+                .unwrap()
+                .to_string(),
+            empty.to_str().unwrap().to_string(),
+        ] {
+            let result = TokenManagerConfig::new_secure(
+                "https://ac.example.com".to_string(),
+                path.clone(),
+                crate::jwt::SCOPE_CALL_MC,
+                std::sync::Arc::clone(&trust),
+            );
+            assert!(
+                matches!(&result, Err(TokenError::Configuration(m)) if m.contains(&path)),
+                "{path}: {result:?}"
+            );
+        }
+    }
+
+    /// A deployed service sends its service account token as a client
+    /// assertion — re-read from the file on every request — and never a
+    /// client id or secret.
+    #[tokio::test]
+    async fn a_service_account_token_is_sent_as_a_client_assertion() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/auth/service/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "accessToken": "issued", "tokenType": "Bearer", "expiresIn": 3600
+            })))
+            .mount(&mock_server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("sa-token");
+        let http = reqwest::Client::new();
+        let mut config = test_config(&mock_server.uri())
+            .with_scope(crate::jwt::SCOPE_CALL_GC)
+            .unwrap();
+        config.auth = ClientAuth::ServiceAccountToken {
+            path: token_path.to_str().unwrap().to_string(),
+        };
+
+        for token in ["first.sa.token", "rotated.sa.token"] {
+            std::fs::write(&token_path, format!("{token}\n")).unwrap();
+            acquire_token(&config, &http).await.unwrap();
+        }
+        std::fs::remove_file(&token_path).unwrap();
+        assert!(matches!(
+            acquire_token(&config, &http).await,
+            Err(TokenError::Configuration(_))
+        ));
+
+        let bodies: Vec<serde_json::Value> = mock_server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 2, "the unreadable file sent nothing");
+        for (body, token) in bodies.iter().zip(["first.sa.token", "rotated.sa.token"]) {
+            assert_eq!(body["client_assertion"], token);
+            assert_eq!(
+                body["client_assertion_type"],
+                CLIENT_ASSERTION_TYPE_JWT_BEARER
+            );
+            assert_eq!(body["scope"], crate::jwt::SCOPE_CALL_GC);
+            assert!(body.get("client_id").is_none() && body.get("client_secret").is_none());
+        }
     }
 
     #[test]
@@ -1609,7 +1776,7 @@ mod tests {
         .expect("HTTPS URL should be valid");
 
         assert_eq!(config.ac_endpoint, "https://ac-service:8082");
-        assert_eq!(config.client_id, "client-id");
+        assert_eq!(config.auth.label(), "client-id");
     }
 
     #[test]
@@ -1622,7 +1789,7 @@ mod tests {
         .expect("HTTP URL should be valid for local dev");
 
         assert_eq!(config.ac_endpoint, "http://localhost:8082");
-        assert_eq!(config.client_id, "client-id");
+        assert_eq!(config.auth.label(), "client-id");
     }
 
     #[test]

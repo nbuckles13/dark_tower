@@ -21,6 +21,11 @@ patches:
     target:
       kind: NetworkPolicy
       name: ac-service
+  # AC -> API server (TokenReview, ADR-0041 §3); see the patch file.
+  - path: network-policy-apiserver-patch.yaml
+    target:
+      kind: NetworkPolicy
+      name: ac-service
 
 labels:
   - pairs:

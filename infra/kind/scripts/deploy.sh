@@ -2072,17 +2072,32 @@ build_first_party_images() {
 }
 
 # Seed test data (service credentials for development)
-seed_test_data() {
-    log_step "Seeding test service credentials..."
+# The client secrets GC, MC and MH no longer hold (ADR-0041 §3). `kubectl apply`
+# never deletes an object that left the tree, nor a Secret key that left
+# `stringData`, so a cluster deployed before the change would keep them forever:
+# remove them by name. A no-op on a cluster that never had them.
+remove_retired_client_secrets() {
+    log_step "Removing retired client secrets..."
+    ${KUBECTL} delete secret gc-service-secrets mh-service-secrets -n dark-tower --ignore-not-found >/dev/null || return 1
+    # Read in its own statement: a failed read must fail the step, not look
+    # like "the key is already gone".
+    local retired
+    retired="$(${KUBECTL} get secret mc-service-secrets -n dark-tower --ignore-not-found \
+        -o 'jsonpath={.data.MC_CLIENT_SECRET}')" || return 1
+    if [[ -n "${retired}" ]]; then
+        ${KUBECTL} patch secret mc-service-secrets -n dark-tower --type=json \
+            -p '[{"op":"remove","path":"/data/MC_CLIENT_SECRET"}]' >/dev/null || return 1
+    fi
+}
 
-    # Pre-computed bcrypt hashes (cost factor 12) for development credentials
-    # Generated with: python3 -c "import bcrypt; print(bcrypt.hashpw(b'PASSWORD', bcrypt.gensalt(rounds=12)).decode())"
-    # Hashes are inlined below with escaped $ to avoid shell interpretation
-    #
-    # Credentials:
-    #   global-controller / global-controller-secret-dev-001
-    #   meeting-controller / meeting-controller-secret-dev-002
-    #   media-handler / media-handler-secret-dev-003
+seed_test_data() {
+    log_step "Seeding service client records..."
+
+    # GC, MC and MH hold NO client secret (ADR-0041 §3): each authenticates to AC
+    # with its pod's Kubernetes service account token, and its client record
+    # names that service account (`subject`) instead of carrying a secret hash.
+    # The subjects below are the ServiceAccounts in infra/services/<svc>/
+    # serviceaccount.yaml (scripts/setup.test.sh fails on drift).
     #
     # No test client is seeded: a test creates its own through AC's admin API,
     # with the bootstrap admin credential (Secret `ac-bootstrap-admin`,
@@ -2094,13 +2109,14 @@ seed_test_data() {
     # header for the measurement). Applied to all three psql calls in this file
     # so a reader never has to wonder which flavour was intentional.
     if ! dt_psql -v ON_ERROR_STOP=1 -c "
-INSERT INTO service_credentials (client_id, client_secret_hash, service_type, region, scopes, is_active)
+INSERT INTO service_credentials (client_id, subject, service_type, region, scopes, is_active)
 VALUES
-    ('global-controller', '\$2b\$12\$Gcm3fKCVQzVeCKBkVumWeu9MpAqayxTo08p4aS7xScQTCK8Fi6nBu', 'global-controller', 'us-west-2', ARRAY['service.write.mc', 'internal:meeting-token'], true),
-    ('meeting-controller', '\$2b\$12\$BX5OkdvGLfsj6eTM89qkGe/mPpU2nf2aAXDK7v5sedsndrwUmG6dm', 'meeting-controller', 'us-west-2', ARRAY['service.write.mh', 'service.write.gc'], true),
-    ('media-handler', '\$2b\$12\$DpQDslp37I3UFi.IBC24NOCnMWcPKkdiDO96FEACLVoXqVyYEhyZa', 'media-handler', 'us-west-2', ARRAY['service.write.mc', 'service.write.gc'], true)
+    ('global-controller', 'system:serviceaccount:dark-tower:gc-service', 'global-controller', 'us-west-2', ARRAY['service.write.mc', 'internal:meeting-token'], true),
+    ('meeting-controller', 'system:serviceaccount:dark-tower:mc-service', 'meeting-controller', 'us-west-2', ARRAY['service.write.mh', 'service.write.gc'], true),
+    ('media-handler', 'system:serviceaccount:dark-tower:mh-service', 'media-handler', 'us-west-2', ARRAY['service.write.mc', 'service.write.gc'], true)
 ON CONFLICT (client_id) DO UPDATE SET
-    client_secret_hash = EXCLUDED.client_secret_hash,
+    subject = EXCLUDED.subject,
+    client_secret_hash = NULL,
     service_type = EXCLUDED.service_type,
     region = EXCLUDED.region,
     scopes = EXCLUDED.scopes,
@@ -2283,6 +2299,7 @@ main() {
     step seed_demo_org
     step deploy_otel_collector
     step apply_env_root
+    step remove_retired_client_secrets
     step wait_for_internal_pki
     step wait_for_env_root
     step converge_mh_pool

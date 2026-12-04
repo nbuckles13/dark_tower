@@ -113,8 +113,10 @@ impl TestGcServer {
                 "AC_JWKS_URL".to_string(),
                 "http://localhost:8082/.well-known/jwks.json".to_string(),
             ),
-            ("GC_CLIENT_ID".to_string(), "test-gc-client".to_string()),
-            ("GC_CLIENT_SECRET".to_string(), "test-gc-secret".to_string()),
+            (
+                "AC_CLIENT_ASSERTION_PATH".to_string(),
+                "/var/run/secrets/ac-service/token".to_string(),
+            ),
         ]);
 
         crate::mh_endpoint_allowlist::fill_required_config(&mut vars);

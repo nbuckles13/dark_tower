@@ -190,6 +190,31 @@ pub struct Config {
     /// `MIN_BOOTSTRAP_ADMIN_SECRET_BYTES..=MAX_BOOTSTRAP_ADMIN_SECRET_BYTES`
     /// refuses boot.
     pub bootstrap_admin: Option<BootstrapAdmin>,
+    /// How AC validates the Kubernetes service account tokens deployed
+    /// services authenticate with (ADR-0041 §3). REQUIRED, all four keys.
+    pub token_review: TokenReviewConfig,
+}
+
+/// The cluster TokenReview API AC asks about a client assertion, and the
+/// audience such an assertion must carry. Nothing here is secret.
+///
+/// `Default` is the empty configuration used by in-process test harnesses,
+/// which substitute the reviewer and never read these.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TokenReviewConfig {
+    /// `AC_TOKEN_REVIEW_URL`: the full TokenReview endpoint of this cluster's
+    /// API server. HTTPS only.
+    pub url: String,
+    /// `AC_TOKEN_REVIEW_CA_PATH`: the CA bundle the API server is verified
+    /// against (the cluster CA every pod is given).
+    pub ca_path: String,
+    /// `AC_TOKEN_REVIEW_TOKEN_PATH`: AC's own service account token, which
+    /// authenticates the review request. Re-read on every review.
+    pub token_path: String,
+    /// `AC_CLIENT_ASSERTION_AUDIENCE`: the audience a client assertion must
+    /// have been issued for. Deployed services request their projected token
+    /// with exactly this audience.
+    pub audience: String,
 }
 
 /// Clone implementation that explicitly clones SecretBox fields.
@@ -216,6 +241,7 @@ impl Clone for Config {
             cluster_name: self.cluster_name.clone(),
             drain_seconds: self.drain_seconds,
             bootstrap_admin: self.bootstrap_admin.clone(),
+            token_review: self.token_review.clone(),
         }
     }
 }
@@ -258,6 +284,7 @@ impl fmt::Debug for Config {
             .field("cluster_name", &self.cluster_name)
             .field("drain_seconds", &self.drain_seconds)
             .field("bootstrap_admin", &self.bootstrap_admin)
+            .field("token_review", &self.token_review)
             .finish()
     }
 }
@@ -300,6 +327,11 @@ pub enum ConfigError {
     /// Never carries the secret, only its length.
     #[error("Invalid bootstrap admin configuration: {0}")]
     InvalidBootstrapAdmin(String),
+
+    /// A token review key is present but unusable (empty, or a URL that is
+    /// not HTTPS).
+    #[error("Invalid token review configuration: {0}")]
+    InvalidTokenReview(String),
 }
 
 impl Config {
@@ -627,6 +659,37 @@ impl Config {
 
         let bootstrap_admin = Self::parse_bootstrap_admin(vars)?;
 
+        // REQUIRED (ADR-0041 §3): deployed services authenticate with their
+        // service account token, which only the cluster can validate.
+        let required = |key: &str| -> Result<String, ConfigError> {
+            let value = vars
+                .get(key)
+                .ok_or_else(|| ConfigError::MissingEnvVar(key.to_string()))?;
+            if value.is_empty() {
+                return Err(ConfigError::InvalidTokenReview(format!("{key} is empty")));
+            }
+            Ok(value.clone())
+        };
+        let token_review_url = vars
+            .get("AC_TOKEN_REVIEW_URL")
+            .ok_or_else(|| ConfigError::MissingEnvVar("AC_TOKEN_REVIEW_URL".to_string()))?
+            .clone();
+        common::tls::require_https("AC_TOKEN_REVIEW_URL", &token_review_url)
+            .map_err(ConfigError::InvalidTokenReview)?;
+        vars.get("AC_TOKEN_REVIEW_CA_PATH")
+            .ok_or_else(|| ConfigError::MissingEnvVar("AC_TOKEN_REVIEW_CA_PATH".to_string()))?;
+        vars.get("AC_TOKEN_REVIEW_TOKEN_PATH")
+            .ok_or_else(|| ConfigError::MissingEnvVar("AC_TOKEN_REVIEW_TOKEN_PATH".to_string()))?;
+        vars.get("AC_CLIENT_ASSERTION_AUDIENCE").ok_or_else(|| {
+            ConfigError::MissingEnvVar("AC_CLIENT_ASSERTION_AUDIENCE".to_string())
+        })?;
+        let token_review = TokenReviewConfig {
+            url: token_review_url,
+            ca_path: required("AC_TOKEN_REVIEW_CA_PATH")?,
+            token_path: required("AC_TOKEN_REVIEW_TOKEN_PATH")?,
+            audience: required("AC_CLIENT_ASSERTION_AUDIENCE")?,
+        };
+
         // ADR-0012: Validate TLS configuration for PostgreSQL
         // Production deployments should use sslmode=verify-full
         // Allow non-TLS for local development but warn
@@ -653,6 +716,7 @@ impl Config {
             cluster_name,
             drain_seconds,
             bootstrap_admin,
+            token_review,
         })
     }
 
@@ -824,6 +888,19 @@ pub(crate) mod test_support {
             ("AC_REGISTRATION_RATE_LIMIT_MAX_ATTEMPTS", "5"),
             ("OTEL_SAMPLE_RATE", "1.0"),
             ("DEPLOYMENT_ENVIRONMENT", "development"),
+            (
+                "AC_TOKEN_REVIEW_URL",
+                "https://kubernetes.default.svc/apis/authentication.k8s.io/v1/tokenreviews",
+            ),
+            (
+                "AC_TOKEN_REVIEW_CA_PATH",
+                "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+            ),
+            (
+                "AC_TOKEN_REVIEW_TOKEN_PATH",
+                "/var/run/secrets/kubernetes.io/serviceaccount/token",
+            ),
+            ("AC_CLIENT_ASSERTION_AUDIENCE", "ac-service"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))

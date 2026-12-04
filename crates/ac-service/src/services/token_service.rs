@@ -5,10 +5,13 @@ use crate::config::{
 };
 use crate::crypto::{self, Claims, EncryptedKey, UserClaims};
 use crate::errors::AcError;
-use crate::models::{AuthEventType, TokenResponse};
+use crate::models::{AuthEventType, ServiceCredential, TokenResponse};
 use crate::observability::hash_for_correlation;
-use crate::observability::metrics::{record_audit_log_failure, record_rate_limit_decision};
+use crate::observability::metrics::{
+    record_audit_log_failure, record_client_assertion, record_rate_limit_decision,
+};
 use crate::repositories::{auth_events, service_credentials, signing_keys, users};
+use crate::services::token_review::{self, AssertionGate, Reviewed, TokenReview};
 use chrono::Utc;
 use common::secret::SecretBox;
 use sqlx::PgPool;
@@ -44,8 +47,14 @@ pub async fn issue_service_token(
         return Err(AcError::InvalidCredentials);
     }
 
-    // Fetch credential from database
-    let credential = service_credentials::get_by_client_id(pool, client_id).await?;
+    // Fetch credential from database. A credential that authenticates as a
+    // service account (ADR-0041 §3) has no secret and is not reachable through
+    // this path at all: it is treated exactly as a client that does not exist
+    // — no lockout counting, no audit row — so nobody who knows its client_id
+    // can lock a deployed service out by guessing secrets at it.
+    let credential = service_credentials::get_by_client_id(pool, client_id)
+        .await?
+        .filter(|c| c.client_secret_hash.is_some());
 
     // Check for account lockout (prevent brute force)
     if let Some(ref cred) = credential {
@@ -74,7 +83,9 @@ pub async fn issue_service_token(
     // credential doesn't exist, so response time doesn't reveal existence.
     let is_valid = crypto::verify_secret_or_dummy(
         client_secret,
-        credential.as_ref().map(|c| c.client_secret_hash.as_str()),
+        credential
+            .as_ref()
+            .and_then(|c| c.client_secret_hash.as_deref()),
         bcrypt_cost,
     )?;
 
@@ -106,6 +117,219 @@ pub async fn issue_service_token(
 
         return Err(AcError::InvalidCredentials);
     }
+
+    issue_for_credential(
+        pool,
+        master_key,
+        &credential,
+        requested_scopes,
+        ip_address,
+        user_agent,
+    )
+    .await
+}
+
+/// Outcome of a client assertion, for `ac_client_assertions_total{outcome}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssertionOutcome {
+    /// The cluster vouched for the token and it names a registered, active client.
+    Accepted,
+    /// Not a token: oversized, not a JWT, or no `sub`.
+    Malformed,
+    /// The token does not claim a registered service account. No review was asked for.
+    UnknownSubject,
+    /// The cluster does not vouch for the token (signature, expiry, audience, pod gone).
+    NotAuthenticated,
+    /// The cluster vouches for the token, but as a different user than it claims.
+    SubjectMismatch,
+    /// The client the token names is deactivated.
+    Inactive,
+    /// The review could not be carried out. Not a statement about the token.
+    ReviewUnavailable,
+    /// This source address has been refused too often; nothing was reviewed.
+    RateLimited,
+}
+
+impl AssertionOutcome {
+    /// Every outcome, for zero-initialising the counter.
+    pub const ALL: &'static [Self] = &[
+        Self::Accepted,
+        Self::Malformed,
+        Self::UnknownSubject,
+        Self::NotAuthenticated,
+        Self::SubjectMismatch,
+        Self::Inactive,
+        Self::ReviewUnavailable,
+        Self::RateLimited,
+    ];
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Malformed => "malformed",
+            Self::UnknownSubject => "unknown_subject",
+            Self::NotAuthenticated => "not_authenticated",
+            Self::SubjectMismatch => "subject_mismatch",
+            Self::Inactive => "inactive",
+            Self::ReviewUnavailable => "review_unavailable",
+            Self::RateLimited => "rate_limited",
+        }
+    }
+}
+
+/// Issue a service token to a deployed service that authenticates with its
+/// pod's Kubernetes service account token (ADR-0041 §3) instead of a secret.
+///
+/// The order matters:
+/// 1. The token's CLAIMED subject must be a registered service client's. This
+///    is unverified and decides only whether a review is worth asking for, so
+///    junk never costs the API server a call.
+/// 2. The cluster reviews the token (signature, expiry, AC's audience, the
+///    pod still exists) and says who it authenticates.
+/// 3. That reviewed user — not the claim — must be the client's subject.
+///
+/// Every refusal is the same `InvalidCredentials` to the caller. There is no
+/// lockout of the CLIENT here: a lockout keyed by the client would let a
+/// forger deny service to the real one. Refusals are limited per SOURCE
+/// ADDRESS instead ([`AssertionGate`]), which bounds what an unauthenticated
+/// caller can cost the API server and the audit log.
+pub async fn issue_service_token_for_assertion(
+    pool: &PgPool,
+    master_key: &[u8],
+    gate: &AssertionGate,
+    assertion: &str,
+    requested_scopes: Option<Vec<String>>,
+    ip_address: Option<&str>,
+    user_agent: Option<&str>,
+) -> Result<TokenResponse, AcError> {
+    if ip_address.is_some_and(|ip| gate.is_limited(ip)) {
+        record_client_assertion(AssertionOutcome::RateLimited);
+        record_rate_limit_decision("rejected");
+        return Err(AcError::RateLimitExceeded);
+    }
+    let result =
+        authenticate_assertion(pool, gate.reviewer(), assertion, ip_address, user_agent).await;
+    let credential = match result {
+        Ok(credential) => {
+            record_client_assertion(AssertionOutcome::Accepted);
+            credential
+        }
+        Err((Some(outcome), error)) => {
+            record_client_assertion(outcome);
+            // A refusal of the TOKEN counts against its source; AC being
+            // unable to ask the cluster does not.
+            if outcome != AssertionOutcome::ReviewUnavailable {
+                if let Some(ip) = ip_address {
+                    gate.record_failure(ip);
+                }
+            }
+            tracing::warn!(
+                target: "ac.token",
+                outcome = outcome.as_str(),
+                "Client assertion refused"
+            );
+            return Err(error);
+        }
+        // AC's own fault (the database): the existing error and database
+        // metrics carry it, and it is no statement about the assertion.
+        Err((None, error)) => return Err(error),
+    };
+    issue_for_credential(
+        pool,
+        master_key,
+        &credential,
+        requested_scopes,
+        ip_address,
+        user_agent,
+    )
+    .await
+}
+
+async fn authenticate_assertion(
+    pool: &PgPool,
+    reviewer: &dyn TokenReview,
+    assertion: &str,
+    ip_address: Option<&str>,
+    user_agent: Option<&str>,
+) -> Result<ServiceCredential, (Option<AssertionOutcome>, AcError)> {
+    let refused = |outcome| (Some(outcome), AcError::InvalidCredentials);
+
+    if assertion.len() > common::jwt::MAX_JWT_SIZE_BYTES {
+        return Err(refused(AssertionOutcome::Malformed));
+    }
+    let claimed =
+        token_review::claimed_subject(assertion).ok_or(refused(AssertionOutcome::Malformed))?;
+    if !token_review::is_registrable_subject(&claimed) {
+        return Err(refused(AssertionOutcome::UnknownSubject));
+    }
+    let credential = service_credentials::get_by_subject(pool, &claimed)
+        .await
+        .map_err(|e| (None, e))?
+        .ok_or(refused(AssertionOutcome::UnknownSubject))?;
+
+    let failure = match reviewer.review(assertion).await {
+        Err(unavailable) => {
+            tracing::error!(
+                target: "ac.token",
+                reason = unavailable.0,
+                "The cluster could not review a client assertion"
+            );
+            return Err((
+                Some(AssertionOutcome::ReviewUnavailable),
+                AcError::Unavailable("Client assertions cannot be validated right now; retry"),
+            ));
+        }
+        Ok(Reviewed::NotAuthenticated) => (
+            AssertionOutcome::NotAuthenticated,
+            "Service account token rejected by the cluster",
+        ),
+        Ok(Reviewed::Authenticated { username })
+            if Some(&username) != credential.subject.as_ref() =>
+        {
+            (
+                AssertionOutcome::SubjectMismatch,
+                "Service account token is for another subject",
+            )
+        }
+        Ok(Reviewed::Authenticated { .. }) if !credential.is_active => {
+            (AssertionOutcome::Inactive, "Credential is inactive")
+        }
+        Ok(Reviewed::Authenticated { .. }) => return Ok(credential),
+    };
+
+    let (outcome, reason) = failure;
+    if let Err(e) = auth_events::log_event(
+        pool,
+        AuthEventType::ServiceTokenFailed.as_str(),
+        None,
+        Some(credential.credential_id),
+        false,
+        Some(reason),
+        ip_address,
+        user_agent,
+        None,
+    )
+    .await
+    {
+        tracing::warn!("Failed to log auth event: {}", e);
+        record_audit_log_failure(AuthEventType::ServiceTokenFailed, "db_write_failed");
+    }
+    Err(refused(outcome))
+}
+
+/// Everything after authentication: decide the scopes, sign, audit. Shared by
+/// the secret and the service-account paths, so a token is the same token
+/// whichever way its client proved who it is.
+async fn issue_for_credential(
+    pool: &PgPool,
+    master_key: &[u8],
+    credential: &ServiceCredential,
+    requested_scopes: Option<Vec<String>>,
+    ip_address: Option<&str>,
+    user_agent: Option<&str>,
+) -> Result<TokenResponse, AcError> {
+    let client_id = credential.client_id.as_str();
 
     // Determine scopes (use requested scopes if provided and valid, otherwise use default)
     let scopes = if let Some(req_scopes) = requested_scopes {

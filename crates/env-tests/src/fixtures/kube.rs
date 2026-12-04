@@ -653,49 +653,13 @@ pub fn configmap_u64(configmap: &str, key: &str) -> u64 {
     })
 }
 
-/// Read one key of a live Secret in [`NAMESPACE`], DECODED, never skipping.
-///
-/// The decode is kubectl's own go-template `base64decode`, so the suite takes no
-/// extra dependency for it. **The value is never placed in any message**: every
-/// failure names the Secret and the key only.
+/// One jsonpath value of a live Deployment, never skipping.
 ///
 /// # Panics
 ///
-/// When `kubectl` cannot run, the Secret or key is absent (kubectl's template
-/// errors on a missing key rather than yielding an empty string), or the decoded
-/// value is empty.
-#[must_use]
-pub fn secret_key(secret: &str, key: &str) -> String {
-    let template = format!("go-template={{{{index .data \"{key}\" | base64decode}}}}");
-    let output = Command::new("kubectl")
-        .args(["get", "secret", secret, "-n", NAMESPACE, "-o", &template])
-        .output()
-        .unwrap_or_else(|e| panic!("PRECONDITION: could not run kubectl: {e}"));
-    assert!(
-        output.status.success(),
-        "PRECONDITION: could not read key {key} of Secret {secret} -n {NAMESPACE} (exit {:?})",
-        output.status.code()
-    );
-    let value = String::from_utf8_lossy(&output.stdout).to_string();
-    assert!(
-        !value.is_empty(),
-        "PRECONDITION: Secret {secret} key {key} decodes to an empty value"
-    );
-    value
-}
-
-/// Read a literal `env` value from a live Deployment's pod template, never
-/// skipping — for configuration a Deployment states inline rather than through a
-/// ConfigMap (e.g. MC's `MC_CLIENT_ID`).
-///
-/// # Panics
-///
-/// When `kubectl` cannot run, the Deployment cannot be read, or no container
-/// sets `var` to a literal value.
-#[must_use]
-pub fn deployment_env_value(deployment: &str, var: &str) -> String {
-    let jsonpath =
-        format!("jsonpath={{.spec.template.spec.containers[*].env[?(@.name==\"{var}\")].value}}");
+/// When `kubectl` cannot run, the Deployment cannot be read, or the path
+/// yields nothing.
+fn deployment_value(deployment: &str, what: &str, jsonpath: &str) -> String {
     let output = Command::new("kubectl")
         .args([
             "get",
@@ -704,7 +668,7 @@ pub fn deployment_env_value(deployment: &str, var: &str) -> String {
             "-n",
             NAMESPACE,
             "-o",
-            &jsonpath,
+            &format!("jsonpath={jsonpath}"),
         ])
         .output()
         .unwrap_or_else(|e| panic!("PRECONDITION: could not run kubectl: {e}"));
@@ -716,10 +680,61 @@ pub fn deployment_env_value(deployment: &str, var: &str) -> String {
     let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
     assert!(
         !value.is_empty(),
-        "PRECONDITION: deployment {deployment} sets no literal {var}"
+        "PRECONDITION: deployment {deployment} states no {what}"
     );
     value
 }
+
+/// A service account token for the identity `deployment`'s pods authenticate
+/// to AC with (ADR-0041 §3), issued by the cluster exactly as the kubelet
+/// issues the pods' own: for the Deployment's ServiceAccount and the audience
+/// of its `ac-client-assertion` volume, both READ from the live Deployment
+/// rather than restated. Short-lived; a credential — never print it.
+///
+/// # Panics
+///
+/// When `kubectl` cannot run, the Deployment states no service account or no
+/// such volume, or the cluster refuses to issue the token.
+#[must_use]
+pub fn service_account_token_for(deployment: &str) -> String {
+    let account = deployment_value(
+        deployment,
+        "serviceAccountName",
+        "{.spec.template.spec.serviceAccountName}",
+    );
+    let audience = deployment_value(
+        deployment,
+        "ac-client-assertion volume audience",
+        "{.spec.template.spec.volumes[?(@.name==\"ac-client-assertion\")].projected.sources[*].serviceAccountToken.audience}",
+    );
+    let output = Command::new("kubectl")
+        .args([
+            "create",
+            "token",
+            &account,
+            "-n",
+            NAMESPACE,
+            "--audience",
+            &audience,
+            "--duration",
+            "10m",
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("PRECONDITION: could not run kubectl: {e}"));
+    assert!(
+        output.status.success(),
+        "PRECONDITION: kubectl create token {account} -n {NAMESPACE} --audience {audience} \
+         failed (exit {:?})",
+        output.status.code()
+    );
+    let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    assert!(
+        !token.is_empty(),
+        "PRECONDITION: kubectl create token {account} printed nothing"
+    );
+    token
+}
+
 /// The CURRENT container's log of `pod`/`container` in [`NAMESPACE`]
 /// (`kubectl logs`, never `--previous`): after an in-place restart this is the
 /// new process's log.

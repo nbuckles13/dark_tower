@@ -92,6 +92,8 @@ async fn handle_service_token_invalid_grant_type_emits_authentication_category(p
             client_id: Some("anything".to_string()),
             client_secret: Some("anything".to_string().into()),
             scope: None,
+            client_assertion_type: None,
+            client_assertion: None,
         }),
     )
     .await

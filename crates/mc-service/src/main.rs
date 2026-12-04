@@ -241,7 +241,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Spawn TokenManager for OAuth token acquisition (ADR-0010)
     info!(
         ac_endpoint = %config.ac_endpoint,
-        client_id = %config.client_id,
+        ac_client_assertion_path = %config.ac_client_assertion_path,
         "Spawning TokenManager for AC authentication..."
     );
 
@@ -272,8 +272,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let token_config = TokenManagerConfig::new_secure(
         config.ac_endpoint.clone(),
-        config.client_id.clone(),
-        config.client_secret.clone(),
+        config.ac_client_assertion_path.clone(),
         common::jwt::SCOPE_CALL_GC,
         Arc::clone(&trust),
     )

@@ -1118,11 +1118,10 @@ kubectl exec -it deployment/gc-service -n dark-tower -- \
 
 | Variable | Required | Description | Default | Example |
 |----------|----------|-------------|---------|---------|
-| `REDIS_URL` | **Yes** | Redis connection URL for session state. Supplied from the `mc-service-secrets` Secret. | None | `redis://:pw@redis.dark-tower:6379` |
+| `REDIS_URL` | **Yes** | Redis connection URL for session state. Composed in the Deployment from the `redis-secrets` Secret. | None | `redis://:pw@redis.dark-tower:6379` |
 | `MC_BINDING_TOKEN_SECRET` | **Yes** | Base64 master secret for binding-token HMAC (ADR-0023). From `mc-service-secrets`. | None | `openssl rand -base64 32` |
 | `AC_ENDPOINT` | **Yes** | Auth Controller endpoint for OAuth token acquisition (ADR-0010). Must be `https://` (ADR-0041): a plaintext URL stops startup. | None | `https://ac-service.dark-tower:8082` |
-| `MC_CLIENT_ID` | **Yes** | OAuth client ID for MC's client-credentials flow to AC. | None | `meeting-controller` |
-| `MC_CLIENT_SECRET` | **Yes** | OAuth client secret. From `mc-service-secrets`. | None | `<secret>` |
+| `AC_CLIENT_ASSERTION_PATH` | **Yes** | MC's credential to AC (ADR-0041 §3): the path of the pod's projected Kubernetes service account token (audience `ac-service`, the `ac-client-assertion` volume), sent to AC as a client assertion and re-read on every refresh. There is no client id or secret. A missing or empty file stops startup. | None | `/var/run/secrets/ac-service/token` |
 | `AC_JWKS_URL` | **Yes** | AC JWKS endpoint for meeting-token validation. Must be `https://` (ADR-0041): a plaintext URL stops startup. | None | `https://ac-service.dark-tower:8082/.well-known/jwks.json` |
 | `INTERNAL_CA_BUNDLE_PATH` | **Yes** | The internal CA bundle MC verifies internal servers against (ADR-0041): the mounted `internal-ca-bundle` ConfigMap. Re-read when it changes. | None | `/etc/internal-ca/ca-bundle.pem` |
 | `INTERNAL_TLS_RELOAD_INTERVAL_SECONDS` | **Yes** | How often the mounted internal TLS files (CA bundle) are checked for a rotation. 1..3600. | None | `30` |
@@ -1348,8 +1347,8 @@ believing it.**
 
 ### Kubernetes Secrets
 
-**Secret: `mc-service-secrets`** (namespace: `dark-tower`) — supplies three env
-vars by `secretKeyRef`:
+**Secret: `mc-service-secrets`** (namespace: `dark-tower`) — supplies one env
+var by `secretKeyRef`:
 
 ```yaml
 apiVersion: v1
@@ -1359,10 +1358,14 @@ metadata:
   namespace: dark-tower
 type: Opaque
 stringData:
-  REDIS_URL: "redis://:<password>@redis.dark-tower:6379"
   MC_BINDING_TOKEN_SECRET: "<openssl rand -base64 32>"
-  MC_CLIENT_SECRET: "<oauth client secret>"
 ```
+
+It holds nothing else. `REDIS_URL` is composed in the Deployments from
+`redis-secrets` (the password's one owner). MC has **no AC client secret**: it
+runs as ServiceAccount `mc-service` and authenticates to AC with its pod's
+projected service account token (ADR-0041 §3, `AC_CLIENT_ASSERTION_PATH`),
+which the kubelet issues and rotates.
 
 **Secret: `mc-service-tls`** (namespace: `dark-tower`) — a *separate* Secret,
 mounted as the `mc-tls` volume at `/etc/mc-tls` (mode `0400`), not injected as

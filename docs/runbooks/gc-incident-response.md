@@ -632,8 +632,8 @@ kubectl rollout history deployment/gc-service -n dark-tower
    - Fix: Increase memory limits, investigate memory leak
 
 3. **Missing Secret**: Required secret deleted or corrupted
-   - Check: `kubectl get secret -n dark-tower gc-service-secrets`
-   - Fix: Restore secret
+   - Check: `kubectl get secret -n dark-tower postgres-secret gc-service-internal-tls` (GC has no Secret of its own: the database credential is `postgres-secret`, the certificate is cert-manager's, and its AC credential is its service account token)
+   - Fix: Restore `postgres-secret`; cert-manager re-issues the certificate
 
 4. **Missing ConfigMap**: Required ConfigMap deleted
    - Check: `kubectl describe pod -n dark-tower -l app=gc-service` (the pod shows `CreateContainerConfigError` naming the missing ConfigMap). The ConfigMap's name is content-hash-suffixed (`gc-service-config-<hash>`), so `kubectl get configmap -n dark-tower -l app=gc-service` lists every generation.
@@ -676,8 +676,8 @@ kubectl scale deployment/gc-service -n dark-tower --replicas=3
 # Expected recovery time: 30-60 seconds
 
 # Option 4: Check and restore missing secrets
-kubectl get secret -n dark-tower gc-service-secrets
-# If missing, recreate from secure backup
+kubectl get secret -n dark-tower postgres-secret gc-service-internal-tls
+# postgres-secret: recreate from secure backup. The certificate: cert-manager re-issues it.
 
 # Option 5: Bypass resource limits (emergency only)
 kubectl patch deployment/gc-service -n dark-tower -p '{"spec":{"template":{"spec":{"containers":[{"name":"gc-service","resources":{"limits":{"memory":"1Gi"}}}]}}}}'
@@ -983,19 +983,23 @@ kubectl logs deployment/gc-service -n dark-tower --tail=100 | grep -i "token"
 kubectl get pods -n dark-tower -l app=ac-service
 ac $AC/ready
 
-# 4. Test token endpoint directly from GC pod
-# (one recipient per token, ADR-0041: GC holds one for MCs and one for AC —
-#  repeat with "scope":"internal:meeting-token")
-kubectl exec -it deployment/gc-service -n dark-tower -- curl --cacert /etc/internal-ca/ca-bundle.pem -X POST $AC_TOKEN_URL \
-  -u "${GC_CLIENT_ID}:${GC_CLIENT_SECRET}" \
-  -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials","scope":"service.write.mc"}'
+# 4. Test the token endpoint as GC
+# Obtain a token the way gc-service does (from a machine with cluster access; `ac` is the
+# helper at the top of this runbook). One recipient per token (ADR-0041): GC holds one for MCs and one for AC — repeat with scope internal:meeting-token.
+SA_TOKEN=$(kubectl create token gc-service -n dark-tower --audience ac-service)
+ac -i -X POST $AC/api/v1/auth/service/token -H 'Content-Type: application/json' \
+  -d "{\"grant_type\":\"client_credentials\",\"client_assertion_type\":\"urn:ietf:params:oauth:client-assertion-type:jwt-bearer\",\"client_assertion\":\"$SA_TOKEN\",\"scope\":\"service.write.mc\"}"
+# 200: the path works end to end. 401: see ac-service-incident-response.md
+# "Service account authentication". 503: AC cannot reach the cluster's TokenReview API.
 
 # 5. Check AC logs for rejection reasons
 kubectl logs deployment/ac-service -n dark-tower --tail=100 | grep -i "rejected\|invalid\|failed"
 
-# 6. Verify GC client credentials
-kubectl get secret gc-service-secrets -n dark-tower -o jsonpath='{.data.GC_CLIENT_SECRET}' | base64 -d
-# Compare with what's registered in AC database
+# 6. Verify GC's identity: the pod's ServiceAccount, and the subject AC has for GC
+kubectl get deployment gc-service -n dark-tower -o jsonpath='{.spec.template.spec.serviceAccountName}{"\n"}'
+kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c \
+  "SELECT client_id, subject, is_active FROM service_credentials WHERE client_id = 'global-controller';"
+# subject must be system:serviceaccount:dark-tower:<that ServiceAccount>
 ```
 
 **Common Root Causes**:
@@ -1004,9 +1008,13 @@ kubectl get secret gc-service-secrets -n dark-tower -o jsonpath='{.data.GC_CLIEN
    - Check: `kubectl get pods -l app=ac-service`
    - Fix: Scale/restart AC service
 
-2. **Invalid Credentials**: GC client credentials incorrect or revoked
-   - Check: Token request returns 401
-   - Fix: Verify credentials in Secret match AC database
+2. **Identity refused**: GC's service account token is not accepted (GC holds no client secret, ADR-0041)
+   - Check: Token request returns 401; AC's `ac_client_assertions_total{outcome}` names why
+   - Fix: `ac-service-incident-response.md`, "Service account authentication"
+
+2a. **AC cannot review tokens**: token request returns 503
+   - Check: alert `ACClientAssertionReviewUnavailable`
+   - Fix: same runbook section (API server reachability, AC's RBAC)
 
 3. **Network Connectivity**: Cannot reach AC token endpoint
    - Check: NetworkPolicy, service endpoints
@@ -1029,16 +1037,9 @@ kubectl rollout restart deployment/ac-service -n dark-tower
 
 # Expected recovery time: 1-2 minutes
 
-# Option 2: Fix GC credentials if incorrect
-# Get correct secret from secure storage
-kubectl create secret generic gc-service-secrets \
-  --from-literal=GC_CLIENT_SECRET="${CORRECT_SECRET}" \
-  --namespace dark-tower \
-  --dry-run=client -o yaml | kubectl apply -f -
-
-kubectl rollout restart deployment/gc-service -n dark-tower
-
-# Expected recovery time: 2-3 minutes
+# Option 2: There is no GC credential to fix by hand: the kubelet issues and
+# rotates GC's service account token. If AC's record names the wrong subject,
+# correct the record (step 6 above shows both sides).
 
 # Option 3: Verify AC client registration
 kubectl exec -it -n dark-tower -c postgres postgres-0 -- psql -U darktower -d dark_tower -c \

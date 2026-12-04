@@ -1,0 +1,27 @@
+# Kind-only delta to the ac-service NetworkPolicy (JSON6902, appended to
+# spec.egress): AC reaches the cluster's API server to have service account
+# tokens validated (TokenReview, ADR-0041 §3).
+#
+# WHY THIS SHAPE: AC dials `kubernetes.default.svc`; kube-proxy DNATs that to
+# the API server, a host-network process on the control-plane node, port 6443,
+# BEFORE Calico evaluates egress policy. The node's address depends on the
+# container runtime and is stated nowhere in the tree, so the rule admits the
+# one property that IS stated, exactly as the NodePort ingress rule does: "not a
+# pod", on the API server's port. Every pod address lies in the podSubnet and
+# stays denied.
+#
+# The except CIDR MUST equal `networking.podSubnet` in infra/kind/kind-config.yaml
+# and infra/kind/kind-config.yaml.tmpl; scripts/setup.test.sh
+# [kind-netpol-podsubnet-sync] fails on drift. A production overlay states its
+# own API server address here instead.
+- op: add
+  path: /spec/egress/-
+  value:
+    to:
+    - ipBlock:
+        cidr: 0.0.0.0/0
+        except:
+        - 192.168.0.0/16
+    ports:
+    - protocol: TCP
+      port: 6443

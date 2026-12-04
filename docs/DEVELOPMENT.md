@@ -476,6 +476,8 @@ See guard script comments and `docs/specialist-knowledge/security/` for the stan
 
 ## Environment Variables
 
+> **Since ADR-0041 a service cannot run without a cluster behind it.** Every internal listener serves TLS with a certificate from the cluster's internal CA, every internal client verifies against that CA's bundle, and GC, MC and MH authenticate to AC with a Kubernetes service account token that AC has the cluster's API server validate. None of that exists on a bare machine. The supported way to run one service from source is `infra/kind/scripts/iterate.sh <service>` against a Kind cluster: it copies the class certificate and CA bundle out of the cluster, obtains a service account token with `kubectl create token`, and points the keys below at them. The blocks below list what each service reads; the `INTERNAL_TLS_*`, `INTERNAL_CA_BUNDLE_PATH`, `AC_TOKEN_REVIEW_*` and `AC_CLIENT_ASSERTION_PATH` values in them only work with material from a cluster.
+
 <!-- ANCHOR (DRY): the required-variable set in the per-service blocks below
      mirrors crates/<svc>/src/config.rs::Config::from_vars() — specifically its
      ConfigError::MissingEnvVar(...) set, which is the source of truth for what
@@ -496,8 +498,10 @@ See guard script comments and `docs/specialist-knowledge/security/` for the stan
        - MC: CORRECTED 2026-10-22 (story 3 MC-A) — complete against its
          required set as of that date; the retired MC_MAX_RECEIVE_SLOTS and
          MC_AUDIO_* keys removed (no longer read).
-       - GC: INCOMPLETE (measured 2026-08-28) — lacks GC_CLIENT_ID and
-         GC_CLIENT_SECRET.
+       - GC: INCOMPLETE (measured 2026-08-28; re-read 2026-12-04) — the block
+         predates GC's required set (AC_CLIENT_ASSERTION_PATH, the internal TLS
+         keys, …) and still shows AC_CLIENT_ID / AC_CLIENT_SECRET, which GC
+         does not read.
        - AC: complete (measured 2026-08-28).
      Do not read the MC or GC block as a working local configuration. -->
 
@@ -649,14 +653,15 @@ export MC_WEBTRANSPORT_ADVERTISE_ADDRESS="https://localhost:4433"
 # TLS for WebTransport (required). Generate with ./scripts/generate-dev-certs.sh.
 export MC_TLS_CERT_PATH="infra/docker/certs/mc-webtransport.crt"
 export MC_TLS_KEY_PATH="infra/docker/certs/mc-webtransport.key"
-# OAuth client credentials (required). MC reads MC_-prefixed names, NOT AC_CLIENT_ID/AC_CLIENT_SECRET.
-export MC_CLIENT_ID="meeting-controller"
-export MC_CLIENT_SECRET="<from-service-registration>"
+# Credential to AC (required): a Kubernetes service account token for ServiceAccount
+# mc-service, audience ac-service (ADR-0041). There is no client id or secret.
+#   kubectl create token mc-service -n dark-tower --audience ac-service > /tmp/mc-sa-token
+export AC_CLIENT_ASSERTION_PATH="/tmp/mc-sa-token"
 # Session binding token secret (required; base64).
 export MC_BINDING_TOKEN_SECRET="<generate: openssl rand -base64 32>"
 # AC endpoints (required). MC reads AC_ENDPOINT, NOT AC_URL.
-export AC_ENDPOINT="http://localhost:8082"
-export AC_JWKS_URL="http://localhost:8082/.well-known/jwks.json"
+export AC_ENDPOINT="https://ac-service.dark-tower:8082"   # TLS only (ADR-0041); verified against the internal CA bundle
+export AC_JWKS_URL="https://ac-service.dark-tower:8082/.well-known/jwks.json"
 # Client-facing media signalling (required).
 export MC_MAX_RECEIVE_CAPABILITY_DECLARATIONS="64"
 export MC_KEK_ROTATION_DEBOUNCE_SECONDS="60"
@@ -716,11 +721,13 @@ export MH_WEBTRANSPORT_ADVERTISE_ADDRESS="https://localhost:4434"
 export MH_TLS_CERT_PATH="infra/docker/certs/mh-webtransport.crt"
 export MH_TLS_KEY_PATH="infra/docker/certs/mh-webtransport.key"
 # OAuth client credentials (required). MH reads MH_-prefixed names, NOT AC_CLIENT_ID/AC_CLIENT_SECRET.
-export MH_CLIENT_ID="media-handler"
-export MH_CLIENT_SECRET="<from-service-registration>"
+# Credential to AC: a Kubernetes service account token for ServiceAccount mh-service,
+# audience ac-service (ADR-0041). There is no client id or secret.
+#   kubectl create token mh-service -n dark-tower --audience ac-service > /tmp/mh-sa-token
+export AC_CLIENT_ASSERTION_PATH="/tmp/mh-sa-token"
 # AC endpoints (required). MH reads AC_ENDPOINT, NOT AC_URL.
-export AC_ENDPOINT="http://localhost:8082"
-export AC_JWKS_URL="http://localhost:8082/.well-known/jwks.json"
+export AC_ENDPOINT="https://ac-service.dark-tower:8082"   # TLS only (ADR-0041); verified against the internal CA bundle
+export AC_JWKS_URL="https://ac-service.dark-tower:8082/.well-known/jwks.json"
 # QUIC transport parameters (required; ADR-0036 §1).
 export MH_MAX_CONCURRENT_UNI_STREAMS="64"
 export MH_DATAGRAM_BUFFER_AUDIO_FRAMES="32"

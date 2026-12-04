@@ -23,7 +23,7 @@ pub async fn create_service_credential(
             (client_id, client_secret_hash, service_type, region, scopes, ephemeral)
         VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING
-            credential_id, client_id, client_secret_hash, service_type, region, scopes,
+            credential_id, client_id, client_secret_hash, subject, service_type, region, scopes,
             is_active, ephemeral, created_at, updated_at
         "#,
     )
@@ -56,7 +56,7 @@ pub async fn create_if_absent(
         VALUES ($1, $2, $3, $4)
         ON CONFLICT (client_id) DO NOTHING
         RETURNING
-            credential_id, client_id, client_secret_hash, service_type, region, scopes,
+            credential_id, client_id, client_secret_hash, subject, service_type, region, scopes,
             is_active, ephemeral, created_at, updated_at
         "#,
     )
@@ -78,7 +78,7 @@ pub async fn get_by_client_id(
     let result = sqlx::query_as::<_, ServiceCredential>(
         r#"
         SELECT
-            credential_id, client_id, client_secret_hash, service_type, region, scopes,
+            credential_id, client_id, client_secret_hash, subject, service_type, region, scopes,
             is_active, ephemeral, created_at, updated_at
         FROM service_credentials
         WHERE client_id = $1
@@ -95,6 +95,63 @@ pub async fn get_by_client_id(
         .map_err(|e| AcError::Database(format!("Failed to fetch service credential: {}", e)))?;
 
     Ok(credential)
+}
+
+/// Create a credential for a deployed service that authenticates as a
+/// Kubernetes service account (ADR-0041 §3). It has no secret. The schema
+/// refuses a subject that is not a named service account, a `default` account,
+/// or one another credential already names.
+pub async fn create_subject_credential(
+    pool: &PgPool,
+    client_id: &str,
+    subject: &str,
+    service_type: &str,
+    region: Option<&str>,
+    scopes: &[String],
+) -> Result<ServiceCredential, AcError> {
+    sqlx::query_as::<_, ServiceCredential>(
+        r#"
+        INSERT INTO service_credentials (client_id, subject, service_type, region, scopes)
+        VALUES ($1, $2, $3, $4, $5)
+        RETURNING
+            credential_id, client_id, client_secret_hash, subject, service_type, region, scopes,
+            is_active, ephemeral, created_at, updated_at
+        "#,
+    )
+    .bind(client_id)
+    .bind(subject)
+    .bind(service_type)
+    .bind(region)
+    .bind(scopes)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| AcError::Database(format!("Failed to create service credential: {}", e)))
+}
+
+/// The credential that authenticates as this service account, if any. At most
+/// one exists (unique index).
+pub async fn get_by_subject(
+    pool: &PgPool,
+    subject: &str,
+) -> Result<Option<ServiceCredential>, AcError> {
+    let start = Instant::now();
+    let result = sqlx::query_as::<_, ServiceCredential>(
+        r#"
+        SELECT
+            credential_id, client_id, client_secret_hash, subject, service_type, region, scopes,
+            is_active, ephemeral, created_at, updated_at
+        FROM service_credentials
+        WHERE subject = $1
+        "#,
+    )
+    .bind(subject)
+    .fetch_optional(pool)
+    .await;
+
+    let status = if result.is_ok() { "success" } else { "error" };
+    record_db_query("select", "service_credentials", status, start.elapsed());
+
+    result.map_err(|e| AcError::Database(format!("Failed to fetch service credential: {}", e)))
 }
 
 /// Row returned by [`update_scopes`]: the updated credential plus the scopes
@@ -128,7 +185,7 @@ pub async fn update_scopes(
         ) o
         WHERE s.credential_id = o.credential_id
         RETURNING
-            s.credential_id, s.client_id, s.client_secret_hash, s.service_type, s.region,
+            s.credential_id, s.client_id, s.client_secret_hash, s.subject, s.service_type, s.region,
             s.scopes, s.is_active, s.ephemeral, s.created_at, s.updated_at, o.old_scopes
         "#,
     )
@@ -157,7 +214,7 @@ pub async fn deactivate(
         SET is_active = false, updated_at = NOW()
         WHERE credential_id = $1 AND is_active = true
         RETURNING
-            credential_id, client_id, client_secret_hash, service_type, region, scopes,
+            credential_id, client_id, client_secret_hash, subject, service_type, region, scopes,
             is_active, ephemeral, created_at, updated_at
         "#,
     )
@@ -179,7 +236,7 @@ pub async fn deactivate_ephemeral(pool: &PgPool) -> Result<Vec<ServiceCredential
         SET is_active = false, updated_at = NOW()
         WHERE ephemeral = true AND is_active = true
         RETURNING
-            credential_id, client_id, client_secret_hash, service_type, region, scopes,
+            credential_id, client_id, client_secret_hash, subject, service_type, region, scopes,
             is_active, ephemeral, created_at, updated_at
         "#,
     )
@@ -198,7 +255,7 @@ pub async fn get_active_by_service_type(
     let credentials = sqlx::query_as::<_, ServiceCredential>(
         r#"
         SELECT
-            credential_id, client_id, client_secret_hash, service_type, region, scopes,
+            credential_id, client_id, client_secret_hash, subject, service_type, region, scopes,
             is_active, ephemeral, created_at, updated_at
         FROM service_credentials
         WHERE service_type = $1 AND is_active = true
@@ -218,7 +275,7 @@ pub async fn get_all(pool: &PgPool) -> Result<Vec<ServiceCredential>, AcError> {
     let credentials = sqlx::query_as::<_, ServiceCredential>(
         r#"
         SELECT
-            credential_id, client_id, client_secret_hash, service_type, region, scopes,
+            credential_id, client_id, client_secret_hash, subject, service_type, region, scopes,
             is_active, ephemeral, created_at, updated_at
         FROM service_credentials
         ORDER BY created_at DESC
@@ -239,7 +296,7 @@ pub async fn get_by_credential_id(
     let credential = sqlx::query_as::<_, ServiceCredential>(
         r#"
         SELECT
-            credential_id, client_id, client_secret_hash, service_type, region, scopes,
+            credential_id, client_id, client_secret_hash, subject, service_type, region, scopes,
             is_active, ephemeral, created_at, updated_at
         FROM service_credentials
         WHERE credential_id = $1
@@ -257,7 +314,9 @@ pub async fn get_by_credential_id(
 ///
 /// Conditional on `is_active`: an inactive (or missing) credential is not
 /// updated and `None` is returned, so a secret is never stored for a
-/// credential that was revoked concurrently with the rotation.
+/// credential that was revoked concurrently with the rotation. Likewise for a
+/// credential that authenticates as a service account (`subject`): it has no
+/// secret to rotate and must never gain one.
 pub async fn rotate_secret(
     pool: &PgPool,
     credential_id: Uuid,
@@ -267,9 +326,9 @@ pub async fn rotate_secret(
         r#"
         UPDATE service_credentials
         SET client_secret_hash = $2, updated_at = NOW()
-        WHERE credential_id = $1 AND is_active = true
+        WHERE credential_id = $1 AND is_active = true AND subject IS NULL
         RETURNING
-            credential_id, client_id, client_secret_hash, service_type, region, scopes,
+            credential_id, client_id, client_secret_hash, subject, service_type, region, scopes,
             is_active, ephemeral, created_at, updated_at
         "#,
     )
@@ -301,7 +360,10 @@ mod tests {
 
         // Verify fields
         assert_eq!(credential.client_id, "gc-test-client-001");
-        assert_eq!(credential.client_secret_hash, "hashed_secret_123");
+        assert_eq!(
+            credential.client_secret_hash.as_deref(),
+            Some("hashed_secret_123")
+        );
         assert_eq!(credential.service_type, "global-controller");
         assert_eq!(credential.region, Some("us-west-2".to_string()));
         assert_eq!(credential.scopes, scopes);
@@ -645,7 +707,7 @@ mod tests {
         )
         .await?;
 
-        assert_eq!(created.client_secret_hash, "original-hash");
+        assert_eq!(created.client_secret_hash.as_deref(), Some("original-hash"));
 
         // Rotate secret
         let new_hash = "new-hash-value";
@@ -654,7 +716,7 @@ mod tests {
             .expect("active credential must be rotated");
 
         assert_eq!(rotated.credential_id, created.credential_id);
-        assert_eq!(rotated.client_secret_hash, new_hash);
+        assert_eq!(rotated.client_secret_hash.as_deref(), Some(new_hash));
         assert_ne!(rotated.client_secret_hash, created.client_secret_hash);
         assert!(
             rotated.updated_at >= created.updated_at,
@@ -664,7 +726,10 @@ mod tests {
         // Verify in database
         let retrieved = get_by_credential_id(&pool, created.credential_id).await?;
         assert!(retrieved.is_some());
-        assert_eq!(retrieved.unwrap().client_secret_hash, new_hash);
+        assert_eq!(
+            retrieved.unwrap().client_secret_hash.as_deref(),
+            Some(new_hash)
+        );
 
         Ok(())
     }
@@ -705,7 +770,7 @@ mod tests {
         let stored = get_by_credential_id(&pool, created.credential_id)
             .await?
             .expect("credential still exists");
-        assert_eq!(stored.client_secret_hash, "original-hash");
+        assert_eq!(stored.client_secret_hash.as_deref(), Some("original-hash"));
 
         Ok(())
     }

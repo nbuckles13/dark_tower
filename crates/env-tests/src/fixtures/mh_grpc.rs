@@ -76,7 +76,7 @@ use std::time::{Duration, Instant};
 use crate::cluster::tcp_accepts;
 use crate::fixtures::auth_client::TokenRequest;
 use crate::fixtures::deployment_config::LivePod;
-use crate::fixtures::kube::{deployment_env_value, join_blocking, live_mh_pods, secret_key};
+use crate::fixtures::kube::{join_blocking, live_mh_pods, service_account_token_for};
 use crate::fixtures::AuthClient;
 use crate::NAMESPACE;
 use proto_gen::dark_tower::internal::v1::media_handler_service_client::MediaHandlerServiceClient;
@@ -87,20 +87,17 @@ use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
 use tonic::Request;
 
-/// Where MC's own AC client credentials are deployed. The test READS them from
-/// the cluster rather than restating them: the Secret is the single source (it
-/// matches what `infra/kind/scripts/deploy.sh:seed_test_data` seeds into AC), and a copy here
-/// would drift on rotation and then fail as an apparent environment fault.
+/// The Deployment whose identity the test borrows. MC holds no client secret
+/// (ADR-0041 §3): it authenticates to AC as its ServiceAccount, so the test
+/// asks the cluster for a token for that same account and audience — both READ
+/// from the live Deployment, never restated here.
 const MC_DEPLOYMENT: &str = "mc-0";
-const MC_CLIENT_ID_ENV: &str = "MC_CLIENT_ID";
-const MC_SECRET: &str = "mc-service-secrets";
-const MC_SECRET_KEY: &str = "MC_CLIENT_SECRET";
 /// Narrowed to the one scope MH's gate needs; the dev client also holds
 /// `service.write.gc`, which this test has no use for.
 const MC_SCOPE: &str = "service.write.mh";
 
-/// The AC-issued meeting-controller token, narrowed to [`MC_SCOPE`], from the
-/// credentials MC itself is deployed with — never minted locally. A refusal
+/// The AC-issued meeting-controller token, narrowed to [`MC_SCOPE`], obtained
+/// the way MC itself obtains it — never minted locally. A refusal
 /// names the CREDENTIAL, so a rotation mismatch is not triaged as a broken
 /// forward. The token itself is never printed.
 ///
@@ -112,20 +109,18 @@ pub async fn mc_service_token(ac_base_url: &str) -> String {
 }
 
 async fn mc_token(ac_base_url: &str, scope: &str) -> String {
-    let client_id = deployment_env_value(MC_DEPLOYMENT, MC_CLIENT_ID_ENV);
-    let client_secret = secret_key(MC_SECRET, MC_SECRET_KEY);
+    let assertion = join_blocking(
+        tokio::task::spawn_blocking(|| service_account_token_for(MC_DEPLOYMENT)).await,
+    );
     AuthClient::new(ac_base_url)
-        .issue_token(TokenRequest::client_credentials(
-            &client_id,
-            client_secret,
-            scope,
-        ))
+        .issue_token(TokenRequest::service_account(assertion, scope))
         .await
         .unwrap_or_else(|e| {
             panic!(
-                "PRECONDITION: AC refused MC's deployed client credentials ({client_id}, secret \
-                 from {MC_SECRET}/{MC_SECRET_KEY}) — a CREDENTIAL fault: the deployed Secret and \
-                 what AC was seeded with disagree. Not a forward or teardown fault. {e}"
+                "PRECONDITION: AC refused a service account token for {MC_DEPLOYMENT}'s identity \
+                 — a CREDENTIAL fault: the ServiceAccount, the token audience and AC's client \
+                 record (subject) disagree, or AC cannot reach the cluster's TokenReview API. \
+                 Not a forward or teardown fault. {e}"
             )
         })
         .access_token

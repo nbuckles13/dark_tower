@@ -392,10 +392,12 @@ mod tests {
             cluster_name: "test-cluster".to_string(),
             drain_seconds: 0,
             bootstrap_admin: None,
+            token_review: crate::config::TokenReviewConfig::default(),
         };
         let state = Arc::new(auth_handler::AppState {
             pool: pool.clone(),
             config,
+            token_review: None,
         });
 
         // Call readiness check - it returns impl IntoResponse
@@ -451,10 +453,12 @@ mod tests {
             cluster_name: "test-cluster".to_string(),
             drain_seconds: 0,
             bootstrap_admin: None,
+            token_review: crate::config::TokenReviewConfig::default(),
         };
         let state = Arc::new(auth_handler::AppState {
             pool: pool.clone(),
             config,
+            token_review: None,
         });
 
         // Call readiness check - it returns impl IntoResponse

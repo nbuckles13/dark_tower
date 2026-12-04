@@ -32,7 +32,14 @@ pub struct InternalTokenResponse {
 pub struct ServiceCredential {
     pub credential_id: Uuid,
     pub client_id: String,
-    pub client_secret_hash: String,
+    /// The bcrypt hash of the client secret. `None` for a credential that
+    /// authenticates as a service account instead ([`Self::subject`]); the
+    /// schema guarantees exactly one of the two is set (ADR-0041 §3).
+    pub client_secret_hash: Option<String>,
+    /// The Kubernetes service account this credential authenticates as
+    /// (`system:serviceaccount:<namespace>:<name>`), for a deployed service.
+    /// `None` for a credential that holds a secret.
+    pub subject: Option<String>,
     pub service_type: String,
     pub region: Option<String>,
     pub scopes: Vec<String>,
