@@ -30,6 +30,16 @@ const pkgVersion: string = (createRequire(import.meta.url)('./package.json') as 
 // serverCertificateHashes).
 const AC_PROXY_TARGET = process.env['VITE_AC_PROXY_TARGET'] ?? 'https://127.0.0.1:8443';
 const GC_PROXY_TARGET = process.env['VITE_GC_PROXY_TARGET'] ?? 'https://127.0.0.1:8444';
+// AC and GC serve TLS only (ADR-0041) and the proxy verifies them: a plaintext
+// target cannot work, so say so here instead of failing per request.
+for (const [key, target] of [
+  ['VITE_AC_PROXY_TARGET', AC_PROXY_TARGET],
+  ['VITE_GC_PROXY_TARGET', GC_PROXY_TARGET],
+] as const) {
+  if (!target.startsWith('https://')) {
+    throw new Error(`${key} must be an https:// URL (ADR-0041: AC and GC serve TLS only), got ${target}`);
+  }
+}
 
 // Dev cert fingerprints for MC/MH WebTransport pinning (graceful if absent).
 const CERT_HASHES = loadCertFingerprints(

@@ -2913,11 +2913,15 @@ assert_rc "gc-tls-name-is-on-the-certificate" 0 "$(grep -qxF "    - $(head -n1 <
 # (MC_GRPC_TLS_NAME in GC and MH, MH_GRPC_TLS_NAME in MC; the env-tests' copy for MH).
 # Each must be a name on the dialled service's certificate, and the copies must agree.
 cfg_val() { sed -nE "s/^$2=(.*)\$/\1/p" "${REPO_ROOT}/infra/services/$1/config.env"; }
-mc_tls_names="$(cfg_val gc-service MC_GRPC_TLS_NAME; cfg_val mh-service MC_GRPC_TLS_NAME)"
-mh_tls_names="$(cfg_val mc-service MH_GRPC_TLS_NAME; sed -nE 's/^pub const MH_TLS_NAME: &str = "([^"]+)";$/\1/p' "${REPO_ROOT}/crates/env-tests/src/cluster.rs")"
+# Their health/metrics listeners add the Prometheus scrape job's server_name and the
+# host tooling's copy (lib/internal-tls.sh).
+prom_name() { awk "/job_name: '$1-service'/ {j = 1} j && /server_name:/ {print \$2; exit}" "${REPO_ROOT}/infra/kubernetes/observability/prometheus.yml"; }
+sh_name() { sed -nE "s/^$1_TLS_NAME=\"([^\"]+)\"\$/\1/p" "${REPO_ROOT}/infra/kind/scripts/lib/internal-tls.sh"; }
+mc_tls_names="$(cfg_val gc-service MC_GRPC_TLS_NAME; cfg_val mh-service MC_GRPC_TLS_NAME; prom_name mc; sh_name MC)"
+mh_tls_names="$(cfg_val mc-service MH_GRPC_TLS_NAME; sed -nE 's/^pub const MH_TLS_NAME: &str = "([^"]+)";$/\1/p' "${REPO_ROOT}/crates/env-tests/src/cluster.rs"; prom_name mh; sh_name MH)"
 for pair in "mc|${mc_tls_names}" "mh|${mh_tls_names}"; do
   svc="${pair%%|*}"; names="${pair#*|}"
-  assert_rc "${svc}-tls-name-two-copies-found" 2 "$(grep -c . <<< "$names")"
+  assert_rc "${svc}-tls-name-four-copies-found" 4 "$(grep -c . <<< "$names")"
   assert_rc "${svc}-tls-name-copies-agree" 1 "$(sort -u <<< "$names" | grep -c .)"
   assert_rc "${svc}-tls-name-is-on-the-certificate" 0 "$(grep -qxF "    - $(head -n1 <<< "$names")" "${REPO_ROOT}/infra/services/${svc}-service/certificate.yaml" && echo 0 || echo 1)"
 done

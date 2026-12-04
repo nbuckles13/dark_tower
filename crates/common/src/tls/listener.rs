@@ -30,6 +30,9 @@ const ACCEPT_QUEUE: usize = 64;
 /// sockets and tasks, each for at most [`HANDSHAKE_TIMEOUT`], and they never
 /// make a real client WAIT behind them — the loop keeps accepting.
 const MAX_PENDING_CONNECTIONS: usize = 4096;
+
+/// At most one "dropping new connections" log line per this interval.
+const DROP_LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// Pause after a failed `accept(2)` (for example out of file descriptors), so
 /// the loop does not spin.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
@@ -167,6 +170,8 @@ async fn accept_loop(
     events: Events,
 ) {
     let pending = Arc::new(Semaphore::new(MAX_PENDING_CONNECTIONS));
+    let mut last_drop_log: Option<std::time::Instant> = None;
+    let mut dropped_since_log: u64 = 0;
     loop {
         let (stream, remote) = match tcp.accept().await {
             Ok(accepted) => accepted,
@@ -179,7 +184,14 @@ async fn accept_loop(
         // Held until the connection is handed over or dropped. Never awaited:
         // accepting must not stall behind slow handshakes.
         let Ok(permit) = Arc::clone(&pending).try_acquire_owned() else {
-            tracing::warn!(target: "common.tls", limit = MAX_PENDING_CONNECTIONS, "too many pending TLS handshakes; dropping a new connection");
+            // The counter carries the rate; the log says it once per interval,
+            // so its volume does not scale with a flood.
+            dropped_since_log += 1;
+            if last_drop_log.is_none_or(|at| at.elapsed() >= DROP_LOG_INTERVAL) {
+                tracing::warn!(target: "common.tls", limit = MAX_PENDING_CONNECTIONS, dropped = dropped_since_log, "too many pending TLS handshakes; dropping new connections");
+                last_drop_log = Some(std::time::Instant::now());
+                dropped_since_log = 0;
+            }
             events.emit(TlsEvent::HandshakeFailed {
                 side: Side::Server,
                 reason: HandshakeFailure::Other,

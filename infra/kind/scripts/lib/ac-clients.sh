@@ -107,6 +107,12 @@ ac_http() {
         echo "ac_http: refusing a bearer token with characters outside the token alphabet" >&2
         return 2
     fi
+    # AC is TLS only (ADR-0041). A non-https URL is refused here, before any
+    # credential is put on a request: the plan below passes one through as-is.
+    if [[ "${url}" != https://* ]]; then
+        echo "ac_http: refusing a non-https AC URL (${url%%\?*}); AC serves TLS only (ADR-0041)" >&2
+        return 2
+    fi
     # Planned HERE, not inside the substitution below: the plan sets variables.
     # An https URL is verified for the service declared for its address
     # (lib/internal-tls.sh); a plan that cannot be made is a transport failure.

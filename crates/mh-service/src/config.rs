@@ -1729,7 +1729,8 @@ pub struct Config {
     /// REQUIRED.
     pub internal_ca_bundle_path: String,
 
-    /// The server certificate MH presents on its gRPC listener (ADR-0041):
+    /// The server certificate MH presents on its gRPC and health/metrics
+    /// listeners (ADR-0041):
     /// the mounted `mh-service-internal-tls` Secret's `tls.crt`. REQUIRED —
     /// there is no plaintext listener. (Not the WebTransport certificate,
     /// which browsers pin: that is `tls_cert_path`.)

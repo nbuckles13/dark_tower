@@ -17,8 +17,17 @@ container name, so `kubectl ... deployment/mc-service` fails with
 - **Every command below names `mc-0`. Repeat it for `mc-1`.** A symptom on one
   instance says nothing about the other; they are independent processes with
   independent state.
-- **Health/metrics is port `8081`**, not 8080. Port-forwards here map local 8080
-  to remote 8081, so `curl localhost:8080/metrics` is correct once forwarded.
+- **Health/metrics is port `8081`**, not 8080, and it is **TLS only** (ADR-0041).
+  Port-forwards here map local 8080 to remote 8081, and the `mc …` / `$MC`
+  commands below use this helper, which verifies the pod's certificate for the
+  MC service (a bare `mc $MC/…` gets no answer). Define it
+  once per shell:
+
+  ```bash
+  kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\.pem}' > /tmp/dt-ca.pem
+  MC=https://mc-service.dark-tower.svc.cluster.local:8080
+  mc() { curl -sS --cacert /tmp/dt-ca.pem --connect-to mc-service.dark-tower.svc.cluster.local:8080:localhost:8080 "$@"; }
+  ```
   **Do not "simplify" these to `service/mc-service`.** The `mc-service` ClusterIP
   in `infra/services/mc-service/service.yaml` selects on `app` + `component` and
   deliberately omits `instance:`, so it fans across mc-0 and mc-1 both and would
@@ -29,7 +38,7 @@ container name, so `kubectl ... deployment/mc-service` fails with
   TIMEOUT rather than a refusal.** MC's NetworkPolicy
   (`infra/services/mc-service/network-policy.yaml`) admits TCP 8081 from
   **Prometheus only**; GC and MH are admitted on gRPC 50052 and nothing else. So
-  `curl http://mc-service.dark-tower.svc.cluster.local:8081/health` from a GC,
+  `curl https://mc-service.dark-tower.svc.cluster.local:8081/health` from a GC,
   MH or debug pod is silently dropped — and a hang, during an incident, reads as
   "MC is wedged", which is precisely the conclusion a dependency-health check
   exists to rule out. **The sibling services are not symmetric and that is what
@@ -189,7 +198,7 @@ Infrastructure Team / SRE Lead
 ```bash
 # 1. Check mailbox depth by actor type
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl http://localhost:8080/metrics | grep mc_actor_mailbox_depth
+mc $MC/metrics | grep mc_actor_mailbox_depth
 kill %1
 
 # 2. Identify which actor type is backlogged
@@ -197,13 +206,13 @@ kill %1
 sum by(actor_type) (mc_actor_mailbox_depth)
 
 # 3. Check active meetings and connections
-curl http://localhost:8080/metrics | grep -E "mc_meetings_active|mc_connections_active"
+mc $MC/metrics | grep -E "mc_meetings_active|mc_connections_active"
 
 # 4. Check pod resource usage
 kubectl top pods -n dark-tower -l app=mc-service
 
 # 5. Check for message drops
-curl http://localhost:8080/metrics | grep mc_messages_dropped_total
+mc $MC/metrics | grep mc_messages_dropped_total
 ```
 
 **Common Root Causes**:
@@ -285,7 +294,7 @@ kubectl delete pod <MC_POD_NAME> -n dark-tower
 # Not recommended as first action - address root cause first
 
 # Verify recovery
-curl http://localhost:8080/metrics | grep mc_actor_mailbox_depth
+mc $MC/metrics | grep mc_actor_mailbox_depth
 # Should be decreasing
 ```
 
@@ -312,7 +321,7 @@ curl http://localhost:8080/metrics | grep mc_actor_mailbox_depth
 ```bash
 # 1. Check panic metrics
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl http://localhost:8080/metrics | grep mc_actor_panics_total
+mc $MC/metrics | grep mc_actor_panics_total
 kill %1
 
 # 2. Identify affected actor type
@@ -340,7 +349,8 @@ kubectl logs -n dark-tower -l app=mc-service --tail=500 | grep -B 10 "panic" | g
 
 # 5. Check if panic is recurring
 # Watch panic counter
-watch -n 5 'kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 2>/dev/null & sleep 1; curl -s http://localhost:8080/metrics | grep mc_actor_panics_total; kill %1 2>/dev/null'
+kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 >/dev/null &
+while sleep 5; do clear; mc $MC/metrics | grep mc_actor_panics_total; done   # Ctrl-C, then: kill %1
 ```
 
 **Common Root Causes**:
@@ -387,11 +397,12 @@ kubectl delete pod <MC_POD_NAME> -n dark-tower
 # Expected recovery time: 30 seconds
 
 # Step 4: Monitor for recurrence
-watch -n 10 'kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 2>/dev/null & sleep 1; curl -s http://localhost:8080/metrics | grep mc_actor_panics_total; kill %1 2>/dev/null'
+kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 >/dev/null &
+while sleep 10; do clear; mc $MC/metrics | grep mc_actor_panics_total; done   # Ctrl-C, then: kill %1
 
 # Verify recovery
 # Panic count should stop incrementing
-curl http://localhost:8080/metrics | grep mc_actor_panics_total
+mc $MC/metrics | grep mc_actor_panics_total
 ```
 
 **Escalation**:
@@ -418,11 +429,11 @@ curl http://localhost:8080/metrics | grep mc_actor_panics_total
 ```bash
 # 1. Check meeting and connection counts
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl http://localhost:8080/metrics | grep -E "mc_meetings_active|mc_connections_active"
+mc $MC/metrics | grep -E "mc_meetings_active|mc_connections_active"
 kill %1
 
 # 2. Check session join activity and outcomes
-curl http://localhost:8080/metrics | grep -E "mc_session_joins_total|mc_session_join_duration_seconds"
+mc $MC/metrics | grep -E "mc_session_joins_total|mc_session_join_duration_seconds"
 
 # 3. Look for meeting-related errors in logs
 kubectl logs -n dark-tower -l app=mc-service --tail=500 | grep -i "meeting\|session\|lifecycle"
@@ -487,7 +498,7 @@ kubectl exec -it deployment/gc-service -n dark-tower -- \
 # MC will naturally clean up after participants disconnect
 
 # Verify recovery
-curl http://localhost:8080/metrics | grep mc_meetings_active
+mc $MC/metrics | grep mc_meetings_active
 # Should decrease after cleanup
 ```
 
@@ -619,7 +630,7 @@ kubectl logs -n dark-tower -l app=mc-service --tail=50
 ```bash
 # 1. Check session join and Redis latency metrics
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl http://localhost:8080/metrics | grep -E "mc_session_join_duration_seconds|mc_redis_latency_seconds"
+mc $MC/metrics | grep -E "mc_session_join_duration_seconds|mc_redis_latency_seconds"
 kill %1
 
 # 2. Session join p95 by status (Prometheus)
@@ -747,7 +758,7 @@ histogram_quantile(0.95, sum by(le) (rate(mc_session_join_duration_seconds_bucke
 ```bash
 # 1. Check heartbeat metrics
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl http://localhost:8080/metrics | grep mc_gc_heartbeat
+mc $MC/metrics | grep mc_gc_heartbeat
 kill %1
 
 # 2. Check GC service health
@@ -887,11 +898,11 @@ rate(container_cpu_usage_seconds_total{pod=~"mc-service-.*"}[5m])
 
 # 6. Check meeting/connection load
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl http://localhost:8080/metrics | grep -E "mc_meetings_active|mc_connections_active"
+mc $MC/metrics | grep -E "mc_meetings_active|mc_connections_active"
 kill %1
 
 # 7. Check mailbox depth (held messages consume memory)
-curl http://localhost:8080/metrics | grep mc_actor_mailbox_depth
+mc $MC/metrics | grep mc_actor_mailbox_depth
 ```
 
 **Common Root Causes**:
@@ -1005,7 +1016,7 @@ kubectl top pods -n dark-tower -l app=mc-service
 ```bash
 # 1. Check overall join success/failure rate
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl http://localhost:8080/metrics | grep mc_session_joins_total
+mc $MC/metrics | grep mc_session_joins_total
 kill %1
 
 # 2. Break down failures by error type (most important diagnostic step)
@@ -1024,7 +1035,7 @@ histogram_quantile(0.95, sum by(le) (rate(mc_session_join_duration_seconds_bucke
 
 # 5. Check active meetings and capacity
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl http://localhost:8080/metrics | grep -E "mc_meetings_active|mc_connections_active"
+mc $MC/metrics | grep -E "mc_meetings_active|mc_connections_active"
 kill %1
 
 # 6. Check MC logs for join errors
@@ -1032,7 +1043,7 @@ kubectl logs -n dark-tower -l app=mc-service --tail=500 | grep -i "join\|JoinReq
 
 # 7. Check Redis health (session state depends on Redis)
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl http://localhost:8080/metrics | grep mc_redis_latency_seconds
+mc $MC/metrics | grep mc_redis_latency_seconds
 kill %1
 ```
 
@@ -1280,7 +1291,7 @@ kubectl exec -it deployment/redis -n dark-tower -- redis-cli ping
 
 # Verify recovery
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl http://localhost:8080/metrics | grep mc_session_joins_total
+mc $MC/metrics | grep mc_session_joins_total
 kill %1
 # Failure rate should be decreasing
 ```
@@ -1310,7 +1321,7 @@ kill %1
 ```bash
 # 1. Check WebTransport connection counts by status
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl http://localhost:8080/metrics | grep mc_webtransport_connections_total
+mc $MC/metrics | grep mc_webtransport_connections_total
 kill %1
 
 # 2. Break down by status (accepted vs rejected vs error)
@@ -1354,7 +1365,7 @@ kubectl describe networkpolicy mc-service -n dark-tower
 
 # 8. Check MC capacity (rejections may be due to connection limits)
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl http://localhost:8080/metrics | grep -E "mc_connections_active|mc_meetings_active"
+mc $MC/metrics | grep -E "mc_connections_active|mc_meetings_active"
 kill %1
 
 # 9. Check pod resource pressure (may cause accept loop failures)
@@ -1451,7 +1462,7 @@ kubectl edit networkpolicy mc-service -n dark-tower
 
 # Verify recovery
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl http://localhost:8080/metrics | grep mc_webtransport_connections_total
+mc $MC/metrics | grep mc_webtransport_connections_total
 kill %1
 # Rejection rate should be decreasing, accepted rate increasing
 ```
@@ -1482,7 +1493,7 @@ kill %1
 ```bash
 # 1. Check JWT validation success/failure counts
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl http://localhost:8080/metrics | grep mc_jwt_validations_total
+mc $MC/metrics | grep mc_jwt_validations_total
 kill %1
 
 # 2. Break down failures by token_type (meeting vs guest)
@@ -1584,7 +1595,7 @@ kubectl get pods -n dark-tower -l app=mc-service -o wide
 
 # Verify recovery
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl http://localhost:8080/metrics | grep mc_jwt_validations_total
+mc $MC/metrics | grep mc_jwt_validations_total
 kill %1
 # Failure rate should be decreasing
 ```
@@ -1624,8 +1635,8 @@ kill %1
 ```bash
 # 1. Confirm the alert's own condition — failed share over the last 5m (fleet).
 #    This is the query MCMediaConnectionAllFailed pages on (>0.80).
-kubectl port-forward -n dark-tower deployment/mc-0 8081:8081 &
-curl -s http://localhost:8081/metrics | grep mc_participant_mh_status_total
+kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
+mc $MC/metrics | grep mc_participant_mh_status_total
 kill %1
 ```
 ```promql
@@ -1694,8 +1705,8 @@ The client reports a media failure; the cause is almost always on the **client�
 # Step 6: Monitor for resolution — the failed share is a leading indicator of
 #         user impact. Recovery = the ratio decaying back below the paging line
 #         and MCMediaConnectionAllFailed clearing.
-kubectl port-forward -n dark-tower deployment/mc-0 8081:8081 &
-watch -n 30 'curl -s http://localhost:8081/metrics | grep mc_participant_mh_status_total'
+kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
+while sleep 30; do clear; mc $MC/metrics | grep mc_participant_mh_status_total; done   # Ctrl-C to stop
 kill %1
 ```
 
@@ -1913,7 +1924,7 @@ kubectl exec -it deployment/gc-service -n dark-tower -- \
 kubectl logs -n dark-tower -l app=mc-service --tail=5000 \
   > /tmp/mc-incident-$(date -u +%Y%m%dT%H%M%SZ).log
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl -s http://localhost:8080/metrics | grep -E "mc_mh_notifications_(received|unapplied)_total" \
+mc $MC/metrics | grep -E "mc_mh_notifications_(received|unapplied)_total" \
   > /tmp/mc-metrics-$(date -u +%Y%m%dT%H%M%SZ).txt
 kill %1
 # Do NOT restart MC. Do NOT rotate the MH service token (yet) — Security needs evidence.
@@ -2057,7 +2068,7 @@ meeting, participant or stream identity.
 
 ```bash
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl -s http://localhost:8080/metrics | grep -E 'mc_media_(receive_capability_declarations|send_directives|send_directive_withdrawals|slot_states|slot_view_emissions|unreachable_senders|mute_requests|server_mute_requests|unmute_requests)_total|mc_media_receive_slot_cap|mc_participant_outbound_messages_dropped_total'
+mc $MC/metrics | grep -E 'mc_media_(receive_capability_declarations|send_directives|send_directive_withdrawals|slot_states|slot_view_emissions|unreachable_senders|mute_requests|server_mute_requests|unmute_requests)_total|mc_media_receive_slot_cap|mc_participant_outbound_messages_dropped_total'
 kill %1
 # Repeat for mc-1 -- a symptom on one instance says nothing about the other.
 ```
@@ -4585,7 +4596,7 @@ pod keeps serving until the new one is Ready.
 
 ### Internal TLS (certificate, reload, handshakes)
 
-MC's internal listeners (gRPC 50052) serve TLS only (ADR-0041): the certificate is Secret `mc-service-internal-tls`, issued by cert-manager from ClusterIssuer `internal-ca`, mounted at `/etc/internal-tls` and re-read by MC when it changes. Callers verify it against ConfigMap `internal-ca-bundle`, which MC also mounts (`/etc/internal-ca`) to verify the internal servers it dials.
+MC's internal listeners (gRPC 50052, health and metrics 8081) serve TLS only (ADR-0041): the certificate is Secret `mc-service-internal-tls`, issued by cert-manager from ClusterIssuer `internal-ca`, mounted at `/etc/internal-tls` and re-read by MC when it changes. Callers verify it against ConfigMap `internal-ca-bundle`, which MC also mounts (`/etc/internal-ca`) to verify the internal servers it dials.
 
 **Alerts** (`infra/docker/prometheus/rules/mc-alerts.yaml`):
 
@@ -4622,8 +4633,8 @@ kubectl logs -n dark-tower deployment/mc-0 --tail=500 | grep -i tls   # and depl
 ```bash
 # Check service health
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl http://localhost:8080/health      # Liveness
-curl http://localhost:8080/ready       # Readiness
+mc $MC/health      # Liveness
+mc $MC/ready       # Readiness
 kill %1
 
 # Check pod status
@@ -4639,25 +4650,25 @@ kubectl logs -n dark-tower -l app=mc-service --tail=100 | grep -i error
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
 
 # Get all metrics
-curl http://localhost:8080/metrics
+mc $MC/metrics
 
 # Actor system metrics
-curl http://localhost:8080/metrics | grep mc_actor
+mc $MC/metrics | grep mc_actor
 
 # Meeting metrics
-curl http://localhost:8080/metrics | grep mc_meetings
+mc $MC/metrics | grep mc_meetings
 
 # Connection metrics
-curl http://localhost:8080/metrics | grep mc_connections
+mc $MC/metrics | grep mc_connections
 
 # Session join metrics (rate, duration, failures)
-curl http://localhost:8080/metrics | grep mc_session_join
+mc $MC/metrics | grep mc_session_join
 
 # Redis op latency
-curl http://localhost:8080/metrics | grep mc_redis_latency
+mc $MC/metrics | grep mc_redis_latency
 
 # GC integration metrics
-curl http://localhost:8080/metrics | grep mc_gc
+mc $MC/metrics | grep mc_gc
 
 kill %1
 ```
@@ -4716,7 +4727,7 @@ nslookup mc-service.dark-tower.svc.cluster.local
 # Reachability that actually answers the question, from the operator's machine:
 #   kubectl get endpoints mc-service -n dark-tower
 #   kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-#   curl -i http://localhost:8080/health   # repeat for mc-1
+#   mc -i $MC/health   # repeat for mc-1
 
 # Check service endpoints
 kubectl get endpoints -n dark-tower mc-service
@@ -4743,7 +4754,7 @@ kubectl get pods -n dark-tower -l app=mc-service
 
 # 2. Check active meetings (will be affected)
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl http://localhost:8080/metrics | grep mc_meetings_active
+mc $MC/metrics | grep mc_meetings_active
 kill %1
 
 # 3. Perform rolling restart (zero-downtime if multiple pods)
@@ -4757,7 +4768,7 @@ kubectl get pods -n dark-tower -l app=mc-service
 # Health is 8081 and is NOT reachable cross-pod (netpol admits Prometheus only)
 # -- port-forward from here rather than curling the ClusterIP. See §MC Topology.
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl -i http://localhost:8080/ready
+mc -i $MC/ready
 kill %1
 # Repeat for mc-1 -- one instance ready says nothing about the other.
 
@@ -4782,7 +4793,8 @@ kubectl exec -it deployment/gc-service -n dark-tower -- \
   psql $DATABASE_URL -c "UPDATE meeting_controllers SET status = 'draining' WHERE id = '<MC_ID>';"
 
 # 2. Wait for active meetings to complete (monitor metric)
-watch -n 30 'kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 2>/dev/null & sleep 1; curl -s http://localhost:8080/metrics | grep mc_meetings_active; kill %1 2>/dev/null'
+kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 >/dev/null &
+while sleep 30; do clear; mc $MC/metrics | grep mc_meetings_active; done   # Ctrl-C, then: kill %1
 
 # 3. When meetings are zero, proceed with maintenance
 

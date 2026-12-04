@@ -656,8 +656,12 @@ Read it as a **counter delta**, not from the logs:
 
 ```bash
 # --- WSL2 ---
-kubectl port-forward -n dark-tower deployment/mc-0 8081:8081 &
-curl -s localhost:8081/metrics | grep mc_participant_mh_status_total
+# MC health/metrics is TLS only (ADR-0041): verify it as the MC service.
+kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\.pem}' > /tmp/dt-ca.pem
+MC=https://mc-service.dark-tower.svc.cluster.local:8080
+mc() { curl -sS --cacert /tmp/dt-ca.pem --connect-to mc-service.dark-tower.svc.cluster.local:8080:localhost:8080 "$@"; }
+kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 >/dev/null &
+mc $MC/metrics | grep mc_participant_mh_status_total
 # attempt a join, then re-run the curl and compare
 ```
 
@@ -918,8 +922,12 @@ the failing stage is `connecting-mc`.
 
 ```bash
 # --- WSL2 ---
-kubectl port-forward -n dark-tower deployment/mc-0 8081:8081 &
-curl -s localhost:8081/metrics | grep mc_webtransport_connections_total
+# MC health/metrics is TLS only (ADR-0041): verify it as the MC service.
+kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\.pem}' > /tmp/dt-ca.pem
+MC=https://mc-service.dark-tower.svc.cluster.local:8080
+mc() { curl -sS --cacert /tmp/dt-ca.pem --connect-to mc-service.dark-tower.svc.cluster.local:8080:localhost:8080 "$@"; }
+kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 >/dev/null &
+mc $MC/metrics | grep mc_webtransport_connections_total
 # attempt a join, then re-run the curl and compare
 ```
 

@@ -7,7 +7,7 @@
 //! The Meeting Controller runs multiple servers:
 //! - WebTransport server for client signaling (default: 0.0.0.0:4433)
 //! - gRPC server for GC communication (default: 0.0.0.0:50052)
-//! - HTTP server for health endpoints (default: 0.0.0.0:8081)
+//! - HTTPS server for health endpoints and metrics (0.0.0.0:8081; TLS only, ADR-0041)
 //!
 //! # Architecture (ADR-0023)
 //!
@@ -29,7 +29,7 @@
 //! 3. Initialize Redis connection (`FencedRedisClient`)
 //! 4. Spawn `TokenManager` for OAuth token acquisition from AC (ADR-0010)
 //! 5. Initialize actor system (`MeetingControllerActorHandle`)
-//! 6. Start health HTTP server (liveness, readiness, metrics)
+//! 6. Start health HTTPS server (liveness, readiness, metrics)
 //! 7. Start gRPC server for GC->MC communication
 //! 8. Create `GcClient` with `TokenReceiver` and spawn GC task (registration + heartbeats)
 //! 9. Wait for shutdown signal
@@ -437,6 +437,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         format!("Invalid health bind address: {e}")
     })?;
 
+    // ADR-0041: every TCP listener of this service (health/metrics and gRPC)
+    // serves TLS with its class certificate, re-read from its mounted files on
+    // renewal. There is no plaintext listener; missing or unusable certificate
+    // files stop startup. Loaded HERE, before the first listener binds.
+    let identity = common::tls::ServerIdentity::load(
+        &config.internal_tls_cert_path,
+        &config.internal_tls_key_path,
+        config.internal_tls_reload_interval,
+        Some(Arc::clone(&on_tls_event)),
+    )
+    .map_err(|e| {
+        error!(error = %e, "Failed to load the internal TLS certificate");
+        McError::Config(format!("internal TLS certificate: {e}"))
+    })?;
+
     let health_router = health_router(Arc::clone(&health_state));
 
     // Add /metrics endpoint served by Prometheus exporter
@@ -450,13 +465,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = health_router.merge(metrics_router);
 
-    // Bind listener BEFORE spawning to fail fast on bind errors
-    let listener = tokio::net::TcpListener::bind(health_addr)
-        .await
-        .map_err(|e| {
-            error!(error = %e, addr = %health_addr, "Failed to bind health server");
-            format!("Failed to bind health server to {health_addr}: {e}")
-        })?;
+    // Bind listener BEFORE spawning to fail fast on bind errors. TLS only
+    // (ADR-0041): the kubelet probes it with `scheme: HTTPS`, Prometheus
+    // scrapes it verifying this service's name.
+    let listener = common::tls::TlsListener::bind(
+        health_addr,
+        identity
+            .server_config(common::tls::ALPN_HTTP)
+            .map_err(|e| McError::Config(format!("internal TLS: {e}")))?,
+        Some(Arc::clone(&on_tls_event)),
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, addr = %health_addr, "Failed to bind health server");
+        format!("Failed to bind health server to {health_addr}: {e}")
+    })?;
     info!(addr = %health_addr, "Health server bound successfully");
 
     // Spawn health server task
@@ -515,19 +538,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mc_auth_layer =
         McAuthLayer::new(Arc::clone(&jwks_client), config.clock_skew_seconds as i64);
 
-    // ADR-0041: the gRPC listener serves TLS with this service's class
-    // certificate, re-read from its mounted files on renewal. There is no
-    // plaintext listener; missing or unusable certificate files stop startup.
-    let identity = common::tls::ServerIdentity::load(
-        &config.internal_tls_cert_path,
-        &config.internal_tls_key_path,
-        config.internal_tls_reload_interval,
-        Some(Arc::clone(&on_tls_event)),
-    )
-    .map_err(|e| {
-        error!(error = %e, "Failed to load the internal TLS certificate");
-        McError::Config(format!("internal TLS certificate: {e}"))
-    })?;
     let grpc_listener = common::tls::TlsListener::bind(
         grpc_addr,
         identity

@@ -25,4 +25,4 @@ metadata:
 #     path: /metrics
 #     interval: 30s
 #     scrapeTimeout: 10s
-#     scheme: http
+#     scheme: https   # TLS only (ADR-0041); add tlsConfig with the internal CA and serverName mc-service.dark-tower.svc.cluster.local
