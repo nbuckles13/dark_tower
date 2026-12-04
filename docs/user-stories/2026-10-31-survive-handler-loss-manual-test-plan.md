@@ -36,7 +36,7 @@ meeting:
 
 ```bash
 for p in $(kubectl -n dark-tower get pods -l app=mh-service -o name); do
-  echo "$p"; kubectl get --raw "/api/v1/namespaces/dark-tower/${p/pod\//pods/}:8083/proxy/metrics" \
+  echo "$p"; kubectl get --raw "/api/v1/namespaces/dark-tower/${p/pod\//pods/https:}:8083/proxy/metrics" \
     | grep -E '^mh_(active_connections|media_registered_meetings)[ {]'; done
 ```
 

@@ -110,6 +110,25 @@ impl GrpcTlsConnector {
     }
 }
 
+/// Counts a dial dropped (by the caller's timeout) after TCP connected and
+/// before the handshake finished.
+struct AbandonedHandshake<'a> {
+    handshaking: &'a AtomicBool,
+    events: &'a Events,
+    armed: bool,
+}
+
+impl Drop for AbandonedHandshake<'_> {
+    fn drop(&mut self) {
+        if self.armed && self.handshaking.load(Ordering::Relaxed) {
+            self.events.emit(TlsEvent::HandshakeFailed {
+                side: Side::Client,
+                reason: HandshakeFailure::Timeout,
+            });
+        }
+    }
+}
+
 impl tower::Service<Uri> for GrpcTlsConnector {
     type Response = TokioIo<TlsStream<TcpStream>>;
     type Error = io::Error;
@@ -147,20 +166,27 @@ impl tower::Service<Uri> for GrpcTlsConnector {
             // connect failure, not a handshake failure: nothing is counted until
             // the TCP connection is up.
             let handshaking = AtomicBool::new(false);
-            connect_tls_phased(config, &host, port, sni, &handshaking)
-                .await
-                .map(TokioIo::new)
-                .inspect_err(|error| {
-                    if !handshaking.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if let Some(reason) = unreported_failure(error) {
-                        events.emit(TlsEvent::HandshakeFailed {
-                            side: Side::Client,
-                            reason,
-                        });
-                    }
-                })
+            // The caller's own connect timeout (tonic's) is usually shorter than
+            // HANDSHAKE_TIMEOUT and DROPS this future mid-handshake. That is a
+            // handshake that timed out, and it is counted as one.
+            let mut abandoned = AbandonedHandshake {
+                handshaking: &handshaking,
+                events: &events,
+                armed: true,
+            };
+            let result = connect_tls_phased(config, &host, port, sni, &handshaking).await;
+            abandoned.armed = false;
+            result.map(TokioIo::new).inspect_err(|error| {
+                if !handshaking.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(reason) = unreported_failure(error) {
+                    events.emit(TlsEvent::HandshakeFailed {
+                        side: Side::Client,
+                        reason,
+                    });
+                }
+            })
         })
     }
 }

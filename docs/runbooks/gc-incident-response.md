@@ -772,7 +772,8 @@ kubectl get endpoints mc-service -n dark-tower
 kubectl get pods -n dark-tower -l app=mc-service
 # and, from the operator's machine, per instance:
 #   kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-#   curl -i http://localhost:8080/ready   # repeat for mc-1
+#   curl -i --cacert /tmp/dt-ca.pem --connect-to mc-service.dark-tower.svc.cluster.local:8080:localhost:8080 \
+#     https://mc-service.dark-tower.svc.cluster.local:8080/ready   # TLS only (ADR-0041); repeat for mc-1
 # See docs/runbooks/mc-incident-response.md §MC Topology.
 ```
 
@@ -836,7 +837,8 @@ kubectl get endpoints mc-service -n dark-tower
 kubectl get pods -n dark-tower -l app=mc-service
 # Per-instance health, from the operator's machine:
 #   kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-#   curl -i http://localhost:8080/ready   # repeat for mc-1
+#   curl -i --cacert /tmp/dt-ca.pem --connect-to mc-service.dark-tower.svc.cluster.local:8080:localhost:8080 \
+#     https://mc-service.dark-tower.svc.cluster.local:8080/ready   # TLS only (ADR-0041); repeat for mc-1
 # See docs/runbooks/mc-incident-response.md §MC Topology.
 
 # Step 4: For 4xx errors - analyze request patterns

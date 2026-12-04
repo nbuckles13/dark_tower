@@ -17,8 +17,17 @@ container name, so `kubectl ... deployment/mc-service` fails with
 - **Every command below names `mc-0`. Repeat it for `mc-1`.** A symptom on one
   instance says nothing about the other; they are independent processes with
   independent state.
-- **Health/metrics is port `8081`**, not 8080. Port-forwards here map local 8080
-  to remote 8081, so `curl localhost:8080/metrics` is correct once forwarded.
+- **Health/metrics is port `8081`**, not 8080, and it is **TLS only** (ADR-0041).
+  Port-forwards here map local 8080 to remote 8081, and the `mc …` / `$MC`
+  commands below use this helper, which verifies the pod's certificate for the
+  MC service (a bare `mc $MC/…` gets no answer). Define it
+  once per shell:
+
+  ```bash
+  kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\.pem}' > /tmp/dt-ca.pem
+  MC=https://mc-service.dark-tower.svc.cluster.local:8080
+  mc() { curl -sS --cacert /tmp/dt-ca.pem --connect-to mc-service.dark-tower.svc.cluster.local:8080:localhost:8080 "$@"; }
+  ```
   **Do not "simplify" these to `service/mc-service`.** The `mc-service` ClusterIP
   in `infra/services/mc-service/service.yaml` selects on `app` + `component` and
   deliberately omits `instance:`, so it fans across mc-0 and mc-1 both and would
@@ -29,7 +38,7 @@ container name, so `kubectl ... deployment/mc-service` fails with
   TIMEOUT rather than a refusal.** MC's NetworkPolicy
   (`infra/services/mc-service/network-policy.yaml`) admits TCP 8081 from
   **Prometheus only**; GC and MH are admitted on gRPC 50052 and nothing else. So
-  `curl http://mc-service.dark-tower.svc.cluster.local:8081/health` from a GC,
+  `curl https://mc-service.dark-tower.svc.cluster.local:8081/health` from a GC,
   MH or debug pod is silently dropped — and a hang, during an incident, reads as
   "MC is wedged", which is precisely the conclusion a dependency-health check
   exists to rule out. **The sibling services are not symmetric and that is what
@@ -493,7 +502,7 @@ kubectl top pods -n dark-tower -l app=mc-service
 
 # Check active meetings (critical - do not deploy if high)
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl -s http://localhost:8080/metrics | grep mc_meetings_active
+mc $MC/metrics | grep mc_meetings_active
 kill %1
 
 # Verify readiness of current pods
@@ -529,7 +538,8 @@ kubectl exec -it deployment/gc-service -n dark-tower -- \
   psql $DATABASE_URL -c "UPDATE meeting_controllers SET status = 'draining' WHERE id = '<MC_ID>';"
 
 # Wait for active meetings to decrease
-watch -n 10 'kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 2>/dev/null & sleep 1; curl -s http://localhost:8080/metrics | grep mc_meetings_active; kill %1 2>/dev/null'
+kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 >/dev/null &
+while sleep 10; do clear; mc $MC/metrics | grep mc_meetings_active; done   # Ctrl-C, then: kill %1
 
 # Proceed when active meetings reach acceptable level (e.g., <10)
 ```
@@ -831,7 +841,7 @@ kubectl exec -it deployment/gc-service -n dark-tower -- \
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
 
 # Fetch metrics
-curl http://localhost:8080/metrics
+mc $MC/metrics
 
 # Kill port-forward
 kill %1
@@ -1119,7 +1129,7 @@ kubectl exec -it deployment/gc-service -n dark-tower -- \
 | `MC_TLS_CERT_PATH` | **Yes** | PEM cert for the WebTransport server. File existence is checked at startup, so a *malformed or empty* Secret is a load failure rather than a runtime error. A **missing** `mc-service-tls` never reaches this check — the mount blocks first (`FailedMount`, no logs). | None | `/etc/mc-tls/tls.crt` |
 | `MC_TLS_KEY_PATH` | **Yes** | PEM private key for the WebTransport server. Existence checked at startup, with the same caveat as `MC_TLS_CERT_PATH` above. | None | `/etc/mc-tls/tls.key` |
 | `MC_GRPC_ADVERTISE_ADDRESS` | **Yes** | Address GC and MH use to reach this pod's gRPC. Built from the downward-API `POD_IP`. Must be `https://` (ADR-0041): the dialler verifies the MC service's certificate, not the address. | None | `https://$(POD_IP):50052` |
-| `INTERNAL_TLS_CERT_PATH` / `INTERNAL_TLS_KEY_PATH` | **Yes** | The certificate and key MC's gRPC listener serves (ADR-0041): the mounted `mc-service-internal-tls` Secret. No plaintext listener; re-read on renewal. Not the WebTransport certificate (`MC_TLS_*`). | None | `/etc/internal-tls/tls.crt`, `/etc/internal-tls/tls.key` |
+| `INTERNAL_TLS_CERT_PATH` / `INTERNAL_TLS_KEY_PATH` | **Yes** | The certificate and key MC's gRPC and health/metrics listeners serve (ADR-0041): the mounted `mc-service-internal-tls` Secret. No plaintext listener; re-read on renewal. Not the WebTransport certificate (`MC_TLS_*`). | None | `/etc/internal-tls/tls.crt`, `/etc/internal-tls/tls.key` |
 | `MH_GRPC_TLS_NAME` | **Yes** | The DNS name every MH gRPC endpoint MC dials must present a certificate for (ADR-0041 §2). MH endpoints are pod IPs handed out by GC. | None | `mh-service.dark-tower.svc.cluster.local` |
 | `MC_WEBTRANSPORT_ADVERTISE_ADDRESS` | **Yes** | Address GC hands clients for this pod. **Per-instance** — from `mc-0-config` / `mc-1-config`, not the shared ConfigMap. | None | `https://127.0.0.1:4433` |
 | `MC_MAX_RECEIVE_SLOTS` *(RETIRED by story 3)* | No — **no longer read by MC**; ref `optional: true` | Superseded by the per-kind caps below (in story 2 it was a **TOTAL** across kinds, rejected an over-cap declaration whole as `slot_count_over_cap`, and was published on the audio slot-cap gauge; none of that happens now). **The key MUST stay in the ConfigMap until the rollback window closes**: a one-version MC rollback to the pre-MC-A image still hard-reads it. Deletion is scheduled in `docs/TODO.md` §Media Path Obligations, "Delete the story-3 retired config keys". Do not tune it. | `8` (in ConfigMap) | `8` |
@@ -1658,11 +1668,11 @@ kubectl top pods -n dark-tower -l app=mc-service
 
 # Check for mailbox buildup
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-curl http://localhost:8080/metrics | grep mc_actor_mailbox_depth
+mc $MC/metrics | grep mc_actor_mailbox_depth
 kill %1
 
 # Check connection count (each connection uses memory)
-curl http://localhost:8080/metrics | grep mc_connections_active
+mc $MC/metrics | grep mc_connections_active
 ```
 
 **Fix:**
@@ -1685,7 +1695,7 @@ Run these tests immediately after deployment to verify core functionality.
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
 
 # Test health endpoint
-curl -i http://localhost:8080/health
+mc -i $MC/health
 
 # Expected response:
 # HTTP/1.1 200 OK
@@ -1711,7 +1721,7 @@ kill %1
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
 
 # Test readiness endpoint
-curl -i http://localhost:8080/ready
+mc -i $MC/ready
 
 # Expected response:
 # HTTP/1.1 200 OK
@@ -1739,7 +1749,7 @@ kill %1
 kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
 
 # Fetch metrics
-curl -s http://localhost:8080/metrics | head -50
+mc $MC/metrics | head -50
 
 # Expected output (Prometheus text format):
 # # HELP mc_meetings_active Number of active meetings
@@ -1789,7 +1799,9 @@ kubectl exec -it deployment/gc-service -n dark-tower -- \
 ```bash
 # Step 1: Obtain join token via GC
 kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
-JOIN_RESPONSE=$(curl -s http://localhost:8080/api/v1/meetings/TEST-CODE \
+JOIN_RESPONSE=$(curl -sS --cacert /tmp/dt-ca.pem \
+  --connect-to gc-service.dark-tower.svc.cluster.local:8080:localhost:8080 \
+  https://gc-service.dark-tower.svc.cluster.local:8080/api/v1/meetings/TEST-CODE \
   -H "Authorization: Bearer $TOKEN")
 MC_URL=$(echo "$JOIN_RESPONSE" | jq -r '.mc_assignment.mc_url')
 JOIN_TOKEN=$(echo "$JOIN_RESPONSE" | jq -r '.token')
@@ -1824,8 +1836,8 @@ echo "Join token obtained: $([ -n "$JOIN_TOKEN" ] && echo 'yes' || echo 'no')"
 # increment" — and this step is the designated producer for the post-deploy
 # "Forwarding policy confirmed live" gate below, so a broken command here makes
 # that gate permanently unrunnable rather than merely red.
-kubectl port-forward -n dark-tower deployment/mc-0 8081:8081 &
-curl -s http://localhost:8081/metrics | grep -E "mc_session_joins_total|mc_session_join_duration|mc_media_policy_pushes_total"
+kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
+mc $MC/metrics | grep -E "mc_session_joins_total|mc_session_join_duration|mc_media_policy_pushes_total"
 kill %1
 
 # Expected:

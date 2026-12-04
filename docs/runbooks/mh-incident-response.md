@@ -695,7 +695,8 @@ kubectl logs -n dark-tower -l app=mh-service --tail=500 | grep -iE "token|refres
 kubectl get endpoints mc-service -n dark-tower
 # MC health, from the operator's machine, per instance:
 #   kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-#   curl -i http://localhost:8080/health   # repeat for mc-1
+#   curl -i --cacert /tmp/dt-ca.pem --connect-to mc-service.dark-tower.svc.cluster.local:8080:localhost:8080 \
+#     https://mc-service.dark-tower.svc.cluster.local:8080/health   # TLS only (ADR-0041); repeat for mc-1
 # See docs/runbooks/mc-incident-response.md §MC Topology.
 
 # MH logs for MC notification errors
@@ -2676,7 +2677,7 @@ names a code maps to MH's cause like this:
 
 ### Internal TLS (certificate, reload, handshakes)
 
-MH's internal listeners (gRPC 50053) serve TLS only (ADR-0041): the certificate is Secret `mh-service-internal-tls`, issued by cert-manager from ClusterIssuer `internal-ca`, mounted at `/etc/internal-tls` and re-read by MH when it changes. Callers verify it against ConfigMap `internal-ca-bundle`, which MH also mounts (`/etc/internal-ca`) to verify the internal servers it dials.
+MH's internal listeners (gRPC 50053, health and metrics 8083) serve TLS only (ADR-0041): the certificate is Secret `mh-service-internal-tls`, issued by cert-manager from ClusterIssuer `internal-ca`, mounted at `/etc/internal-tls` and re-read by MH when it changes. Callers verify it against ConfigMap `internal-ca-bundle`, which MH also mounts (`/etc/internal-ca`) to verify the internal servers it dials.
 
 **Alerts** (`infra/docker/prometheus/rules/mh-alerts.yaml`):
 
@@ -2712,8 +2713,12 @@ kubectl logs -n dark-tower -l app=mh-service --tail=500 --prefix | grep -i tls
 
 ```bash
 kubectl port-forward -n dark-tower pod/<mh-pod> 8083:8083 &   # <mh-pod>: from ./infra/kind/scripts/mh.sh list
-curl http://localhost:8083/health      # Liveness
-curl http://localhost:8083/ready       # Readiness
+# MH health/metrics is TLS only (ADR-0041): verify the pod as the MH service.
+kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\.pem}' > /tmp/dt-ca.pem
+MH=https://mh-service.dark-tower.svc.cluster.local:8083
+mh() { curl -sS --cacert /tmp/dt-ca.pem --connect-to mh-service.dark-tower.svc.cluster.local:8083:localhost:8083 "$@"; }
+mh $MH/health      # Liveness
+mh $MH/ready       # Readiness
 kill %1
 
 kubectl get pods -n dark-tower -l app=mh-service
@@ -2724,19 +2729,23 @@ kubectl logs -n dark-tower -l app=mh-service --tail=100 | grep -i error
 
 ```bash
 kubectl port-forward -n dark-tower pod/<mh-pod> 8083:8083 &   # <mh-pod>: from ./infra/kind/scripts/mh.sh list
+# MH health/metrics is TLS only (ADR-0041): verify the pod as the MH service.
+kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\.pem}' > /tmp/dt-ca.pem
+MH=https://mh-service.dark-tower.svc.cluster.local:8083
+mh() { curl -sS --cacert /tmp/dt-ca.pem --connect-to mh-service.dark-tower.svc.cluster.local:8083:localhost:8083 "$@"; }
 
 # All metrics
-curl http://localhost:8083/metrics
+mh $MH/metrics
 
 # By subsystem
-curl http://localhost:8083/metrics | grep mh_gc_registration
-curl http://localhost:8083/metrics | grep mh_gc_heartbeat
-curl http://localhost:8083/metrics | grep mh_webtransport
-curl http://localhost:8083/metrics | grep mh_jwt_validations
-curl http://localhost:8083/metrics | grep mh_mc_notifications
-curl http://localhost:8083/metrics | grep mh_token_refresh
-curl http://localhost:8083/metrics | grep mh_caller_type_rejected
-curl http://localhost:8083/metrics | grep mh_active_connections
+mh $MH/metrics | grep mh_gc_registration
+mh $MH/metrics | grep mh_gc_heartbeat
+mh $MH/metrics | grep mh_webtransport
+mh $MH/metrics | grep mh_jwt_validations
+mh $MH/metrics | grep mh_mc_notifications
+mh $MH/metrics | grep mh_token_refresh
+mh $MH/metrics | grep mh_caller_type_rejected
+mh $MH/metrics | grep mh_active_connections
 
 kill %1
 ```
@@ -2775,7 +2784,8 @@ kubectl exec -it pod/<mh-pod> -n dark-tower -- \
 kubectl get endpoints mc-service -n dark-tower
 # MC health, from the operator's machine, per instance:
 #   kubectl port-forward -n dark-tower deployment/mc-0 8080:8081 &
-#   curl -i http://localhost:8080/health   # repeat for mc-1
+#   curl -i --cacert /tmp/dt-ca.pem --connect-to mc-service.dark-tower.svc.cluster.local:8080:localhost:8080 \
+#     https://mc-service.dark-tower.svc.cluster.local:8080/health   # TLS only (ADR-0041); repeat for mc-1
 # See docs/runbooks/mc-incident-response.md §MC Topology.
 
 # MH -> AC

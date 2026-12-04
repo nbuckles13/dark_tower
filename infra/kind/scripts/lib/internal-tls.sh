@@ -42,6 +42,8 @@ INTERNAL_CA_KEY="ca-bundle.pem"
 # scripts/setup.test.sh fails if they or the service's certificate disagree.
 AC_TLS_NAME="ac-service.dark-tower.svc.cluster.local"
 GC_TLS_NAME="gc-service.dark-tower.svc.cluster.local"
+MC_TLS_NAME="mc-service.dark-tower.svc.cluster.local"
+MH_TLS_NAME="mh-service.dark-tower.svc.cluster.local"
 
 # "<host>:<port>" of a forwarded address -> the service name expected there.
 declare -gA INTERNAL_TLS_EXPECT=()

@@ -477,6 +477,49 @@ async fn a_silent_server_times_out_and_is_counted() {
     }));
 }
 
+/// The caller's own connect timeout (tonic's 5 s) is shorter than the
+/// connector's and DROPS the dial mid-handshake: still one counted timeout.
+#[tokio::test]
+async fn a_dial_abandoned_mid_handshake_is_counted_as_a_timeout() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = silent.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            if let Ok((stream, _)) = silent.accept().await {
+                held.push(stream);
+            }
+        }
+    });
+    let ca = TestCa::new();
+    let dir = tempfile::tempdir().unwrap();
+    let files = TlsFiles::write(dir.path(), &ca.server_cert(&[MC]), ca.ca_pem());
+    let recorder = Recorder::default();
+    let bundle = files.bundle(recorder.callback());
+    let connector = bundle
+        .grpc_connector(&VerifyName::Service(MC.to_owned()))
+        .unwrap();
+
+    let dial = tower::Service::call(
+        &mut connector.clone(),
+        format!("https://{addr}").parse().unwrap(),
+    );
+    // Long enough for TCP to connect on loopback, far short of HANDSHAKE_TIMEOUT.
+    let abandoned = tokio::time::timeout(Duration::from_millis(500), dial).await;
+    assert!(abandoned.is_err(), "the caller gave up first");
+    let timeouts = recorder
+        .events()
+        .into_iter()
+        .filter(|e| {
+            *e == TlsEvent::HandshakeFailed {
+                side: Side::Client,
+                reason: HandshakeFailure::Timeout,
+            }
+        })
+        .count();
+    assert_eq!(timeouts, 1, "exactly one timeout, counted on the drop");
+}
+
 #[tokio::test]
 async fn a_refused_certificate_is_counted_on_the_http_path_too() {
     let ca = TestCa::new();

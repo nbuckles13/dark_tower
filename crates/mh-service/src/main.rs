@@ -6,7 +6,7 @@
 //!
 //! The Media Handler runs multiple servers:
 //! - gRPC server for MC→MH communication (default: 0.0.0.0:50053)
-//! - HTTP server for health endpoints (default: 0.0.0.0:8083)
+//! - HTTPS server for health endpoints and metrics (0.0.0.0:8083; TLS only, ADR-0041)
 //! - WebTransport server for client media (default: 0.0.0.0:4434) — stub
 //!
 //! # Startup Flow (ADR-0010)
@@ -14,7 +14,7 @@
 //! 1. Load configuration from environment
 //! 2. Initialize Prometheus metrics recorder (ADR-0011)
 //! 3. Spawn `TokenManager` for OAuth token acquisition from AC
-//! 4. Start health HTTP server (liveness, readiness, metrics)
+//! 4. Start health HTTPS server (liveness, readiness, metrics)
 //! 5. Start gRPC server for MC→MH communication
 //! 6. Create `GcClient` and spawn GC task (registration + load reports)
 //! 7. Wait for shutdown signal, then DRAIN (ADR-0039 §7; `mh_service::drain`)
@@ -512,6 +512,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         format!("Invalid health bind address: {e}")
     })?;
 
+    // ADR-0041: every TCP listener of this service (health/metrics and gRPC)
+    // serves TLS with its class certificate, re-read from its mounted files on
+    // renewal. There is no plaintext listener; missing or unusable certificate
+    // files stop startup. Loaded HERE, before the first listener binds.
+    let identity = common::tls::ServerIdentity::load(
+        &config.internal_tls_cert_path,
+        &config.internal_tls_key_path,
+        config.internal_tls_reload_interval,
+        Some(Arc::clone(&on_tls_event)),
+    )
+    .map_err(|e| {
+        error!(error = %e, "Failed to load the internal TLS certificate");
+        MhError::Config(format!("internal TLS certificate: {e}"))
+    })?;
+
     let health_router = health_router(Arc::clone(&health_state));
 
     // Add /metrics endpoint served by Prometheus exporter
@@ -525,13 +540,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = health_router.merge(metrics_router);
 
-    // Bind listener BEFORE spawning to fail fast on bind errors
-    let listener = tokio::net::TcpListener::bind(health_addr)
-        .await
-        .map_err(|e| {
-            error!(error = %e, addr = %health_addr, "Failed to bind health server");
-            format!("Failed to bind health server to {health_addr}: {e}")
-        })?;
+    // Bind listener BEFORE spawning to fail fast on bind errors. TLS only
+    // (ADR-0041): the kubelet probes it with `scheme: HTTPS`, Prometheus
+    // scrapes it verifying this service's name.
+    let listener = common::tls::TlsListener::bind(
+        health_addr,
+        identity
+            .server_config(common::tls::ALPN_HTTP)
+            .map_err(|e| MhError::Config(format!("internal TLS: {e}")))?,
+        Some(Arc::clone(&on_tls_event)),
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, addr = %health_addr, "Failed to bind health server");
+        format!("Failed to bind health server to {health_addr}: {e}")
+    })?;
     info!(addr = %health_addr, "Health server bound successfully");
 
     // Spawn health server task
@@ -573,19 +596,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // span (see `grpc::span_layer` module docs — without it, the extracted
     // context is silently dropped and every inbound call becomes a fresh
     // root trace, verified empirically).
-    // ADR-0041: the gRPC listener serves TLS with this service's class
-    // certificate, re-read from its mounted files on renewal. There is no
-    // plaintext listener; missing or unusable certificate files stop startup.
-    let identity = common::tls::ServerIdentity::load(
-        &config.internal_tls_cert_path,
-        &config.internal_tls_key_path,
-        config.internal_tls_reload_interval,
-        Some(Arc::clone(&on_tls_event)),
-    )
-    .map_err(|e| {
-        error!(error = %e, "Failed to load the internal TLS certificate");
-        MhError::Config(format!("internal TLS certificate: {e}"))
-    })?;
     let grpc_listener = common::tls::TlsListener::bind(
         grpc_addr,
         identity

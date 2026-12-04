@@ -130,6 +130,12 @@ scrape_configs:
   # Scrape Meeting Controller pods (metrics on health port)
   - job_name: 'mc-service'
     scrape_interval: 5s
+    # ADR-0041: MC serves /metrics over TLS. The target is a pod IP, so the
+    # certificate is verified for the service it must be, not for the address.
+    scheme: https
+    tls_config:
+      ca_file: /etc/internal-ca/ca-bundle.pem
+      server_name: mc-service.dark-tower.svc.cluster.local
     kubernetes_sd_configs:
       - role: pod
         namespaces:
@@ -146,6 +152,12 @@ scrape_configs:
   # Scrape Media Handler pods (metrics on health port)
   - job_name: 'mh-service'
     scrape_interval: 5s
+    # ADR-0041: MH serves /metrics over TLS. The target is a pod IP, so the
+    # certificate is verified for the service it must be, not for the address.
+    scheme: https
+    tls_config:
+      ca_file: /etc/internal-ca/ca-bundle.pem
+      server_name: mh-service.dark-tower.svc.cluster.local
     kubernetes_sd_configs:
       - role: pod
         namespaces:

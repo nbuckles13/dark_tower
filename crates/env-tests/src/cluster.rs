@@ -283,7 +283,7 @@ fn forwarded_addresses() -> (std::net::SocketAddr, std::net::SocketAddr) {
             (host.as_str(), port)
                 .to_socket_addrs()
                 .ok()
-                .and_then(|mut addrs| addrs.next())
+                .and_then(prefer_ipv4)
                 .unwrap_or_else(|| {
                     panic!("PRECONDITION: {what} address {host}:{port} does not resolve")
                 })
@@ -295,6 +295,18 @@ fn forwarded_addresses() -> (std::net::SocketAddr, std::net::SocketAddr) {
     })
 }
 
+/// One address to pin a forwarded service to. `localhost` resolves to `::1`
+/// and `127.0.0.1`, in an order the host decides, while port-forwards and kind
+/// host ports commonly listen on IPv4 only — so IPv4 wins when there is one.
+fn prefer_ipv4(addrs: impl Iterator<Item = std::net::SocketAddr>) -> Option<std::net::SocketAddr> {
+    let addrs: Vec<_> = addrs.collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+}
+
 fn resolve_forwarded(
     what: &str,
     host: &str,
@@ -304,7 +316,7 @@ fn resolve_forwarded(
     (host, port)
         .to_socket_addrs()
         .ok()
-        .and_then(|mut addrs| addrs.next())
+        .and_then(prefer_ipv4)
         .ok_or_else(|| ClusterError::HealthCheckFailed {
             message: format!("{what} address {host}:{port} does not resolve"),
         })
