@@ -187,6 +187,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.ac_internal_url.clone(),
         config.gc_client_id.clone(),
         config.gc_client_secret.clone(),
+        common::jwt::SCOPE_CALL_MC,
         Arc::clone(&trust),
     )
     .map_err(|e| format!("Token manager config error: {}", e))?
@@ -194,14 +195,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         observability::metrics::record_token_refresh_metrics(&event);
     }));
 
-    info!("Starting token manager...");
-    let (token_task_handle, token_rx): (JoinHandle<()>, _) =
+    // One token per recipient (ADR-0041 §3): the token GC presents to an MC
+    // carries only MC's scope, and the one it presents to AC only AC's, so
+    // neither is worth anything to the other if replayed.
+    info!("Starting token managers...");
+    let ac_token_config = token_config
+        .clone()
+        .with_scope(common::jwt::SCOPE_CALL_AC_MEETING_TOKEN)
+        .map_err(|e| format!("Token manager config error: {}", e))?;
+    let (mc_token_task_handle, mc_token_rx): (JoinHandle<()>, _) =
         tokio::time::timeout(Duration::from_secs(30), spawn_token_manager(token_config))
             .await
-            .map_err(|_| "Token manager startup timed out after 30 seconds")?
-            .map_err(|e| format!("Token manager failed to start: {}", e))?;
+            .map_err(|_| "Token manager (MC token) startup timed out after 30 seconds")?
+            .map_err(|e| format!("Token manager (MC token) failed to start: {}", e))?;
+    let (ac_token_task_handle, ac_token_rx): (JoinHandle<()>, _) = tokio::time::timeout(
+        Duration::from_secs(30),
+        spawn_token_manager(ac_token_config),
+    )
+    .await
+    .map_err(|_| "Token manager (AC token) startup timed out after 30 seconds")?
+    .map_err(|e| format!("Token manager (AC token) failed to start: {}", e))?;
 
-    info!("Token manager started successfully");
+    info!("Token managers started successfully");
 
     // Create MC client for GC->MC communication
     // MC endpoints are registered pod IPs: each must prove to be an MC before GC
@@ -210,7 +225,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.mc_grpc_tls_name.clone(),
     ))?;
     let mc_client: Arc<dyn services::McClientTrait> =
-        Arc::new(services::McClient::new(token_rx.clone(), mc_connector));
+        Arc::new(services::McClient::new(mc_token_rx, mc_connector));
 
     // Build telemetry proxy state (per-user rate limiter + collector forwarder)
     // before `config` is moved into AppState.
@@ -235,7 +250,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pool: db_pool.clone(),
         config,
         mc_client,
-        token_receiver: token_rx,
+        token_receiver: ac_token_rx,
         telemetry,
         ac_http,
     });
@@ -424,7 +439,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     cancel_token.cancel();
 
     // Abort token manager task (it doesn't use CancellationToken)
-    token_task_handle.abort();
+    mc_token_task_handle.abort();
+    ac_token_task_handle.abort();
 
     // Wait for background tasks to finish
     info!("Waiting for background tasks to complete...");

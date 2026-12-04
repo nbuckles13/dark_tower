@@ -124,8 +124,12 @@ Service tokens and scopes stay as ADR-0003 defines them. Two things change.
   recipient's scope**, using the token endpoint's existing `scope` parameter. A token received
   by MC is then useless at any other service class.
 - No new claim; each service's token manager holds one token per peer.
-- AC enforces it rather than trusting callers: a service token carries at most one
-  `service.write.*` scope. A request that omits `scope` or names several is refused.
+- AC enforces it rather than trusting callers: a token that carries a `service.write.*`
+  scope carries no other scope. A request that would produce such a bundle — one that omits
+  `scope` when the client holds several, or names several — is refused (400), after the
+  credential is verified. "No other scope" rather than "no other `service.write.*`" because
+  AC is a recipient too: GC's `internal:meeting-token` scope must not ride on the token GC
+  hands to an MC.
 
 What stays true: a token is a bearer credential. A compromised service that receives one can
 replay it to other instances of its own class until it expires.
@@ -294,7 +298,7 @@ listener's probes and Prometheus scrape config, manifests, tests, runbooks and T
 | 4 | GC listeners (HTTP 8080, gRPC 50051) on TLS: MC/MH → GC gRPC clients; GC probes and scrape; GC TLS metrics, alerts, dashboard and runbook; Vite proxy, Playwright harness, env-tests, `deploy.sh` and `layer7.sh` verify the GC service | ✅ Done | GC → MC stays plaintext until row 5. Also here: `INTERNAL_TLS_RELOAD_INTERVAL_SECONDS` is a required config key in all four services (it was a constant) |
 | 5 | MC and MH gRPC listeners (50052, 50053) on TLS: GC → MC, MC → MH and MH → MC dials verify the expected service class at a pod IP (`MC_GRPC_TLS_NAME`, `MH_GRPC_TLS_NAME`); registered gRPC endpoints are `https` only; GC's internal MH endpoint allowlists (`GC_MH_GRPC_ALLOWED_*`) deleted and ADR-0039 §7 amended; MC and MH TLS metrics, alerts, dashboards and runbooks; S6 and RegisterMC TODO entries updated | ✅ Done | S6: encryption and class authentication closed; instance identity stays deferred. The env-tests reach MH gRPC with their own verifying connector (`cluster::connect_internal_grpc`) |
 | 6 | MC and MH health/metrics listeners (8081, 8083) on TLS with the class certificate; kubelet probes `scheme: HTTPS`; Prometheus scrapes verify the service name at the pod IP; MC and MH runbook commands are the working TLS form | ✅ Done | No env-test or browser test reads these ports directly (they go through Prometheus), so no client code changed. With this row every TCP listener of the four services is TLS |
-| 7 | One token per recipient (§3) in GC, MC, MH; AC refuses a service token with more than one `service.write.*` scope | ❌ Pending | |
+| 7 | One token per recipient (§3): GC, MC and MH each run one token manager per service they call, requesting that recipient's scope alone; AC refuses to issue a `service.write.*` scope together with any other | ✅ Done | Caller-side scope names live once in `common::jwt` (`SCOPE_CALL_*`); each recipient's required scope is pinned to them by a test |
 | 8 | Service account authentication (§3): per-service ServiceAccounts; AC assertion path, TokenReview RBAC and API-server egress; client record subject; projected token mounts; GC/MC/MH token managers; delete their client secrets and seeded hashes; `iterate.sh` host-run uses `kubectl create token` | ❌ Pending | after row 3 |
 | 9 | Postgres: server TLS and key permissions; clients on `verify-full`; db-migrate image with a TLS backend; reload sidecar | ❌ Pending | |
 | 10 | Redis | ❌ Pending | |

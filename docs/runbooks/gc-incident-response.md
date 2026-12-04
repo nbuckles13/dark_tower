@@ -984,9 +984,11 @@ kubectl get pods -n dark-tower -l app=ac-service
 ac $AC/ready
 
 # 4. Test token endpoint directly from GC pod
-kubectl exec -it deployment/gc-service -n dark-tower -- curl -X POST $AC_TOKEN_URL \
+# (one recipient per token, ADR-0041: GC holds one for MCs and one for AC —
+#  repeat with "scope":"internal:meeting-token")
+kubectl exec -it deployment/gc-service -n dark-tower -- curl --cacert /etc/internal-ca/ca-bundle.pem -X POST $AC_TOKEN_URL \
   -u "${GC_CLIENT_ID}:${GC_CLIENT_SECRET}" \
-  -d "grant_type=client_credentials"
+  -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials","scope":"service.write.mc"}'
 
 # 5. Check AC logs for rejection reasons
 kubectl logs deployment/ac-service -n dark-tower --tail=100 | grep -i "rejected\|invalid\|failed"

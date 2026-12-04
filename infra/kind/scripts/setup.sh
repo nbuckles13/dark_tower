@@ -524,7 +524,7 @@ print_access_info() {
     echo "  curl --cacert /tmp/dt-ca.pem --connect-to ${AC_TLS_NAME}:${p_ac}:localhost:${p_ac} \\"
     echo "    -X POST https://${AC_TLS_NAME}:${p_ac}/api/v1/auth/service/token \\"
     echo "    -H 'Content-Type: application/json' \\"
-    echo "    -d '{\"grant_type\":\"client_credentials\",\"client_id\":\"global-controller\",\"client_secret\":\"global-controller-secret-dev-001\"}'"
+    echo "    -d '{\"grant_type\":\"client_credentials\",\"client_id\":\"global-controller\",\"client_secret\":\"global-controller-secret-dev-001\",\"scope\":\"service.write.mc\"}'"
     echo ""
     echo "Local Development (Telepresence):"
     echo ""

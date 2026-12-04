@@ -158,7 +158,8 @@ pub enum HandshakeFailure {
     PeerAlert,
     /// No common protocol version, cipher suite or ALPN protocol.
     NoCommonParameters,
-    /// The handshake did not complete in time.
+    /// The handshake did not complete in time — or, on the client side, the
+    /// caller gave up on the dial while it was in progress.
     Timeout,
     /// The connection failed or closed mid-handshake.
     Io,

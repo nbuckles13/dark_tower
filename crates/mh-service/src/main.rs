@@ -383,6 +383,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.ac_endpoint.clone(),
         config.client_id.clone(),
         config.client_secret.clone(),
+        common::jwt::SCOPE_CALL_MC,
         Arc::clone(&trust),
     )
     .map_err(|e| {
@@ -393,22 +394,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mh_service::observability::metrics::record_token_refresh_metrics(&event);
     }));
 
-    let (token_task_handle, token_rx) =
-        tokio::time::timeout(TOKEN_ACQUISITION_TIMEOUT, spawn_token_manager(token_config))
-            .await
-            .map_err(|_| {
-                error!(
-                    timeout_secs = TOKEN_ACQUISITION_TIMEOUT.as_secs(),
-                    "Token acquisition timed out - AC may be unreachable"
-                );
-                MhError::TokenAcquisitionTimeout
-            })?
-            .map_err(|e| {
-                error!(error = %e, "Failed to acquire initial token from AC");
-                MhError::TokenAcquisition(format!("Initial token acquisition failed: {e}"))
-            })?;
+    // One token per recipient (ADR-0041 §3): each carries only the scope of
+    // the service it is presented to, so a token one peer receives is worth
+    // nothing at the other.
+    let gc_token_config = token_config
+        .clone()
+        .with_scope(common::jwt::SCOPE_CALL_GC)
+        .map_err(|e| MhError::TokenAcquisition(format!("TokenManager config error: {e}")))?;
+    let (mc_token_task_handle, mc_token_rx) = acquire_initial_token(token_config).await?;
+    let (gc_token_task_handle, gc_token_rx) = acquire_initial_token(gc_token_config).await?;
 
-    info!("TokenManager spawned successfully, initial token acquired");
+    info!("TokenManagers spawned successfully, initial tokens acquired");
 
     // Initialize the AC JWKS client — for MhAuthLayer's SERVICE tokens only.
     // Client admission never touches it: a `media_dial` token is verified
@@ -484,7 +480,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mh_service::grpc::heartbeat_sender::HeartbeatSender::new(
             Arc::new(
                 mh_service::grpc::heartbeat_sender::TonicHeartbeatTransport::new(
-                    token_rx.clone(),
+                    mc_token_rx.clone(),
                     config.policy_limits.max_registered_meetings,
                     mc_connector.clone(),
                 ),
@@ -503,7 +499,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Session manager actor spawned");
 
     // Create MC notification client for MH→MC participant notifications (R-16/R-17)
-    let mc_client = Arc::new(McClient::new(token_rx.clone(), mc_connector));
+    let mc_client = Arc::new(McClient::new(mc_token_rx, mc_connector));
     info!("MC notification client created");
 
     // Start health HTTP server (MUST succeed - fail startup if it doesn't)
@@ -725,7 +721,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| MhError::Config(format!("GC connector: {e}")))?;
     let gc_client = GcClient::new(
         config.gc_grpc_url.clone(),
-        token_rx.clone(),
+        gc_token_rx,
         config.clone(),
         routing_table_for_gc,
         gc_connector,
@@ -773,7 +769,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Abort TokenManager background task
     info!("Stopping TokenManager...");
-    token_task_handle.abort();
+    mc_token_task_handle.abort();
+    gc_token_task_handle.abort();
 
     info!("Media Handler shutdown complete");
     Ok(())
@@ -824,4 +821,31 @@ async fn shutdown_signal() {
         () = ctrl_c => {}
         () = terminate => {}
     }
+}
+
+/// Spawn one token manager and wait (bounded) for its first token.
+async fn acquire_initial_token(
+    token_config: TokenManagerConfig,
+) -> Result<
+    (
+        tokio::task::JoinHandle<()>,
+        common::token_manager::TokenReceiver,
+    ),
+    MhError,
+> {
+    let scope = token_config.scope.clone().unwrap_or_default();
+    tokio::time::timeout(TOKEN_ACQUISITION_TIMEOUT, spawn_token_manager(token_config))
+        .await
+        .map_err(|_| {
+            error!(
+                timeout_secs = TOKEN_ACQUISITION_TIMEOUT.as_secs(),
+                scope = %scope,
+                "Token acquisition timed out - AC may be unreachable"
+            );
+            MhError::TokenAcquisitionTimeout
+        })?
+        .map_err(|e| {
+            error!(error = %e, scope = %scope, "Failed to acquire initial token from AC");
+            MhError::TokenAcquisition(format!("Initial token acquisition failed ({scope}): {e}"))
+        })
 }

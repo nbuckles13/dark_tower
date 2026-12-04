@@ -965,9 +965,11 @@ kubectl get configmap -n dark-tower -o yaml \
 kubectl logs deployment/gc-service -n dark-tower --tail=100 | grep -i "token"
 
 # Test token endpoint directly
-kubectl exec -it <gc-pod> -n dark-tower -- curl -X POST $AC_TOKEN_URL \
+# (one recipient per token, ADR-0041: GC holds one for MCs and one for AC —
+#  repeat with "scope":"internal:meeting-token")
+kubectl exec -it <gc-pod> -n dark-tower -- curl --cacert /etc/internal-ca/ca-bundle.pem -X POST $AC_TOKEN_URL \
   -u "${GC_CLIENT_ID}:${GC_CLIENT_SECRET}" \
-  -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials"}'
+  -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials","scope":"service.write.mc"}'
 
 # Check AC service logs for rejection reasons
 kubectl logs deployment/ac-service -n dark-tower --tail=100 | grep -i "rejected\|invalid"
@@ -1148,10 +1150,11 @@ kubectl port-forward -n dark-tower deployment/gc-service 8080:8080 &
 
 # Get a service token from AC. No test client is seeded: create one through AC's admin API
 # first (docs/runbooks/ac-service-deployment.md, "Bootstrap admin client") and export its
-# CLIENT_ID / CLIENT_SECRET.
+# CLIENT_ID / CLIENT_SECRET. Name ONE of its scopes (ADR-0041: one recipient per
+# token; a meeting-controller or media-handler client holds service.write.gc).
 TOKEN=$(ac -X POST $AC/api/v1/auth/service/token \
   -u "$CLIENT_ID:$CLIENT_SECRET" \
-  -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials"}' | jq -r '.accessToken')
+  -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials","scope":"service.write.gc"}' | jq -r '.accessToken')
 
 # Test authenticated endpoint
 gc -i $GC/api/v1/me \

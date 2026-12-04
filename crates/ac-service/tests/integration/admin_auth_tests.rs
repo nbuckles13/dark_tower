@@ -998,7 +998,7 @@ mod admin_clients {
         assert!(!row_text.contains(&hash), "audit row carries the hash");
 
         assert_eq!(
-            service_token(&f, &c.client_id, &new_secret, None)
+            service_token(&f, &c.client_id, &new_secret, Some("service.write.mc"))
                 .await?
                 .status(),
             StatusCode::OK
@@ -1145,6 +1145,44 @@ mod admin_clients {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    /// ADR-0041 §3: one token per recipient. A client holding several scopes is
+    /// issued each on its own; omitting `scope` (which would bundle them) or
+    /// naming a `service.write.*` scope with any other is refused, and the
+    /// refusal comes only AFTER the secret is verified.
+    async fn service_token_carries_one_recipient_scope(pool: PgPool) -> Result<(), anyhow::Error> {
+        let f = fixture(pool).await?;
+        let gc = create_client(&f, "global-controller").await?;
+        let mc = create_client(&f, "meeting-controller").await?;
+
+        for (c, scope) in [
+            (&gc, "service.write.mc"),
+            (&gc, "internal:meeting-token"),
+            (&mc, "service.write.gc"),
+            (&mc, "service.write.mh"),
+        ] {
+            let resp = service_token(&f, &c.client_id, &c.secret, Some(scope)).await?;
+            assert_eq!(resp.status(), StatusCode::OK, "{scope}");
+            assert_eq!(resp.json::<Value>().await?["scope"], scope);
+        }
+        for (c, scope) in [
+            (&gc, None),
+            (&mc, None),
+            (&mc, Some("service.write.gc service.write.mh")),
+            (&gc, Some("service.write.mc internal:meeting-token")),
+        ] {
+            let resp = service_token(&f, &c.client_id, &c.secret, scope).await?;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{scope:?}");
+            let body: Value = resp.json().await?;
+            assert_eq!(body["error"]["code"], "INVALID_REQUEST", "{body}");
+            assert!(body.get("accessToken").is_none());
+        }
+        // A wrong secret is still the credential failure, whatever the scope.
+        let resp = service_token(&f, &mc.client_id, "wrong-secret", None).await?;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn put_scope_count_boundary(pool: PgPool) -> Result<(), anyhow::Error> {
         use ac_service::services::registration_service::MAX_SCOPES_PER_CLIENT;
 
@@ -1256,7 +1294,7 @@ mod admin_clients {
                 .map(str::to_string)
         };
 
-        let token = service_token(&f, &c.client_id, &c.secret, None).await?;
+        let token = service_token(&f, &c.client_id, &c.secret, Some("service.write.mc")).await?;
         assert_eq!(token.status(), StatusCode::OK);
         assert_eq!(cache_control(&token).as_deref(), Some("no-store"));
 
@@ -1424,7 +1462,7 @@ mod admin_clients {
         let body: Value = resp.json().await?;
         assert_eq!(body["error"]["code"], "INSUFFICIENT_SCOPE");
         // An ephemeral client's own token cannot sweep either.
-        let own: Value = service_token(&f, &c.client_id, &c.secret, None)
+        let own: Value = service_token(&f, &c.client_id, &c.secret, Some("service.write.gc"))
             .await?
             .json()
             .await?;
@@ -1469,7 +1507,13 @@ mod admin_clients {
             .await?;
         assert_eq!(resp.status(), StatusCode::OK);
         // Before the sweep an ephemeral client is an ordinary working client.
-        let issued = service_token(&f, &first.client_id, &first.secret, None).await?;
+        let issued = service_token(
+            &f,
+            &first.client_id,
+            &first.secret,
+            Some("service.write.gc"),
+        )
+        .await?;
         assert_eq!(issued.status(), StatusCode::OK);
 
         let before = total_events(f.server.pool()).await?;
@@ -1503,7 +1547,13 @@ mod admin_clients {
         let detail = get_detail(&f, &service.id).await?;
         assert_eq!(detail["is_active"], true);
         assert_eq!(detail["ephemeral"], false);
-        let issued = service_token(&f, &service.client_id, &service.secret, None).await?;
+        let issued = service_token(
+            &f,
+            &service.client_id,
+            &service.secret,
+            Some("service.write.gc"),
+        )
+        .await?;
         assert_eq!(issued.status(), StatusCode::OK);
         // The one revoked beforehand has its single DELETE audit row only.
         let rows: i64 = sqlx::query_scalar(

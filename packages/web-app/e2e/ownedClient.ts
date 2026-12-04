@@ -100,7 +100,9 @@ function stringField(doc: unknown, key: string, what: string): string {
 
 /**
  * A client-credentials token from AC (`POST /api/v1/auth/service/token`, no
- * scope asked, so AC issues every registered one). Returns the access token —
+ * scope asked, so AC issues every registered one — which it refuses for a
+ * client registered with a `service.write.*` scope AND any other: ADR-0041,
+ * one recipient per token. Clients here hold at most one). Returns the access token —
  * a bearer credential: never print it. Throws `{ status, body }`-shaped text on
  * a refusal, with both secrets removed from the body.
  */

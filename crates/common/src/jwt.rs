@@ -346,6 +346,24 @@ pub enum MeetingRole {
 /// validators compare against the same value (anti-token-confusion).
 pub const MEETING_TOKEN_TYPE: &str = "meeting";
 
+/// The scope a service token must carry to call the Global Controller.
+///
+/// One per recipient (ADR-0003, ADR-0041 §3): a caller holds a separate token
+/// for each service it calls, carrying only that recipient's scope. These are
+/// what CALLERS request; each recipient's own `REQUIRED_SCOPE` is pinned to
+/// the matching constant by a test.
+pub const SCOPE_CALL_GC: &str = "service.write.gc";
+/// The scope a service token must carry to call a Meeting Controller.
+pub const SCOPE_CALL_MC: &str = "service.write.mc";
+/// The scope a service token must carry to call a Media Handler.
+pub const SCOPE_CALL_MH: &str = "service.write.mh";
+/// The scope a service token must carry to ask the Auth Controller for
+/// meeting and guest tokens.
+pub const SCOPE_CALL_AC_MEETING_TOKEN: &str = "internal:meeting-token";
+/// The prefix of the scopes that authorize a call to a service class. A
+/// service token that carries one carries no other scope (ADR-0041 §3).
+pub const RECIPIENT_SCOPE_PREFIX: &str = "service.write.";
+
 /// `token_type` of an AC-issued guest token ([`GuestTokenClaims`]).
 pub const GUEST_TOKEN_TYPE: &str = "guest";
 

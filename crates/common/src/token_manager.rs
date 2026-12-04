@@ -179,6 +179,12 @@ pub struct TokenManagerConfig {
     /// OAuth client secret (as `SecretString`).
     pub client_secret: SecretString,
 
+    /// The scope requested for the token: the ONE recipient this token is for
+    /// (ADR-0041 §3 — one token per recipient; e.g. [`crate::jwt::SCOPE_CALL_MC`]).
+    /// `None` only from the test-only constructors: the request then names no
+    /// scope and AC decides.
+    pub scope: Option<String>,
+
     /// Refresh token this many seconds before expiration.
     pub refresh_threshold: Duration,
 
@@ -202,6 +208,7 @@ impl std::fmt::Debug for TokenManagerConfig {
             .field("ac_endpoint", &self.ac_endpoint)
             .field("client_id", &self.client_id)
             .field("client_secret", &"[REDACTED]")
+            .field("scope", &self.scope)
             .field("refresh_threshold", &self.refresh_threshold)
             .field("http_timeout", &self.http_timeout)
             .field(
@@ -210,6 +217,17 @@ impl std::fmt::Debug for TokenManagerConfig {
             )
             .field("trust", &self.trust)
             .finish()
+    }
+}
+
+/// One recipient per token (ADR-0041 §3): exactly one scope.
+fn single_scope(scope: &str) -> Result<String, TokenError> {
+    let mut scopes = scope.split_whitespace();
+    match (scopes.next(), scopes.next()) {
+        (Some(one), None) => Ok(one.to_owned()),
+        _ => Err(TokenError::Configuration(format!(
+            "a service token is requested for exactly one scope, got {scope:?}"
+        ))),
     }
 }
 
@@ -236,6 +254,7 @@ impl TokenManagerConfig {
             ac_endpoint,
             client_id,
             client_secret,
+            scope: None,
             refresh_threshold: DEFAULT_REFRESH_THRESHOLD,
             http_timeout: DEFAULT_HTTP_TIMEOUT,
             on_refresh: None,
@@ -249,19 +268,23 @@ impl TokenManagerConfig {
     ///
     /// # Errors
     ///
-    /// Returns `TokenError::Configuration` if the URL doesn't use HTTPS.
+    /// Returns `TokenError::Configuration` if the URL doesn't use HTTPS, or if
+    /// `scope` is not exactly one scope.
     pub fn new_secure(
         ac_endpoint: String,
         client_id: String,
         client_secret: SecretString,
+        scope: &str,
         trust: std::sync::Arc<crate::tls::TrustBundle>,
     ) -> Result<Self, TokenError> {
+        let scope = single_scope(scope)?;
         crate::tls::require_https("the AC endpoint", &ac_endpoint)
             .map_err(TokenError::Configuration)?;
         Ok(Self {
             ac_endpoint,
             client_id,
             client_secret,
+            scope: Some(scope),
             refresh_threshold: DEFAULT_REFRESH_THRESHOLD,
             http_timeout: DEFAULT_HTTP_TIMEOUT,
             on_refresh: None,
@@ -315,6 +338,17 @@ impl TokenManagerConfig {
                 "Invalid AC endpoint URL scheme (expected http:// or https://): {ac_endpoint}"
             )))
         }
+    }
+
+    /// The same configuration for another recipient's token: a service that
+    /// calls two services runs one manager per recipient (ADR-0041 §3).
+    ///
+    /// # Errors
+    ///
+    /// Returns `TokenError::Configuration` if `scope` is not exactly one scope.
+    pub fn with_scope(mut self, scope: &str) -> Result<Self, TokenError> {
+        self.scope = Some(single_scope(scope)?);
+        Ok(self)
     }
 
     /// Set the refresh threshold.
@@ -677,11 +711,14 @@ async fn acquire_token(
 
     // Build JSON body for client credentials grant
     // AC expects JSON (application/json), not form-urlencoded
-    let json_body = serde_json::json!({
+    let mut json_body = serde_json::json!({
         "grant_type": "client_credentials",
         "client_id": config.client_id,
         "client_secret": config.client_secret.expose_secret(),
     });
+    if let (Some(scope), Some(body)) = (&config.scope, json_body.as_object_mut()) {
+        body.insert("scope".to_owned(), serde_json::Value::String(scope.clone()));
+    }
 
     let response = http_client
         .post(&url)
@@ -1032,6 +1069,49 @@ mod tests {
         handle.abort();
     }
 
+    /// The request names the one scope the manager was configured for, and a
+    /// test-only config without one sends no `scope` at all.
+    #[tokio::test]
+    async fn the_token_request_names_the_configured_scope() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/auth/service/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "accessToken": "scoped-token",
+                "tokenType": "Bearer",
+                "expiresIn": 3600
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let (handle, _rx) = spawn_token_manager(
+            test_config(&mock_server.uri())
+                .with_scope(crate::jwt::SCOPE_CALL_MH)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        handle.abort();
+        let (handle, _rx) = spawn_token_manager(test_config(&mock_server.uri()))
+            .await
+            .unwrap();
+        handle.abort();
+
+        let bodies: Vec<serde_json::Value> = mock_server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(
+            bodies[0].get("scope").and_then(|v| v.as_str()),
+            Some(crate::jwt::SCOPE_CALL_MH)
+        );
+        assert!(bodies[1].get("scope").is_none());
+    }
+
     #[tokio::test]
     async fn test_token_refresh_after_expiry() {
         let mock_server = MockServer::start().await;
@@ -1193,15 +1273,41 @@ mod tests {
             "https://ac.example.com".to_string(),
             "client".to_string(),
             SecretString::from("secret"),
+            crate::jwt::SCOPE_CALL_MC,
             std::sync::Arc::clone(&trust),
         );
-        assert!(result.unwrap().trust.is_some());
+        let config = result.unwrap();
+        assert!(config.trust.is_some());
+        assert_eq!(config.scope.as_deref(), Some(crate::jwt::SCOPE_CALL_MC));
+
+        // One recipient per token: no scope, or several, is a configuration error.
+        for bad in ["", "  ", "service.write.mc service.write.gc"] {
+            let result = TokenManagerConfig::new_secure(
+                "https://ac.example.com".to_string(),
+                "client".to_string(),
+                SecretString::from("secret"),
+                bad,
+                std::sync::Arc::clone(&trust),
+            );
+            assert!(
+                matches!(result, Err(TokenError::Configuration(_))),
+                "scope {bad:?} must be refused"
+            );
+            assert!(
+                matches!(
+                    config.clone().with_scope(bad),
+                    Err(TokenError::Configuration(_))
+                ),
+                "with_scope({bad:?}) must be refused"
+            );
+        }
 
         // HTTP should fail
         let result = TokenManagerConfig::new_secure(
             "http://ac.example.com".to_string(),
             "client".to_string(),
             SecretString::from("secret"),
+            crate::jwt::SCOPE_CALL_MC,
             trust,
         );
         assert!(result.is_err());
