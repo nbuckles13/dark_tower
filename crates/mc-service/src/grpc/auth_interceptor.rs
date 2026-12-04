@@ -283,6 +283,13 @@ where
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    /// What callers request (`common::jwt::SCOPE_CALL_MC`) is what this service
+    /// requires: the two are written once each and must not drift (ADR-0041 §3).
+    #[test]
+    fn required_scope_is_the_scope_callers_request() {
+        assert_eq!(super::REQUIRED_SCOPE, common::jwt::SCOPE_CALL_MC);
+    }
+
     use super::*;
 
     // ========================================================================

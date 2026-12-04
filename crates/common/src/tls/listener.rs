@@ -233,12 +233,19 @@ impl axum::serve::Listener for TlsListener {
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        match self.connections.recv().await {
-            Some(connection) => connection,
-            // The accept loop only ends when this listener is dropped, so this
-            // is unreachable in practice; never return a made-up connection.
-            None => std::future::pending().await,
+        if let Some(connection) = self.connections.recv().await {
+            return connection;
         }
+        // The accept loop only ends when this listener is dropped, so this
+        // should be unreachable. If it is reached the port accepts nothing
+        // from here on: say so loudly (probes then fail with a cause on
+        // record), and never return a made-up connection.
+        tracing::error!(
+            target: "common.tls",
+            addr = %self.local_addr,
+            "TLS accept loop ended; this listener accepts no further connections"
+        );
+        std::future::pending().await
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {

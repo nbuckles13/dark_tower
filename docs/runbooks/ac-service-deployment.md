@@ -13,6 +13,14 @@ This runbook covers deployment, rollback, and troubleshooting procedures for the
 
 **Critical Service**: AC downtime impacts all service-to-service authentication. Follow pre-deployment checklist carefully.
 
+> **Calling AC** (ADR-0041): AC serves TLS only, on port 8082 — the API, health, readiness and metrics alike. The `ac …` / `$AC` commands in this runbook use this helper against a port-forward on local 8082 (to `svc/ac-service`, or to one pod where a step says so), verifying AC's certificate for the AC service. Define it once per shell:
+>
+> ```bash
+> kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\.pem}' > /tmp/dt-ca.pem
+> AC=https://ac-service.dark-tower.svc.cluster.local:8082
+> ac() { curl -sS --cacert /tmp/dt-ca.pem --connect-to ac-service.dark-tower.svc.cluster.local:8082:localhost:8082 "$@"; }
+> ```
+
 ---
 
 ## Manifest Structure
@@ -292,7 +300,7 @@ Minimum required smoke tests:
 kubectl port-forward -n dark-tower ac-service-0 8082:8082 &
 
 # Fetch metrics
-curl http://localhost:8082/metrics
+ac $AC/metrics
 
 # Kill port-forward
 kill %1
@@ -326,7 +334,7 @@ kubectl get endpoints ac-service -n dark-tower
 
 # Verify traffic reaching pods (requires metrics)
 kubectl port-forward -n dark-tower ac-service-0 8082:8082 &
-curl http://localhost:8082/metrics | grep ac_http_requests_total
+ac $AC/metrics | grep ac_http_requests_total
 kill %1
 ```
 
@@ -657,7 +665,7 @@ ADMIN_JSON=$(kubectl -n dark-tower get secret ac-bootstrap-admin -o json)
 ADMIN_ID=$(jq -r '.data.AC_BOOTSTRAP_ADMIN_CLIENT_ID | @base64d' <<<"$ADMIN_JSON")
 ADMIN_SECRET=$(jq -r '.data.AC_BOOTSTRAP_ADMIN_CLIENT_SECRET | @base64d' <<<"$ADMIN_JSON")
 unset ADMIN_JSON
-ADMIN_TOKEN=$(curl -sf -X POST http://localhost:8082/api/v1/auth/service/token \
+ADMIN_TOKEN=$(ac -f -X POST $AC/api/v1/auth/service/token \
   -H 'Content-Type: application/json' \
   -d "{\"grant_type\":\"client_credentials\",\"client_id\":\"$ADMIN_ID\",\"client_secret\":\"$ADMIN_SECRET\"}" \
   | jq -r .accessToken)
@@ -1022,7 +1030,7 @@ Run these tests immediately after deployment to verify core functionality.
 kubectl port-forward -n dark-tower ac-service-0 8082:8082 &
 
 # Test health endpoint
-curl -i http://localhost:8082/health
+ac -i $AC/health
 
 # Expected response:
 # HTTP/1.1 200 OK
@@ -1048,7 +1056,7 @@ kill %1
 kubectl port-forward -n dark-tower ac-service-0 8082:8082 &
 
 # Test readiness endpoint
-curl -i http://localhost:8082/ready
+ac -i $AC/ready
 
 # Expected response:
 # HTTP/1.1 200 OK
@@ -1071,7 +1079,7 @@ kill %1
 
 ```bash
 # Check readiness response for specific failure
-curl http://localhost:8082/ready | jq .
+ac $AC/ready | jq .
 
 # Possible failures:
 # - database: "unhealthy" → Database connection issue (see Issue 1)
@@ -1088,7 +1096,7 @@ curl http://localhost:8082/ready | jq .
 kubectl port-forward -n dark-tower ac-service-0 8082:8082 &
 
 # Fetch JWKS
-curl -i http://localhost:8082/.well-known/jwks.json
+ac -i $AC/.well-known/jwks.json
 
 # Expected response:
 # HTTP/1.1 200 OK
@@ -1111,7 +1119,7 @@ kill %1
 **Validate JWKS structure:**
 
 ```bash
-curl http://localhost:8082/.well-known/jwks.json | jq .
+ac $AC/.well-known/jwks.json | jq .
 
 # Verify fields:
 jq '.keys[0].kty' # Should be "OKP"
@@ -1126,7 +1134,7 @@ jq '.keys[0].kid' # Should match pattern: auth-{cluster}-{year}-{seq}
 **Prerequisites:**
 - A service client's credentials. No test client is seeded: create one through the admin
   API with a bootstrap admin token ([Bootstrap admin client](#bootstrap-admin-client)):
-  `curl -sf -X POST http://localhost:8082/api/v1/admin/clients -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' -d '{"service_type":"media-handler"}'`
+  `ac -f -X POST $AC/api/v1/admin/clients -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' -d '{"service_type":"media-handler"}'`
   returns `client_id` and `client_secret` (shown once).
 
 **Test with existing credentials:**
@@ -1135,10 +1143,13 @@ jq '.keys[0].kid' # Should match pattern: auth-{cluster}-{year}-{seq}
 # Port-forward to pod
 kubectl port-forward -n dark-tower ac-service-0 8082:8082 &
 
-# Request service token (replace credentials)
-curl -i -X POST http://localhost:8082/api/v1/auth/service/token \
+# Request service token (replace credentials). One recipient per token
+# (ADR-0041): name exactly ONE of the client's scopes. A client holding several
+# that omits `scope`, or names a service.write.* scope with any other, gets
+# 400 INVALID_REQUEST.
+ac -i -X POST $AC/api/v1/auth/service/token \
   -u "$CLIENT_ID:$CLIENT_SECRET" \
-  -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials"}'
+  -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials","scope":"service.write.gc"}'
 
 # Expected response:
 # HTTP/1.1 200 OK
@@ -1148,7 +1159,7 @@ curl -i -X POST http://localhost:8082/api/v1/auth/service/token \
 #   "accessToken": "eyJhbGc...",
 #   "tokenType": "Bearer",
 #   "expiresIn": 7200,
-#   "scope": "service.write.mh service.read.gc"
+#   "scope": "service.write.gc"
 # }
 
 # Kill port-forward
@@ -1166,9 +1177,9 @@ kill %1
 
 ```bash
 # Extract accessToken from response
-ACCESS_TOKEN=$(curl -s -X POST http://localhost:8082/api/v1/auth/service/token \
+ACCESS_TOKEN=$(ac -X POST $AC/api/v1/auth/service/token \
   -u "$CLIENT_ID:$CLIENT_SECRET" \
-  -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials"}' | jq -r '.accessToken')
+  -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials","scope":"service.write.gc"}' | jq -r '.accessToken')
 
 # Decode JWT header (without verification)
 echo $ACCESS_TOKEN | cut -d. -f1 | base64 -d 2>/dev/null | jq .
@@ -1188,7 +1199,7 @@ echo $ACCESS_TOKEN | cut -d. -f2 | base64 -d 2>/dev/null | jq .
 kubectl port-forward -n dark-tower ac-service-0 8082:8082 &
 
 # Fetch metrics
-curl -s http://localhost:8082/metrics | head -50
+ac $AC/metrics | head -50
 
 # Expected output (Prometheus text format):
 # # HELP ac_http_requests_total Total number of HTTP requests

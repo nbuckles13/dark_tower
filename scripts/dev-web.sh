@@ -476,7 +476,9 @@ DT_INTERNAL_CA_BUNDLE="${DT_INTERNAL_CA_DIR}/ca-bundle.pem"
 if kubectl get configmap internal-ca-bundle -n dark-tower -o 'jsonpath={.data.ca-bundle\.pem}' \
        > "$DT_INTERNAL_CA_BUNDLE" 2>/dev/null && grep -q 'BEGIN CERTIFICATE' "$DT_INTERNAL_CA_BUNDLE"; then
     export DT_INTERNAL_CA_BUNDLE
-    pass "internal CA bundle read from the cluster (${DT_INTERNAL_CA_BUNDLE})"
+    # Names the cluster: the bundle must come from the one the AC/GC addresses
+    # above point at, or every proxied call fails with an unknown CA.
+    pass "internal CA bundle read from the cluster (context $(kubectl config current-context 2>/dev/null || echo '?'); ${DT_INTERNAL_CA_BUNDLE})"
 else
     fail "could not read the internal CA bundle (kubectl get configmap internal-ca-bundle -n dark-tower) — sign-in and every meeting call would fail at the dev proxy. Is the cluster up and deployed? (./infra/kind/scripts/setup.sh)"
 fi

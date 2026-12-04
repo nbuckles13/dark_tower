@@ -89,7 +89,7 @@ Dark Tower is a distributed system with multiple services that need to communica
 
 **Ephemeral clients** (added 2026-11-29). A client the admin API creates may be marked `ephemeral` (`service_credentials.ephemeral`, migration `20261129000002`; default false, fixed at creation): one made for a bounded job — a test run, a deploy-time check — not for a deployed service. `POST /api/v1/admin/clients/revoke-ephemeral` deactivates every active ephemeral client and nothing else. Selection is the flag alone, so cleaning up test clients needs no list of the credentials that must survive: a deployed service's credential was created without the flag, and the bootstrap admin can never carry it (CHECK `auth_admin_never_ephemeral`). The flag grants nothing and changes no token: an ephemeral client is issued the same tokens as any client of its type and scopes.
 
-Scopes are registered per service in AC's `ServiceType::default_scopes()` (`crates/ac-service/src/models/mod.rs`) and seeded in `infra/kind/scripts/deploy.sh` (`seed_test_data`). AC issues all registered scopes in the JWT `scope` claim. The caller cannot request scopes beyond what is registered.
+Scopes are registered per service in AC's `ServiceType::default_scopes()` (`crates/ac-service/src/models/mod.rs`) and seeded in `infra/kind/scripts/deploy.sh` (`seed_test_data`). AC issues all registered scopes in the JWT `scope` claim. The caller cannot request scopes beyond what is registered. **[Amended by ADR-0041 §3, 2026-12-04: one token per recipient. A caller requests each recipient's scope on its own token; AC refuses to issue a `service.write.*` scope together with any other, so "all registered scopes in one token" no longer holds for a client with several.]**
 
 ### Component 3: Token Types
 

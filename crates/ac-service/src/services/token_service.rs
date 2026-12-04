@@ -123,6 +123,28 @@ pub async fn issue_service_token(
         credential.scopes.clone()
     };
 
+    // One token per recipient (ADR-0041 §3). A scope that authorizes a call to
+    // a service class (`service.write.*`) is the token's ONLY scope, so a token
+    // one service receives is worth nothing at any other. Enforced here, not
+    // left to callers: a client holding several such scopes that omits `scope`
+    // (or names several) is refused, never handed the bundle.
+    if scopes.len() > 1
+        && scopes
+            .iter()
+            .any(|s| s.starts_with(common::jwt::RECIPIENT_SCOPE_PREFIX))
+    {
+        tracing::warn!(
+            target: "ac.token",
+            client_id = %client_id,
+            scope_count = scopes.len(),
+            "Service token refused: more than one scope alongside a service.write.* scope"
+        );
+        return Err(AcError::BadRequest(
+            "A service token carries one recipient's scope: request exactly one scope \
+             (service.write.* cannot be combined with any other scope)",
+        ));
+    }
+
     // Load active signing key
     let signing_key = signing_keys::get_active_key(pool)
         .await?

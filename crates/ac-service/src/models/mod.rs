@@ -216,16 +216,16 @@ impl ServiceType {
     pub fn default_scopes(&self) -> Vec<String> {
         match self {
             ServiceType::GlobalController => vec![
-                "service.write.mc".to_string(),
-                "internal:meeting-token".to_string(),
+                common::jwt::SCOPE_CALL_MC.to_string(),
+                common::jwt::SCOPE_CALL_AC_MEETING_TOKEN.to_string(),
             ],
             ServiceType::MeetingController => vec![
-                "service.write.mh".to_string(),
-                "service.write.gc".to_string(),
+                common::jwt::SCOPE_CALL_MH.to_string(),
+                common::jwt::SCOPE_CALL_GC.to_string(),
             ],
             ServiceType::MediaHandler => vec![
-                "service.write.mc".to_string(),
-                "service.write.gc".to_string(),
+                common::jwt::SCOPE_CALL_MC.to_string(),
+                common::jwt::SCOPE_CALL_GC.to_string(),
             ],
         }
     }

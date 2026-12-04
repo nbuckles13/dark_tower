@@ -533,7 +533,9 @@ pub struct OwnedClient {
 
 impl OwnedClient {
     /// A client-credentials request for this client that asks for no particular scope, so
-    /// AC issues every registered one ([`OwnedClient::scope`]).
+    /// AC issues every registered one ([`OwnedClient::scope`]) — which AC refuses when
+    /// that would put a `service.write.*` scope on a token with any other (ADR-0041 §3):
+    /// a client registered with several is asked for one scope at a time.
     pub fn token_request(&self) -> TokenRequest {
         TokenRequest::client_credentials(&self.client_id, &self.client_secret, "")
     }

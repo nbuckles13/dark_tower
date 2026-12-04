@@ -963,7 +963,7 @@ mod tests {
             client_secret: Some(SecretString::from(
                 registration.client_secret.expose_secret().to_string(),
             )),
-            scope: None,
+            scope: Some("service.write.mc".to_string()),
         };
 
         // Test with IPv4 address
@@ -1021,7 +1021,7 @@ mod tests {
             client_secret: Some(SecretString::from(
                 registration.client_secret.expose_secret().to_string(),
             )),
-            scope: Some("service.write.mh service.write.gc".to_string()), // Request allowed scopes (ADR-0003)
+            scope: Some("service.write.mh".to_string()), // one recipient's scope (ADR-0041 §3)
         };
 
         let addr = "127.0.0.1:8080".parse::<SocketAddr>().unwrap();
@@ -1084,7 +1084,7 @@ mod tests {
             client_secret: Some(SecretString::from(
                 registration.client_secret.expose_secret().to_string(),
             )),
-            scope: None,
+            scope: Some("service.write.gc".to_string()),
         };
 
         let addr = "10.0.0.5:8080".parse::<SocketAddr>().unwrap();
@@ -1142,7 +1142,7 @@ mod tests {
             client_secret: Some(SecretString::from(
                 registration.client_secret.expose_secret().to_string(),
             )),
-            scope: None,
+            scope: Some("service.write.mc".to_string()),
         };
 
         let addr = "127.0.0.1:8080".parse::<SocketAddr>().unwrap();

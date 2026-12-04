@@ -639,3 +639,55 @@ async fn test_jku_header_injection_rejected() {
         );
     }
 }
+
+/// ADR-0041 §3: one token per recipient. A client that may call two services
+/// is issued each scope on its own token; the bundle is refused whether it is
+/// asked for by name or by omitting `scope`.
+#[tokio::test]
+async fn test_service_token_carries_one_recipient_scope() {
+    use env_tests::fixtures::auth_client::{AuthClientError, TokenRequest};
+
+    let cluster = cluster().await;
+    let auth_client = AuthClient::new(&cluster.ac_base_url);
+    let both = ["service.write.gc", "service.write.mc"];
+    let client = auth_client
+        .create_owned_client("media-handler", &both)
+        .await;
+
+    for scope in both {
+        let issued = auth_client
+            .issue_token(TokenRequest::client_credentials(
+                &client.client_id,
+                &client.client_secret,
+                scope,
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("AC must issue the single scope {scope}: {e}"));
+        assert_eq!(issued.scope, scope, "the token carries that scope alone");
+    }
+
+    for (what, request) in [
+        ("no scope named", client.token_request()),
+        (
+            "both scopes named",
+            TokenRequest::client_credentials(
+                &client.client_id,
+                &client.client_secret,
+                both.join(" "),
+            ),
+        ),
+    ] {
+        match auth_client.issue_token(request).await {
+            Err(AuthClientError::IssuanceFailed { status, .. }) => {
+                assert_eq!(
+                    status, 400,
+                    "{what}: AC refuses the bundle as a bad request"
+                );
+            }
+            other => panic!(
+                "{what}: AC must refuse a token for two recipients, got {:?}",
+                other.map(|t| t.scope)
+            ),
+        }
+    }
+}

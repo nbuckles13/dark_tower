@@ -420,10 +420,11 @@ kubectl exec -it -n dark-tower deployment/ac-service -- date
 # Compare with actual time - should be within 1 second
 
 # 4. Test token issuance and immediate validation
-# Issue a token
+# Issue a token (SCOPE: exactly one of the client's scopes — ADR-0041, one
+# recipient per token; omitting it is 400 for a client that holds several)
 TOKEN=$(ac -X POST $AC/api/v1/auth/service/token \
   -H "Content-Type: application/json" \
-  -d "{\"client_id\":\"$CLIENT_ID\",\"client_secret\":\"$CLIENT_SECRET\",\"grant_type\":\"client_credentials\"}" \
+  -d "{\"client_id\":\"$CLIENT_ID\",\"client_secret\":\"$CLIENT_SECRET\",\"grant_type\":\"client_credentials\",\"scope\":\"$SCOPE\"}" \
   | jq -r '.accessToken')
 
 # Decode token (use jwt.io or jwt-cli)

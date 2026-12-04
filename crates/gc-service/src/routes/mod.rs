@@ -40,7 +40,9 @@ pub struct AppState {
     /// MC client for GC->MC communication.
     pub mc_client: Arc<dyn McClientTrait>,
 
-    /// Token receiver for dynamically refreshed OAuth tokens from TokenManager.
+    /// GC's service token FOR AC (scope `internal:meeting-token` only), refreshed
+    /// by its own TokenManager. The token GC presents to MCs is a different one
+    /// (ADR-0041 §3: one token per recipient) and lives in `McClient`.
     pub token_receiver: TokenReceiver,
 
     /// Telemetry proxy state (per-user rate limiter + collector forwarder).

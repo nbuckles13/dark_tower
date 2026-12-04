@@ -274,6 +274,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.ac_endpoint.clone(),
         config.client_id.clone(),
         config.client_secret.clone(),
+        common::jwt::SCOPE_CALL_GC,
         Arc::clone(&trust),
     )
     .map_err(|e| {
@@ -284,22 +285,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mc_service::observability::metrics::record_token_refresh_metrics(&event);
     }));
 
-    let (token_task_handle, token_rx) =
-        tokio::time::timeout(TOKEN_ACQUISITION_TIMEOUT, spawn_token_manager(token_config))
-            .await
-            .map_err(|_| {
-                error!(
-                    timeout_secs = TOKEN_ACQUISITION_TIMEOUT.as_secs(),
-                    "Token acquisition timed out - AC may be unreachable"
-                );
-                McError::TokenAcquisitionTimeout
-            })?
-            .map_err(|e| {
-                error!(error = %e, "Failed to acquire initial token from AC");
-                McError::TokenAcquisition(format!("Initial token acquisition failed: {e}"))
-            })?;
+    // One token per recipient (ADR-0041 §3): each carries only the scope of
+    // the service it is presented to, so a token one peer receives is worth
+    // nothing at the other.
+    let mh_token_config = token_config
+        .clone()
+        .with_scope(common::jwt::SCOPE_CALL_MH)
+        .map_err(|e| McError::TokenAcquisition(format!("TokenManager config error: {e}")))?;
+    let (gc_token_task_handle, gc_token_rx) = acquire_initial_token(token_config).await?;
+    let (mh_token_task_handle, mh_token_rx) = acquire_initial_token(mh_token_config).await?;
 
-    info!("TokenManager spawned successfully, initial token acquired");
+    info!("TokenManagers spawned successfully, initial tokens acquired");
 
     // Initialize JWKS client + JWT validator for meeting token validation (ADR-0020)
     // This validates client meeting/guest tokens presented during WebTransport join.
@@ -595,7 +591,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| McError::Config(format!("GC connector: {e}")))?;
     let gc_client = GcClient::new(
         config.gc_grpc_url.clone(),
-        token_rx.clone(),
+        gc_token_rx,
         config.clone(),
         gc_connector,
     )
@@ -643,7 +639,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Create MH registration client for async RegisterMeeting RPCs (R-12)
     let mh_client: Arc<dyn MhRegistrationClient> =
-        Arc::new(MhClient::new(token_rx.clone(), mh_connector));
+        Arc::new(MhClient::new(mh_token_rx, mh_connector));
 
     // Start WebTransport server (R-5: HTTP/3 over QUIC with TLS 1.3 on port 4433)
     let wt_server = WebTransportServer::new(
@@ -766,7 +762,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Abort TokenManager background task (ADR-0010)
     info!("Stopping TokenManager...");
-    token_task_handle.abort();
+    gc_token_task_handle.abort();
+    mh_token_task_handle.abort();
 
     info!("Meeting Controller shutdown complete");
     Ok(())
@@ -938,4 +935,31 @@ async fn shutdown_signal() {
         () = ctrl_c => {}
         () = terminate => {}
     }
+}
+
+/// Spawn one token manager and wait (bounded) for its first token.
+async fn acquire_initial_token(
+    token_config: TokenManagerConfig,
+) -> Result<
+    (
+        tokio::task::JoinHandle<()>,
+        common::token_manager::TokenReceiver,
+    ),
+    McError,
+> {
+    let scope = token_config.scope.clone().unwrap_or_default();
+    tokio::time::timeout(TOKEN_ACQUISITION_TIMEOUT, spawn_token_manager(token_config))
+        .await
+        .map_err(|_| {
+            error!(
+                timeout_secs = TOKEN_ACQUISITION_TIMEOUT.as_secs(),
+                scope = %scope,
+                "Token acquisition timed out - AC may be unreachable"
+            );
+            McError::TokenAcquisitionTimeout
+        })?
+        .map_err(|e| {
+            error!(error = %e, scope = %scope, "Failed to acquire initial token from AC");
+            McError::TokenAcquisition(format!("Initial token acquisition failed ({scope}): {e}"))
+        })
 }

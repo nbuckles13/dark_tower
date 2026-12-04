@@ -110,8 +110,11 @@ impl GrpcTlsConnector {
     }
 }
 
-/// Counts a dial dropped (by the caller's timeout) after TCP connected and
-/// before the handshake finished.
+/// Counts a dial dropped after TCP connected and before the handshake
+/// finished. The usual cause is the caller's connect timeout, so it is counted
+/// as `timeout`; a dial the caller cancelled for another reason (a shutdown
+/// aborting in-flight calls) lands in the same bucket — a drop does not say
+/// why.
 struct AbandonedHandshake<'a> {
     handshaking: &'a AtomicBool,
     events: &'a Events,
