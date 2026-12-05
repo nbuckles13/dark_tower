@@ -185,9 +185,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Built before serving: an unreadable cluster CA or a missing service
     // account token stops startup instead of failing every service's first
     // token request.
-    let token_review_trust =
-        common::tls::TrustBundle::load(&config.token_review.ca_path, tls_reload_interval, None)
-            .map_err(|e| format!("token review CA ({}): {e}", config.token_review.ca_path))?;
+    // One callback for all of AC's TLS material: its server certificate, and
+    // this CA bundle (the only one AC verifies anything against), so a failed
+    // reload of either and a failed handshake to the API server are metered.
+    let on_tls_event: common::tls::TlsEventCallback =
+        Arc::new(observability::metrics::record_tls_event);
+    let token_review_trust = common::tls::TrustBundle::load(
+        &config.token_review.ca_path,
+        tls_reload_interval,
+        Some(Arc::clone(&on_tls_event)),
+    )
+    .map_err(|e| format!("token review CA ({}): {e}", config.token_review.ca_path))?;
     let token_review = Arc::new(ac_service::services::token_review::AssertionGate::new(
         Arc::new(ac_service::services::token_review::KubeTokenReview::new(
             config.token_review.url.clone(),
@@ -226,8 +234,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ADR-0041: the listener serves TLS with AC's class certificate, re-read
     // from its mounted files on renewal. There is no plaintext listener; missing
     // or unusable certificate files stop startup here.
-    let on_tls_event: common::tls::TlsEventCallback =
-        Arc::new(observability::metrics::record_tls_event);
     let identity = common::tls::ServerIdentity::load(
         &internal_tls_cert_path,
         &internal_tls_key_path,

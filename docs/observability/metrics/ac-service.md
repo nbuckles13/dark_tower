@@ -87,7 +87,7 @@ stack (`common::tls`). Every label value is a variant of a closed enum there.
 - **Type**: Counter
 - **Description**: Loads of TLS material from its mounted files: once at startup and once per change
 - **Labels**:
-  - `material`: `certificate` (AC's server certificate and key), `ca_bundle`
+  - `material`: `certificate` (AC's server certificate and key), `ca_bundle` (the cluster CA AC verifies the Kubernetes API server against for TokenReview, ADR-0041 §3 — the only bundle AC loads)
   - `outcome`: `success`, `error` (the changed files could not be loaded; the previous material stays in use)
 - **Cardinality**: Low (2 × 2 = 4 series)
 - **Usage**: `outcome="error"` means a renewed certificate is not being served. Alert: `ACTlsReloadFailures`

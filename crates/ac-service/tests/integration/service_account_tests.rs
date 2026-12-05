@@ -270,6 +270,20 @@ async fn refusals_are_limited_per_source_address(pool: PgPool) -> Result<(), any
     assert_eq!(f.cluster.reviews(), max);
     assert_eq!(failed_events(f.server.pool()).await?, i64::try_from(max)?);
 
+    // The limit is on (address, claimed account): a token that claims nothing
+    // registered was never counted and is still answered as itself.
+    let resp = assert_with(&f, "not-a-jwt", "service.write.mh").await?;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let resp = assert_with(&f, &sa_token(MH_SUBJECT, "other"), "service.write.mh").await?;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    // ...and free refusals never use up a source's allowance.
+    let h = fixture_on(f.server.pool().clone()).await?;
+    for _ in 0..(max + 2) {
+        let resp = assert_with(&h, &sa_token(MH_SUBJECT, "other"), "service.write.mh").await?;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(h.cluster.reviews(), 0);
+
     // An unavailable review is AC's problem and is never counted against the caller.
     let g = fixture_on(f.server.pool().clone()).await?;
     *g.cluster

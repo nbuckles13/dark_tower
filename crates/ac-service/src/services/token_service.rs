@@ -203,7 +203,14 @@ pub async fn issue_service_token_for_assertion(
     ip_address: Option<&str>,
     user_agent: Option<&str>,
 ) -> Result<TokenResponse, AcError> {
-    if ip_address.is_some_and(|ip| gate.is_limited(ip)) {
+    // The limiter's key: the source address AND the service account the token
+    // claims. Callers that share an address (host tooling behind one forwarded
+    // address) do not share a bucket unless they claim the same account, and a
+    // token that claims nothing registered costs nothing and is never counted.
+    let source = ip_address.and_then(|ip| {
+        token_review::claimed_subject(assertion).map(|subject| format!("{ip}|{subject}"))
+    });
+    if source.as_deref().is_some_and(|key| gate.is_limited(key)) {
         record_client_assertion(AssertionOutcome::RateLimited);
         record_rate_limit_decision("rejected");
         return Err(AcError::RateLimitExceeded);
@@ -217,11 +224,18 @@ pub async fn issue_service_token_for_assertion(
         }
         Err((Some(outcome), error)) => {
             record_client_assertion(outcome);
-            // A refusal of the TOKEN counts against its source; AC being
-            // unable to ask the cluster does not.
-            if outcome != AssertionOutcome::ReviewUnavailable {
-                if let Some(ip) = ip_address {
-                    gate.record_failure(ip);
+            // Only a refusal that COST a review and an audit row counts
+            // against its source. A token refused before the review cost
+            // nothing, and AC being unable to ask the cluster is not the
+            // caller's failure.
+            if matches!(
+                outcome,
+                AssertionOutcome::NotAuthenticated
+                    | AssertionOutcome::SubjectMismatch
+                    | AssertionOutcome::Inactive
+            ) {
+                if let Some(key) = &source {
+                    gate.record_failure(key);
                 }
             }
             tracing::warn!(
