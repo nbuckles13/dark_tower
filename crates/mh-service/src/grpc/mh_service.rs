@@ -97,6 +97,9 @@ pub struct MhMediaService {
     handler_id: String,
     /// Bounds applied to the request before any routing table is built.
     policy_limits: PolicyLimits,
+    /// Whether an MC may name a loopback `mc_grpc_endpoint`. Refused unless
+    /// [`Self::with_loopback_peer_endpoints`] says otherwise.
+    loopback_peer_endpoints: common::tls::LoopbackPeers,
 }
 
 impl MhMediaService {
@@ -111,7 +114,18 @@ impl MhMediaService {
             session_manager,
             handler_id,
             policy_limits,
+            loopback_peer_endpoints: common::tls::LoopbackPeers::Refused,
         }
+    }
+
+    /// TEST SEAM: allow an MC to name a loopback `mc_grpc_endpoint`. Nothing
+    /// deployed calls this — an MC is never on MH's loopback, in Kind or
+    /// anywhere else — so there is no config key for it. In-process tests,
+    /// whose mock MCs ARE on loopback, do.
+    #[must_use]
+    pub fn with_loopback_peer_endpoints(mut self, loopback: common::tls::LoopbackPeers) -> Self {
+        self.loopback_peer_endpoints = loopback;
+        self
     }
 
     // There is deliberately no `Default` impl. A handler with no identity
@@ -176,8 +190,14 @@ impl MediaHandlerService for MhMediaService {
             ));
         }
         // TLS only (ADR-0041 §4). MH dials this endpoint with its bearer, and
-        // sends nothing unless it presents the MC service's certificate.
-        if let Err(reason) = common::tls::require_https("mc_grpc_endpoint", &req.mc_grpc_endpoint) {
+        // sends nothing unless it presents the MC service's certificate. The
+        // endpoint must also be an address a peer can be at: an IP literal,
+        // never loopback, link-local, unspecified, multicast or broadcast.
+        if let Err(reason) = common::tls::require_peer_endpoint(
+            "mc_grpc_endpoint",
+            &req.mc_grpc_endpoint,
+            self.loopback_peer_endpoints,
+        ) {
             metrics::record_grpc_request(GrpcMethod::RegisterMeeting, "error");
             return Err(Status::invalid_argument(reason));
         }
@@ -698,7 +718,8 @@ mod tests {
 
     fn make_service_with_limits(limits: PolicyLimits) -> (MhMediaService, SessionManagerHandle) {
         let sm = SessionManagerHandle::new_for_tests(crate::session::admission::test_admission());
-        let svc = MhMediaService::new(sm.clone(), TEST_HANDLER_ID.to_string(), limits);
+        let svc = MhMediaService::new(sm.clone(), TEST_HANDLER_ID.to_string(), limits)
+            .with_loopback_peer_endpoints(common::tls::LoopbackPeers::Allowed);
         (svc, sm)
     }
 
@@ -714,7 +735,8 @@ mod tests {
         let (sm, actor) = SessionManagerHandle::new_with_parts_for_tests(
             crate::session::admission::test_admission(),
         );
-        let svc = MhMediaService::new(sm.clone(), TEST_HANDLER_ID.to_string(), limits);
+        let svc = MhMediaService::new(sm.clone(), TEST_HANDLER_ID.to_string(), limits)
+            .with_loopback_peer_endpoints(common::tls::LoopbackPeers::Allowed);
         (svc, sm, actor)
     }
 
@@ -1681,7 +1703,8 @@ mod tests {
             sm.clone(),
             TEST_HANDLER_ID.to_string(),
             PolicyLimits::for_tests(),
-        );
+        )
+        .with_loopback_peer_endpoints(common::tls::LoopbackPeers::Allowed);
         (svc, sm)
     }
 
@@ -1777,7 +1800,11 @@ mod tests {
         let snapshot_before = sm.routing_snapshot();
 
         let resp = svc
-            .register_meeting(make_register_request("m-1", "mc-1", "https://mc:50052"))
+            .register_meeting(make_register_request(
+                "m-1",
+                "mc-1",
+                "https://10.0.0.1:50052",
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -1853,7 +1880,7 @@ mod tests {
         let snapshot_before = sm.routing_snapshot();
 
         // RECORD reject from a new MC: nothing recorded.
-        let mut record_bad = make_register_request("m-1", "mc-new", "https://mc-new:50052");
+        let mut record_bad = make_register_request("m-1", "mc-new", "https://10.0.0.13:50052");
         record_bad.get_mut().heartbeat_interval_ms = 0;
         let err = svc.register_meeting(record_bad).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
@@ -1867,7 +1894,7 @@ mod tests {
         let mut policy_bad =
             register_request("m-1", 3, vec![egress(1, 5, 0, 5), egress(1, 6, 1, 6)]);
         policy_bad.mc_id = "mc-new".to_string();
-        policy_bad.mc_grpc_endpoint = "https://mc-new:50052".to_string();
+        policy_bad.mc_grpc_endpoint = "https://10.0.0.13:50052".to_string();
         let err = svc
             .register_meeting(Request::new(policy_bad))
             .await
@@ -1880,7 +1907,7 @@ mod tests {
         );
         assert_eq!(
             sm.get_mc_endpoint("m-1").await.unwrap(),
-            "https://mc-new:50052",
+            "https://10.0.0.13:50052",
             "a policy reject still upserts the record"
         );
         // `mc_id` was rebound: the OLD owner can no longer release; the new can.
@@ -2243,7 +2270,11 @@ mod tests {
     async fn handler_id_is_reported_and_is_not_invented() {
         let (svc, _sm) = make_service();
         let resp = svc
-            .register_meeting(make_register_request("m-1", "mc-1", "https://mc:50052"))
+            .register_meeting(make_register_request(
+                "m-1",
+                "mc-1",
+                "https://10.0.0.1:50052",
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -2262,7 +2293,7 @@ mod tests {
             .register_meeting(make_register_request(
                 "meeting-1",
                 "mc-1",
-                "https://mc:50052",
+                "https://10.0.0.1:50052",
             ))
             .await
             .unwrap();
@@ -2271,7 +2302,7 @@ mod tests {
         assert!(sm.is_meeting_registered("meeting-1").await);
         assert_eq!(
             sm.get_mc_endpoint("meeting-1").await.unwrap(),
-            "https://mc:50052"
+            "https://10.0.0.1:50052"
         );
     }
 
@@ -2279,7 +2310,7 @@ mod tests {
     async fn test_register_meeting_empty_meeting_id_rejected() {
         let (svc, _sm) = make_service();
         let err = svc
-            .register_meeting(make_register_request("", "mc-1", "https://mc:50052"))
+            .register_meeting(make_register_request("", "mc-1", "https://10.0.0.1:50052"))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
@@ -2290,7 +2321,11 @@ mod tests {
     async fn test_register_meeting_empty_mc_id_rejected() {
         let (svc, _sm) = make_service();
         let err = svc
-            .register_meeting(make_register_request("meeting-1", "", "https://mc:50052"))
+            .register_meeting(make_register_request(
+                "meeting-1",
+                "",
+                "https://10.0.0.1:50052",
+            ))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
@@ -2351,7 +2386,11 @@ mod tests {
         let (svc, _sm) = make_service();
         let long_id = "x".repeat(MAX_ID_LENGTH + 1);
         let err = svc
-            .register_meeting(make_register_request(&long_id, "mc-1", "https://mc:50052"))
+            .register_meeting(make_register_request(
+                &long_id,
+                "mc-1",
+                "https://10.0.0.1:50052",
+            ))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
@@ -2366,7 +2405,7 @@ mod tests {
             .register_meeting(make_register_request(
                 "meeting-1",
                 &long_id,
-                "https://mc:50052",
+                "https://10.0.0.1:50052",
             ))
             .await
             .unwrap_err();
@@ -2394,7 +2433,7 @@ mod tests {
         let (svc, sm) = make_service();
         for len in [0_usize, 31, 33] {
             let mut req =
-                make_register_request("meeting-1", "mc-1", "https://mc:50052").into_inner();
+                make_register_request("meeting-1", "mc-1", "https://10.0.0.1:50052").into_inner();
             req.media_dial_public_key = vec![7; len];
             let err = svc.register_meeting(Request::new(req)).await.unwrap_err();
             assert_eq!(err.code(), tonic::Code::InvalidArgument, "{len} bytes");
@@ -2407,7 +2446,8 @@ mod tests {
                 "{len} bytes: nothing recorded"
             );
         }
-        let mut req = make_register_request("meeting-1", "mc-1", "https://mc:50052").into_inner();
+        let mut req =
+            make_register_request("meeting-1", "mc-1", "https://10.0.0.1:50052").into_inner();
         req.media_dial_public_key = vec![7; 32];
         svc.register_meeting(Request::new(req)).await.unwrap();
         assert_eq!(
@@ -2416,7 +2456,8 @@ mod tests {
         );
 
         // A later record reject leaves the installed key in force.
-        let mut bad = make_register_request("meeting-1", "mc-1", "https://mc:50052").into_inner();
+        let mut bad =
+            make_register_request("meeting-1", "mc-1", "https://10.0.0.1:50052").into_inner();
         bad.media_dial_public_key = vec![8; 31];
         svc.register_meeting(Request::new(bad)).await.unwrap_err();
         assert_eq!(
@@ -2450,25 +2491,25 @@ mod tests {
         svc.register_meeting(make_register_request(
             "meeting-1",
             "mc-1",
-            "https://mc-1:50052",
+            "https://10.0.0.11:50052",
         ))
         .await
         .unwrap();
         assert_eq!(
             sm.get_mc_endpoint("meeting-1").await.unwrap(),
-            "https://mc-1:50052"
+            "https://10.0.0.11:50052"
         );
 
         svc.register_meeting(make_register_request(
             "meeting-1",
             "mc-2",
-            "https://mc-2:50052",
+            "https://10.0.0.12:50052",
         ))
         .await
         .unwrap();
         assert_eq!(
             sm.get_mc_endpoint("meeting-1").await.unwrap(),
-            "https://mc-2:50052"
+            "https://10.0.0.12:50052"
         );
     }
 }

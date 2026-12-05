@@ -228,36 +228,10 @@ impl MhEndpointAllowlist {
         // address), unspecified, multicast and broadcast. An MH is never at one of them, and each
         // would turn a registration into "MC, connect to something on your own
         // node". No list and no config: these are properties of the address.
-        if is_never_a_peer(ip) {
+        if common::tls::is_never_a_peer(ip, common::tls::LoopbackPeers::Refused) {
             return Err(RejectedComponent::Host);
         }
         Ok(())
-    }
-}
-
-/// An address that is never where a peer is: loopback, link-local (which
-/// includes the IPv4 cloud metadata address, 169.254.169.254), unspecified,
-/// multicast or broadcast. An IPv4-mapped IPv6 address is unwrapped first; the
-/// parser refuses those as non-canonical today, and this does not depend on it.
-///
-/// Properties of the address only — not a list. A routable address that
-/// happens to be special in one environment (an IPv6 metadata address, a
-/// database) is NOT refused here: MC's egress NetworkPolicy bounds those.
-fn is_never_a_peer(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-        }
     }
 }
 

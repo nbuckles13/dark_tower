@@ -275,7 +275,8 @@ async fn a_full_queue_drops_beats_and_never_blocks_the_actor() {
         sm.clone(),
         HANDLER_ID.to_string(),
         mh_test_utils::admission::fixture_policy_limits(),
-    );
+    )
+    .with_loopback_peer_endpoints(::common::tls::LoopbackPeers::Allowed);
     // No sender task drains the queue.
     for m in ["q-1", "q-2", "q-3"] {
         svc.register_meeting(Request::new(plain(m))).await.unwrap();
@@ -790,7 +791,8 @@ async fn a_real_channel_is_reused_per_mc_endpoint() {
         sm.clone(),
         HANDLER_ID.to_string(),
         mh_test_utils::admission::fixture_policy_limits(),
-    );
+    )
+    .with_loopback_peer_endpoints(::common::tls::LoopbackPeers::Allowed);
     for meeting in ["real-1", "real-2"] {
         let mut r = plain(meeting);
         r.mc_grpc_endpoint = endpoint.clone();

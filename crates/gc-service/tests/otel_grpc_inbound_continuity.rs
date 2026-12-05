@@ -145,7 +145,7 @@ async fn inbound_register_mc_call_with_traceparent_produces_matching_span(pool: 
     let mut request = TonicRequest::new(RegisterMcRequest {
         id: "test-mc-otel-001".to_string(),
         region: "us-east-1".to_string(),
-        grpc_endpoint: "https://mc-otel:50051".to_string(),
+        grpc_endpoint: "https://10.0.0.21:50051".to_string(),
         webtransport_endpoint: "https://mc-otel:443".to_string(),
         max_meetings: 100,
         max_participants: 1000,

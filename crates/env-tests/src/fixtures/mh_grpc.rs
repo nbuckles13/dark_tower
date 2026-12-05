@@ -569,7 +569,8 @@ pub async fn try_holding(
 }
 
 /// An MC gRPC endpoint that never ANSWERS. Syntactically valid so it passes
-/// MH's scheme check; `.invalid` is reserved, so it cannot resolve by accident.
+/// MH's endpoint check (`https`, an IP literal that can be a peer's); 192.0.2.0/24
+/// is the documentation range (RFC 5737), so no MC, real or future, is ever there.
 /// A probe registration names it so no real MC is ever told about the probe:
 /// a probe has no participants, so MH never notifies about connections there.
 /// MH DOES heartbeat it once per [`PROBE_HEARTBEAT_INTERVAL_MS`] (story 4
@@ -577,7 +578,7 @@ pub async fn try_holding(
 /// fails and is counted `mh_mc_heartbeats_total{outcome="error"}` (or
 /// `timeout`), and MH takes NO action on it — MH never ends a meeting because
 /// MC is unreachable. So a probe stays held until its own `EndMeeting`.
-pub const NEVER_DIALLED_MC_ENDPOINT: &str = "https://env-test-mc.invalid:50052";
+pub const NEVER_DIALLED_MC_ENDPOINT: &str = "https://192.0.2.1:50052";
 
 /// The `heartbeat_interval_ms` a PROBE registration carries (story 4 MH-2: 0
 /// is a record reject). Probes name [`NEVER_DIALLED_MC_ENDPOINT`], so nothing

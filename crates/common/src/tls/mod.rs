@@ -369,6 +369,90 @@ pub fn require_https(key: &str, url: &str) -> Result<(), String> {
     }
 }
 
+/// Whether a registered peer endpoint may be a loopback address. `Refused`
+/// everywhere a service is deployed (peers are pods, never on the dialler's
+/// loopback, in Kind as in production); `Allowed` only by in-process tests,
+/// whose mock peers are. Deliberately not a config key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoopbackPeers {
+    #[default]
+    Refused,
+    Allowed,
+}
+
+/// An address that is never where a peer service is: loopback, link-local
+/// (which includes the IPv4 cloud metadata address, 169.254.169.254),
+/// unspecified, multicast or broadcast. An IPv4-mapped IPv6 address is
+/// unwrapped first.
+///
+/// Properties of the address only — not a list. A routable address that
+/// happens to be special in one environment is NOT refused here: the dialler's
+/// egress `NetworkPolicy` bounds those.
+#[must_use]
+pub fn is_never_a_peer(ip: std::net::IpAddr, loopback: LoopbackPeers) -> bool {
+    use std::net::IpAddr;
+    let ip = ip.to_canonical();
+    if ip.is_loopback() {
+        return loopback == LoopbackPeers::Refused;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_unspecified() || v6.is_multicast() || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Check an endpoint a PEER asserted for itself and this service will dial
+/// (an MC's gRPC endpoint at registration): `https://<ip-literal>:<port>`,
+/// where the address can be a peer's ([`is_never_a_peer`]).
+///
+/// The certificate check at the dial is what keeps this service's bearer from
+/// a wrong address. This check is about the connection itself: a DNS name
+/// would give the registrant a say, through the resolver, in where this
+/// service connects, and a loopback or link-local address would point it at
+/// its own node.
+///
+/// # Errors
+///
+/// A message naming the field, with nothing of the endpoint in it.
+pub fn require_peer_endpoint(
+    field: &str,
+    url: &str,
+    loopback: LoopbackPeers,
+) -> Result<(), String> {
+    require_https(field, url)?;
+    let not_canonical = || {
+        format!(
+            "{field} must be exactly https://<ip-address>:<port> (lowercase scheme, no path, \
+             no host name, canonical address)"
+        )
+    };
+    // `[v6]:port` or `v4:port`: what a socket address parser accepts.
+    let address: std::net::SocketAddr = url
+        .strip_prefix("https://")
+        .ok_or_else(not_canonical)?
+        .parse()
+        .map_err(|_| not_canonical())?;
+    // ONE spelling per endpoint: it is stored, compared and used as a cache
+    // key as a string. Re-rendering the parsed address rejects a path, a
+    // trailing slash, leading zeros and non-canonical IPv6 text.
+    let is_mapped =
+        matches!(address.ip(), std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some());
+    if address.port() == 0 || is_mapped || format!("https://{address}") != url {
+        return Err(not_canonical());
+    }
+    if is_never_a_peer(address.ip(), loopback) {
+        return Err(format!(
+            "{field} names an address that is never a peer (loopback, link-local, unspecified, \
+             multicast or broadcast)"
+        ));
+    }
+    Ok(())
+}
+
 /// Parse a reload interval from config: a whole number of seconds, at least 1
 /// and at most [`MAX_RELOAD_INTERVAL_SECONDS`]. Every service reads its
 /// `INTERNAL_TLS_RELOAD_INTERVAL_SECONDS` key through this.

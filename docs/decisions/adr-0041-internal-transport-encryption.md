@@ -278,9 +278,11 @@ from the service account token (§3) into the issued token, are both additive to
   are TLS-only; the host must still be an IP literal, so a registrant cannot steer MC's dials
   through a resolver, and never a loopback, link-local, unspecified, multicast or broadcast
   address, so a registration cannot point MC at its own node or at the IPv4 cloud metadata
-  address. Other routable addresses are bounded by MC's egress NetworkPolicy, not here. This
-  applies to the MH endpoint MC dials; the MC endpoints GC and MH dial are `https` plus the
-  certificate check only), and the certificate check replaces the address lists as the bound on
+  address. Other routable addresses are bounded by the dialler's egress NetworkPolicy, not here.
+  The same rule applies to the gRPC endpoint an MC registers, which GC and MH dial
+  (`common::tls::require_peer_endpoint`). There is no setting to relax it: peers are pods, in
+  Kind as in production; only in-process tests, whose mock peers are on loopback, allow
+  loopback, through a test seam), and the certificate check replaces the address lists as the bound on
   bearer harvest: an MC sends nothing to an address that does not present the `mh-service`
   certificate. What the lists additionally stopped — a compromised MH causing MCs to attempt
   TLS handshakes to arbitrary addresses, which fail and carry no data — is accepted, in
