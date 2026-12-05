@@ -358,7 +358,7 @@ async fn issue_for_assertion(
     let has_basic_auth = headers
         .get("authorization")
         .and_then(|h| h.to_str().ok())
-        .is_some_and(|h| h.starts_with("Basic "));
+        .is_some_and(|h| strip_basic_scheme(h).is_some());
     if payload.client_assertion_type.as_deref() != Some(CLIENT_ASSERTION_TYPE_JWT_BEARER)
         || payload.client_secret.is_some()
         || payload.client_id.is_some()
@@ -393,6 +393,13 @@ async fn issue_for_assertion(
     .await
 }
 
+/// The credentials part of a `Basic` Authorization header. The scheme name is
+/// case-insensitive (RFC 9110 §11.1), so `basic` and `BASIC` are Basic too.
+fn strip_basic_scheme(header: &str) -> Option<&str> {
+    let (scheme, rest) = header.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("basic").then_some(rest)
+}
+
 /// Extract client credentials from Basic Auth header or request body
 fn extract_client_credentials(
     headers: &HeaderMap,
@@ -408,7 +415,7 @@ fn extract_client_credentials(
             .to_str()
             .map_err(|_| AcError::InvalidCredentials)?;
 
-        if let Some(basic_auth) = auth_str.strip_prefix("Basic ") {
+        if let Some(basic_auth) = strip_basic_scheme(auth_str) {
             let decoded = general_purpose::STANDARD
                 .decode(basic_auth)
                 .map_err(|_| AcError::InvalidCredentials)?;

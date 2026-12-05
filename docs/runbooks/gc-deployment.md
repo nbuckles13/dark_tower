@@ -721,7 +721,7 @@ silently substitutes a value); a missing one fails startup as in the table below
 The `GC_MH_*` registry and allowlist keys have no compiled-in default. The five registry keys' reference
 values live in `infra/services/gc-service/config.env`; the two allowlist keys
 (`GC_MH_WT_ALLOWED_HOSTS`, `GC_MH_WT_ALLOWED_PORTS` — the client-facing zone; the internal gRPC
-endpoint has no list since ADR-0041, only "canonical `https`") are EMPTY there by design (a converge that skips
+endpoint has no list since ADR-0041, only "canonical `https`, an IP literal that is not loopback, link-local or unspecified") are EMPTY there by design (a converge that skips
 the deploy render leaves the new GC ReplicaSet in `CrashLoopBackOff` naming the key while the old pods keep
 serving; remedy: re-run `./infra/kind/scripts/deploy.sh` / `dev-cluster deploy`, never hand-fill `config.env`).
 

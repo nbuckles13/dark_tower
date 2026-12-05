@@ -203,6 +203,11 @@ pub async fn issue_service_token_for_assertion(
     ip_address: Option<&str>,
     user_agent: Option<&str>,
 ) -> Result<TokenResponse, AcError> {
+    // Size first: nothing below parses an oversized body.
+    if assertion.len() > common::jwt::MAX_JWT_SIZE_BYTES {
+        record_client_assertion(AssertionOutcome::Malformed);
+        return Err(AcError::InvalidCredentials);
+    }
     // The limiter's key: the source address AND the service account the token
     // claims. Callers that share an address (host tooling behind one forwarded
     // address) do not share a bucket unless they claim the same account, and a
@@ -210,13 +215,34 @@ pub async fn issue_service_token_for_assertion(
     let source = ip_address.and_then(|ip| {
         token_review::claimed_subject(assertion).map(|subject| format!("{ip}|{subject}"))
     });
-    if source.as_deref().is_some_and(|key| gate.is_limited(key)) {
+    // One of the source's refusals is taken BEFORE the review, so parallel
+    // requests cannot all slip past a limit none of them has yet reached.
+    if source.as_deref().is_some_and(|key| !gate.try_reserve(key)) {
         record_client_assertion(AssertionOutcome::RateLimited);
         record_rate_limit_decision("rejected");
         return Err(AcError::RateLimitExceeded);
     }
     let result =
         authenticate_assertion(pool, gate.reviewer(), assertion, ip_address, user_agent).await;
+    // Only a refusal that COST a review and an audit row is held against its
+    // source. Anything else — success, a token refused before the review, AC
+    // unable to ask the cluster, AC's own database — gives the slot back.
+    let counted = matches!(
+        &result,
+        Err((
+            Some(
+                AssertionOutcome::NotAuthenticated
+                    | AssertionOutcome::SubjectMismatch
+                    | AssertionOutcome::Inactive
+            ),
+            _
+        ))
+    );
+    if !counted {
+        if let Some(key) = &source {
+            gate.release(key);
+        }
+    }
     let credential = match result {
         Ok(credential) => {
             record_client_assertion(AssertionOutcome::Accepted);
@@ -224,20 +250,6 @@ pub async fn issue_service_token_for_assertion(
         }
         Err((Some(outcome), error)) => {
             record_client_assertion(outcome);
-            // Only a refusal that COST a review and an audit row counts
-            // against its source. A token refused before the review cost
-            // nothing, and AC being unable to ask the cluster is not the
-            // caller's failure.
-            if matches!(
-                outcome,
-                AssertionOutcome::NotAuthenticated
-                    | AssertionOutcome::SubjectMismatch
-                    | AssertionOutcome::Inactive
-            ) {
-                if let Some(key) = &source {
-                    gate.record_failure(key);
-                }
-            }
             tracing::warn!(
                 target: "ac.token",
                 outcome = outcome.as_str(),

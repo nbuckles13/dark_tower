@@ -222,6 +222,11 @@ async fn arm0_grpc_zone(pool: PgPool) {
         (format!("{scheme}://10.244.0.1:{TEST_GRPC_PORT}/"), "syntax"),
         // A DNS name: pod IPs only.
         (format!("{scheme}://mh.mh.test:{TEST_GRPC_PORT}"), "host"),
+        // Loopback, link-local (the cloud metadata address) and unspecified:
+        // never where an MH is.
+        (format!("{scheme}://127.0.0.1:{TEST_GRPC_PORT}"), "host"),
+        (format!("{scheme}://169.254.169.254:443"), "host"),
+        (format!("{scheme}://0.0.0.0:{TEST_GRPC_PORT}"), "host"),
         (
             format!("{scheme}://[::ffff:10.244.0.1]:{TEST_GRPC_PORT}"),
             "syntax",
