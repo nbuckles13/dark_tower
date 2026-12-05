@@ -1378,7 +1378,8 @@ message AcquireMediaHandlerResponse {
 // 0. Allowlist first (config keys injected by deploy render, values derived):
 //    webtransport_endpoint: scheme https, GC_MH_WT_ALLOWED_HOSTS (exact hosts
 //    or ".suffix"), GC_MH_WT_ALLOWED_PORTS; grpc_endpoint: canonical form,
-//    scheme https and an IP-literal host, with no address range or port list (ADR-0041 amended this arm: the
+//    scheme https and an IP-literal host that is not loopback, link-local or
+//    unspecified, with no address range or port list (ADR-0041 amended this arm: the
 //    GC_MH_GRPC_ALLOWED_SCHEMES / _CIDRS / _PORTS lists are gone). Failure =
 //    INVALID_ARGUMENT, outcome=invalid_endpoint.
 // 1. An incarnation's endpoints are FIXED FOR ITS LIFE: an existing handler_id

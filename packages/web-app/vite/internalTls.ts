@@ -122,17 +122,23 @@ export function internalFetch(
         response.on('data', (chunk: Buffer) => chunks.push(chunk));
         response.on('error', reject);
         response.on('end', () => {
-          const status = response.statusCode ?? 0;
-          const headers = new Headers();
-          for (const [name, value] of Object.entries(response.headers)) {
-            // A repeated header (`set-cookie`) arrives as an array: keep every value.
-            for (const v of typeof value === 'string' ? [value] : (value ?? [])) {
-              headers.append(name, v);
+          // Inside an event handler a throw is an uncaught exception, not a
+          // rejection: `new Response` throws for a status outside 200-599.
+          try {
+            const status = response.statusCode ?? 0;
+            const headers = new Headers();
+            for (const [name, value] of Object.entries(response.headers)) {
+              // A repeated header (`set-cookie`) arrives as an array: keep every value.
+              for (const v of typeof value === 'string' ? [value] : (value ?? [])) {
+                headers.append(name, v);
+              }
             }
+            // A body is not allowed on these statuses by the Response constructor.
+            const bodyless = status === 204 || status === 205 || status === 304;
+            resolve(new Response(bodyless ? null : Buffer.concat(chunks), { status, headers }));
+          } catch (error) {
+            reject(error instanceof Error ? error : new Error(String(error)));
           }
-          // A body is not allowed on these statuses by the Response constructor.
-          const bodyless = status === 204 || status === 205 || status === 304;
-          resolve(new Response(bodyless ? null : Buffer.concat(chunks), { status, headers }));
         });
       },
     );

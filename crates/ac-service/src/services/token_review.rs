@@ -89,16 +89,13 @@ impl AssertionGate {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether `source` has used up its refusals for the current window.
+    /// Take one of `source`'s refusals for the current window BEFORE the
+    /// review, or `false` when it has none left. Taken up front, under the
+    /// lock, so requests sent in parallel cannot all pass a check that none of
+    /// them has yet failed. [`Self::release`] gives it back when the attempt
+    /// turns out not to be a counted refusal.
     #[must_use]
-    pub fn is_limited(&self, source: &str) -> bool {
-        self.lock().get(source).is_some_and(|(count, since)| {
-            since.elapsed() < self.window && *count >= self.max_failures
-        })
-    }
-
-    /// Count one refusal against `source`.
-    pub fn record_failure(&self, source: &str) {
+    pub fn try_reserve(&self, source: &str) -> bool {
         let mut failures = self.lock();
         if failures.len() > GATE_PRUNE_ABOVE {
             failures.retain(|_, (_, since)| since.elapsed() < self.window);
@@ -109,7 +106,19 @@ impl AssertionGate {
         if entry.1.elapsed() >= self.window {
             *entry = (0, std::time::Instant::now());
         }
-        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= self.max_failures {
+            return false;
+        }
+        entry.0 += 1;
+        true
+    }
+
+    /// Give back a reservation: the attempt succeeded, or was refused in a way
+    /// that is not held against its source.
+    pub fn release(&self, source: &str) {
+        if let Some(entry) = self.lock().get_mut(source) {
+            entry.0 = entry.0.saturating_sub(1);
+        }
     }
 }
 
@@ -336,22 +345,24 @@ mod tests {
             }
         }
         let gate = AssertionGate::new(Arc::new(Never), 3, Duration::from_secs(60));
-        for _ in 0..2 {
-            gate.record_failure("10.0.0.1");
+        for _ in 0..3 {
+            assert!(gate.try_reserve("10.0.0.1"));
         }
-        assert!(!gate.is_limited("10.0.0.1"));
-        gate.record_failure("10.0.0.1");
-        assert!(gate.is_limited("10.0.0.1"));
-        assert!(!gate.is_limited("10.0.0.2"));
+        // Three in hand (in flight, or kept as refusals): no fourth.
+        assert!(!gate.try_reserve("10.0.0.1"));
+        assert!(gate.try_reserve("10.0.0.2"));
+        // One turned out not to be a counted refusal: its slot comes back.
+        gate.release("10.0.0.1");
+        assert!(gate.try_reserve("10.0.0.1"));
+        assert!(!gate.try_reserve("10.0.0.1"));
 
         // The window passing clears it.
         let brief = AssertionGate::new(Arc::new(Never), 1, Duration::from_millis(20));
-        brief.record_failure("10.0.0.1");
-        assert!(brief.is_limited("10.0.0.1"));
+        assert!(brief.try_reserve("10.0.0.1"));
+        assert!(!brief.try_reserve("10.0.0.1"));
         std::thread::sleep(Duration::from_millis(40));
-        assert!(!brief.is_limited("10.0.0.1"));
-        brief.record_failure("10.0.0.1");
-        assert!(brief.is_limited("10.0.0.1"));
+        assert!(brief.try_reserve("10.0.0.1"));
+        assert!(!brief.try_reserve("10.0.0.1"));
     }
 
     #[test]

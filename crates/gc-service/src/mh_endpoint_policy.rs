@@ -11,7 +11,8 @@
 //!   PUBLIC certificate, which proves a host owns its name, not that it is one
 //!   of our MHs — so which hosts users may be sent to is a list.
 //! - **Internal** (`grpc_endpoint`): canonical form, scheme `https` only
-//!   (ADR-0041 §4) and an IP literal, with no address range or port list. MC dials it over TLS and sends
+//!   (ADR-0041 §4) and an IP literal that is not loopback, link-local or
+//!   unspecified, with no address range or port list. MC dials it over TLS and sends
 //!   nothing unless the endpoint presents the MH service's certificate, which
 //!   is a stronger bound than an address range was: an address an attacker
 //!   controls cannot present that certificate. (ADR-0041 amends ADR-0039 §7:
@@ -206,9 +207,9 @@ impl MhEndpointAllowlist {
     }
 
     /// The internal endpoint: canonical form (it is stored and compared as a
-    /// string by arms 1 and 2), TLS only, and an IP literal. WHICH address it
-    /// names is not checked here — the dial verifies the MH service's
-    /// certificate.
+    /// string by arms 1 and 2), TLS only, and an IP literal that is not
+    /// loopback, link-local or unspecified. Beyond that, WHICH address it names
+    /// is not checked here — the dial verifies the MH service's certificate.
     fn check_grpc(endpoint: &str) -> Result<(), RejectedComponent> {
         let ep = parse_endpoint(endpoint).ok_or(RejectedComponent::Syntax)?;
         // Whole-token exact equality, never a prefix match.
@@ -219,10 +220,44 @@ impl MhEndpointAllowlist {
         // the registrant (through the resolver) a say in where MC opens
         // connections on every call, which a certificate check on the far end
         // does not take away.
-        if !matches!(ep.host, Host::Ip(_)) {
+        let Host::Ip(ip) = ep.host else {
+            return Err(RejectedComponent::Host);
+        };
+        // Never an address that means "the dialler itself" or "this link":
+        // loopback, link-local (which includes the IPv4 cloud metadata
+        // address), unspecified, multicast and broadcast. An MH is never at one of them, and each
+        // would turn a registration into "MC, connect to something on your own
+        // node". No list and no config: these are properties of the address.
+        if is_never_a_peer(ip) {
             return Err(RejectedComponent::Host);
         }
         Ok(())
+    }
+}
+
+/// An address that is never where a peer is: loopback, link-local (which
+/// includes the IPv4 cloud metadata address, 169.254.169.254), unspecified,
+/// multicast or broadcast. An IPv4-mapped IPv6 address is unwrapped first; the
+/// parser refuses those as non-canonical today, and this does not depend on it.
+///
+/// Properties of the address only — not a list. A routable address that
+/// happens to be special in one environment (an IPv6 metadata address, a
+/// database) is NOT refused here: MC's egress NetworkPolicy bounds those.
+fn is_never_a_peer(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
     }
 }
 
@@ -502,6 +537,35 @@ mod tests {
                 rej(G, H),
                 "a hostname is refused: pod IPs only",
             ),
+            ("https://127.0.0.1:50053", rej(G, H), "loopback"),
+            ("https://127.8.9.10:6379", rej(G, H), "anywhere in 127/8"),
+            ("https://[::1]:50053", rej(G, H), "IPv6 loopback"),
+            // An IPv4-mapped address never reaches the host check: no spelling
+            // of one is canonical form.
+            (
+                "https://[::ffff:7f00:1]:50053",
+                rej(G, X),
+                "loopback, IPv4-mapped",
+            ),
+            (
+                "https://[::ffff:127.0.0.1]:50053",
+                rej(G, X),
+                "loopback, IPv4-mapped (dotted)",
+            ),
+            (
+                "https://169.254.169.254:443",
+                rej(G, H),
+                "link-local: the cloud metadata address",
+            ),
+            ("https://[fe80::1]:50053", rej(G, H), "IPv6 link-local"),
+            ("https://0.0.0.0:50053", rej(G, H), "unspecified"),
+            ("https://[::]:50053", rej(G, H), "IPv6 unspecified"),
+            ("https://224.0.0.1:50053", rej(G, H), "multicast"),
+            ("https://[ff02::1]:50053", rej(G, H), "IPv6 multicast"),
+            ("https://255.255.255.255:50053", rej(G, H), "broadcast"),
+            // Routable, so not refused HERE even where it is special:
+            // MC's egress NetworkPolicy is what bounds these.
+            ("https://[fd00:ec2::254]:443", Ok(()), "a ULA"),
             // TLS only: every plaintext scheme is refused, whole-token.
             (
                 "grpc://192.168.3.7:50053",

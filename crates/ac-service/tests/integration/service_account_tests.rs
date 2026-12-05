@@ -334,6 +334,30 @@ async fn an_unavailable_review_is_503_not_a_refusal(pool: PgPool) -> Result<(), 
     Ok(())
 }
 
+/// The limit holds against requests sent in parallel: each takes its slot
+/// before the review, so they cannot all pass a check none has yet failed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn parallel_refusals_cannot_exceed_the_limit(pool: PgPool) -> Result<(), anyhow::Error> {
+    let f = fixture(pool).await?;
+    let max = usize::try_from(f.server.config().rate_limit_max_attempts)?;
+    let forged = sa_token(MC_SUBJECT, "forged");
+    let attempts = (0..(max * 6)).map(|_| assert_with(&f, &forged, "service.write.mh"));
+    let mut refused = 0;
+    let mut limited = 0;
+    for resp in futures::future::join_all(attempts).await {
+        match resp?.status() {
+            StatusCode::UNAUTHORIZED => refused += 1,
+            StatusCode::TOO_MANY_REQUESTS => limited += 1,
+            other => anyhow::bail!("unexpected status {other}"),
+        }
+    }
+    assert_eq!(refused, max, "exactly the allowance was reviewed");
+    assert_eq!(limited, max * 5);
+    assert_eq!(f.cluster.reviews(), max);
+    assert_eq!(failed_events(f.server.pool()).await?, i64::try_from(max)?);
+    Ok(())
+}
+
 /// An assertion is sent alone, with the one assertion type AC accepts.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_assertion_never_mixes_with_a_secret(pool: PgPool) -> Result<(), anyhow::Error> {
@@ -352,6 +376,23 @@ async fn an_assertion_never_mixes_with_a_secret(pool: PgPool) -> Result<(), anyh
     ] {
         let resp = request(&f, body.clone()).await?;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{body}");
+    }
+    // Basic credentials alongside an assertion are refused whatever the case
+    // of the scheme name (it is case-insensitive).
+    for scheme in ["Basic", "basic", "BASIC"] {
+        let resp = f
+            .server
+            .client()
+            .post(format!("{}/api/v1/auth/service/token", f.server.url()))
+            .header(
+                "authorization",
+                format!("{scheme} bWVldGluZy1jb250cm9sbGVyOng="),
+            )
+            .json(&json!({"grant_type": "client_credentials",
+                "client_assertion_type": ASSERTION_TYPE, "client_assertion": token}))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{scheme}");
     }
     assert_eq!(f.cluster.reviews(), 0);
     Ok(())
@@ -409,6 +450,19 @@ async fn the_schema_holds_the_subject_rules(pool: PgPool) -> Result<(), anyhow::
         };
     assert!(insert("ok-subject", None, Some(MH_SUBJECT)).await.is_ok());
     assert!(insert("ok-secret", Some("hash"), None).await.is_ok());
+    // The longest valid subject (63-character namespace, 253-character name)
+    // is stored: its shape is the limit, not a column width.
+    let long_subject: &'static str = Box::leak(
+        format!(
+            "system:serviceaccount:{}:{}",
+            "n".repeat(63),
+            "a".repeat(253)
+        )
+        .into_boxed_str(),
+    );
+    assert!(insert("ok-long-subject", None, Some(long_subject))
+        .await
+        .is_ok());
     // A subject credential never gains a secret: rotation finds nothing to update.
     let subject_row = service_credentials::get_by_subject(&pool, MH_SUBJECT)
         .await?
