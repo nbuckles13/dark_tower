@@ -31,7 +31,8 @@ const ACCEPT_QUEUE: usize = 64;
 /// make a real client WAIT behind them — the loop keeps accepting.
 const MAX_PENDING_CONNECTIONS: usize = 4096;
 
-/// At most one "dropping new connections" log line per this interval.
+/// At most one "dropping new connections" (or "accept failed") log line per
+/// this interval.
 const DROP_LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// Pause after a failed `accept(2)` (for example out of file descriptors), so
 /// the loop does not spin.
@@ -172,11 +173,20 @@ async fn accept_loop(
     let pending = Arc::new(Semaphore::new(MAX_PENDING_CONNECTIONS));
     let mut last_drop_log: Option<std::time::Instant> = None;
     let mut dropped_since_log: u64 = 0;
+    let mut last_accept_error_log: Option<std::time::Instant> = None;
+    let mut accept_errors_since_log: u64 = 0;
     loop {
         let (stream, remote) = match tcp.accept().await {
             Ok(accepted) => accepted,
             Err(error) => {
-                tracing::warn!(target: "common.tls", %error, "accept failed");
+                // A persistent error (out of file descriptors) recurs every
+                // backoff: say it once per interval, with the count.
+                accept_errors_since_log += 1;
+                if last_accept_error_log.is_none_or(|at| at.elapsed() >= DROP_LOG_INTERVAL) {
+                    tracing::warn!(target: "common.tls", %error, failures = accept_errors_since_log, "accept failed");
+                    last_accept_error_log = Some(std::time::Instant::now());
+                    accept_errors_since_log = 0;
+                }
                 tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                 continue;
             }

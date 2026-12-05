@@ -47,11 +47,12 @@ pub trait TokenReview: Send + Sync {
 ///
 /// The token endpoint is reachable by every pod AC admits, a review costs the
 /// API server a request, and a refusal writes an audit row — all before the
-/// caller has proved anything. So refusals are counted per SOURCE ADDRESS, in
-/// memory: after `max_failures` within `window`, further assertions from that
-/// address are answered 429 without a review or an audit row until the window
-/// passes. A deployed service is never locked out by someone else's failures:
-/// its pod has its own address.
+/// caller has proved anything. So refusals that cost a review are counted per
+/// SOURCE (the caller's address together with the service account its token
+/// claims), in memory: after `max_failures` within `window`, further
+/// assertions from that source are answered 429 without a review or an audit
+/// row until the window passes. A deployed service is never locked out by
+/// someone else's failures: its pod has its own address.
 pub struct AssertionGate {
     reviewer: Arc<dyn TokenReview>,
     max_failures: u32,
@@ -182,8 +183,17 @@ impl KubeTokenReview {
             .timeout(REVIEW_TIMEOUT)
             .build()
             .map_err(|e| format!("token review client: {e}"))?;
-        std::fs::read_to_string(&token_path)
-            .map_err(|e| format!("AC's service account token ({token_path}): {e}"))?;
+        // Readable AND non-empty: an empty file would let AC start, report
+        // ready and then have every review refused.
+        if std::fs::read_to_string(&token_path)
+            .map_err(|e| format!("AC's service account token ({token_path}): {e}"))?
+            .trim()
+            .is_empty()
+        {
+            return Err(format!(
+                "AC's service account token ({token_path}) is empty"
+            ));
+        }
         Ok(Self {
             http,
             url,
@@ -244,6 +254,10 @@ impl TokenReview for KubeTokenReview {
                 tracing::error!(target: "ac.token_review", %error, path = %self.identity_file, "AC's own API server credential file is unreadable");
                 ReviewUnavailable("AC's service account token is unreadable")
             })?;
+        if own_token.trim().is_empty() {
+            tracing::error!(target: "ac.token_review", path = %self.identity_file, "AC's own API server credential file is empty");
+            return Err(ReviewUnavailable("AC's service account token is empty"));
+        }
         let response = self
             .http
             .post(&self.url)
