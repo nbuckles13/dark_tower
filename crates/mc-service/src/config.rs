@@ -635,10 +635,20 @@ impl Config {
             ("AC_ENDPOINT", &self.ac_endpoint),
             ("AC_JWKS_URL", &self.ac_jwks_url),
             ("GC_GRPC_URL", &self.gc_grpc_url),
-            ("MC_GRPC_ADVERTISE_ADDRESS", &self.grpc_advertise_address),
         ] {
             common::tls::require_https(key, url).map_err(ConfigError::PlaintextInternalUrl)?;
         }
+        // What this service registers for its peers to dial is checked here
+        // by the SAME rule they apply on receipt (`https`, a canonical IP
+        // literal, an address a peer can be at), so a value they would refuse
+        // stops startup instead of leaving a pod that looks alive and never
+        // registers.
+        common::tls::require_peer_endpoint(
+            "MC_GRPC_ADVERTISE_ADDRESS",
+            &self.grpc_advertise_address,
+            common::tls::LoopbackPeers::Refused,
+        )
+        .map_err(ConfigError::PlaintextInternalUrl)?;
         Ok(())
     }
 
@@ -1425,6 +1435,27 @@ mod tests {
         );
         let config = Config::from_vars(&vars).expect("config");
         config.require_tls_internal_urls().expect("https passes");
+
+        // The advertised gRPC address is what peers dial: they refuse a host
+        // name, a loopback address or a non-canonical spelling, so this
+        // service refuses to start with one.
+        for refused in [
+            "https://mc-service.dark-tower:50052",
+            "https://localhost:50052",
+            "https://127.0.0.1:50052",
+            "https://10.0.0.5:50052/",
+        ] {
+            let mut bad = vars.clone();
+            bad.insert("MC_GRPC_ADVERTISE_ADDRESS".to_string(), refused.to_string());
+            let err = Config::from_vars(&bad)
+                .expect("loads")
+                .require_tls_internal_urls()
+                .expect_err(refused);
+            assert!(
+                err.to_string().contains("MC_GRPC_ADVERTISE_ADDRESS"),
+                "{err}"
+            );
+        }
 
         for key in [
             "AC_ENDPOINT",

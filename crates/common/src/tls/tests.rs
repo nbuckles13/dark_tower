@@ -763,3 +763,85 @@ async fn http_runs_over_the_listener_and_the_reqwest_builder() {
         .await
         .is_err());
 }
+
+mod peer_endpoints {
+    use super::super::{require_peer_endpoint, LoopbackPeers};
+
+    #[test]
+    fn a_peer_endpoint_is_https_to_an_address_a_peer_can_be_at() {
+        for ok in [
+            "https://10.244.1.7:50052",
+            "https://192.168.3.7:1",
+            "https://[fd00:10:244::7]:50052",
+        ] {
+            assert_eq!(
+                require_peer_endpoint("grpc_endpoint", ok, LoopbackPeers::Refused),
+                Ok(()),
+                "{ok}"
+            );
+        }
+        for bad in [
+            // Not TLS.
+            "http://10.244.1.7:50052",
+            "grpc://10.244.1.7:50052",
+            // A name: the resolver would decide where we connect.
+            "https://mc-service.dark-tower:50052",
+            "https://localhost:50052",
+            // No port, user info, not a URL.
+            "https://10.244.1.7",
+            "https://user@10.244.1.7:50052",
+            "https://",
+            "",
+            // Not the one canonical spelling.
+            "https://10.244.1.7:50052/",
+            "https://10.244.1.7:50052/path",
+            "HTTPS://10.244.1.7:50052",
+            "https://10.244.1.7:0",
+            "https://10.244.1.7:050052",
+            "https://010.244.1.7:50052",
+            "https://[FD00:10:244::7]:50052",
+            "https://[fd00:10:244:0:0:0:0:7]:50052",
+            "https://[::ffff:10.244.1.7]:50052",
+            // Never a peer.
+            "https://127.0.0.1:50052",
+            "https://127.9.9.9:6379",
+            "https://[::1]:50052",
+            "https://[::ffff:127.0.0.1]:50052",
+            "https://169.254.169.254:443",
+            "https://[fe80::1]:50052",
+            "https://0.0.0.0:50052",
+            "https://[::]:50052",
+            "https://224.0.0.1:50052",
+            "https://[ff02::1]:50052",
+            "https://255.255.255.255:50052",
+        ] {
+            let refused = require_peer_endpoint("grpc_endpoint", bad, LoopbackPeers::Refused);
+            let message = refused.expect_err(bad);
+            assert!(message.starts_with("grpc_endpoint "), "{message}");
+            // The message never echoes the endpoint.
+            assert!(bad.len() < 9 || !message.contains(&bad[8..]), "{message}");
+        }
+    }
+
+    #[test]
+    fn allowing_loopback_allows_only_loopback() {
+        for ok in ["https://127.0.0.1:50052", "https://[::1]:50052"] {
+            assert_eq!(
+                require_peer_endpoint("f", ok, LoopbackPeers::Allowed),
+                Ok(()),
+                "{ok}"
+            );
+        }
+        for bad in [
+            "https://169.254.169.254:443",
+            "https://0.0.0.0:50052",
+            "https://localhost:50052",
+            "http://127.0.0.1:50052",
+        ] {
+            assert!(
+                require_peer_endpoint("f", bad, LoopbackPeers::Allowed).is_err(),
+                "{bad}"
+            );
+        }
+    }
+}

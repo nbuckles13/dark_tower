@@ -197,7 +197,8 @@ pub fn rig_with(admission: StreamAdmission, limits: PolicyLimits) -> Rig {
     tokio::spawn(
         HeartbeatSender::new(Arc::clone(&mc), rx, sm.verdict_sink(), 64).run(shutdown.clone()),
     );
-    let svc = MhMediaService::new(sm.clone(), HANDLER_ID.to_string(), limits);
+    let svc = MhMediaService::new(sm.clone(), HANDLER_ID.to_string(), limits)
+        .with_loopback_peer_endpoints(::common::tls::LoopbackPeers::Allowed);
     Rig {
         sm,
         svc,

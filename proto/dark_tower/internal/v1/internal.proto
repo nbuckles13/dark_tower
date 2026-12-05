@@ -489,7 +489,13 @@ enum HealthStatus {
 message RegisterMCRequest {
   string id = 1; // Unique controller ID
   string region = 2; // Deployment region (e.g., "us-east-1")
-  string grpc_endpoint = 3; // gRPC endpoint for GC→MC calls
+  // gRPC endpoint for GC→MC and MH→MC calls. Exactly `https://<ip>:<port>`:
+  // lowercase scheme, a canonical IP literal (no host name), no path, and an
+  // address a peer can be at (never loopback, link-local, unspecified,
+  // multicast or broadcast). Anything else is INVALID_ARGUMENT (ADR-0041).
+  // The dialler also verifies the MC service's certificate before sending
+  // anything.
+  string grpc_endpoint = 3;
   string webtransport_endpoint = 4; // WebTransport endpoint for clients
   uint32 max_meetings = 5; // Maximum concurrent meetings
   uint32 max_participants = 6; // Maximum total participants
@@ -622,6 +628,8 @@ service MediaHandlerService {
 message RegisterMeetingRequest {
   string meeting_id = 1;
   string mc_id = 2;
+  // The registering MC's gRPC endpoint, which MH dials for notifications and
+  // heartbeats. Same form and address rule as RegisterMCRequest.grpc_endpoint.
   string mc_grpc_endpoint = 3;
 
   // The complete forwarding policy for this meeting on this handler.

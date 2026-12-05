@@ -64,7 +64,8 @@ impl GrpcRig {
             session_manager.clone(),
             "mh-test-handler".to_string(),
             policy_limits,
-        );
+        )
+        .with_loopback_peer_endpoints(::common::tls::LoopbackPeers::Allowed);
 
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
 

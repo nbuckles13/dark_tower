@@ -90,12 +90,16 @@ impl AssertionGate {
     }
 
     /// Take one of `source`'s refusals for the current window BEFORE the
-    /// review, or `false` when it has none left. Taken up front, under the
+    /// review, or `None` when it has none left. Taken up front, under the
     /// lock, so requests sent in parallel cannot all pass a check that none of
-    /// them has yet failed. [`Self::release`] gives it back when the attempt
-    /// turns out not to be a counted refusal.
+    /// them has yet failed. The returned slot names the window it was taken
+    /// in; [`Self::release`] gives it back when the attempt turns out not to
+    /// be a counted refusal.
+    ///
+    /// Callers pass a `source` built from a REGISTERED subject, so the map is
+    /// bounded by (addresses x registered clients), not by what tokens claim.
     #[must_use]
-    pub fn try_reserve(&self, source: &str) -> bool {
+    pub fn try_reserve(&self, source: &str) -> Option<ReservedSlot> {
         let mut failures = self.lock();
         if failures.len() > GATE_PRUNE_ABOVE {
             failures.retain(|_, (_, since)| since.elapsed() < self.window);
@@ -107,20 +111,32 @@ impl AssertionGate {
             *entry = (0, std::time::Instant::now());
         }
         if entry.0 >= self.max_failures {
-            return false;
+            return None;
         }
         entry.0 += 1;
-        true
+        Some(ReservedSlot(entry.1))
     }
 
     /// Give back a reservation: the attempt succeeded, or was refused in a way
-    /// that is not held against its source.
-    pub fn release(&self, source: &str) {
-        if let Some(entry) = self.lock().get_mut(source) {
-            entry.0 = entry.0.saturating_sub(1);
+    /// that is not held against its source. A slot from a window that has
+    /// since been replaced is not given back against the new one, and an entry
+    /// that reaches zero is removed.
+    pub fn release(&self, source: &str, slot: ReservedSlot) {
+        let mut failures = self.lock();
+        if let Some(entry) = failures.get_mut(source) {
+            if entry.1 == slot.0 {
+                entry.0 = entry.0.saturating_sub(1);
+                if entry.0 == 0 {
+                    failures.remove(source);
+                }
+            }
         }
     }
 }
+
+/// One reserved refusal, tied to the window it was taken in.
+#[derive(Debug, Clone, Copy)]
+pub struct ReservedSlot(std::time::Instant);
 
 /// The `sub` a token CLAIMS, read without verifying anything.
 ///
@@ -345,24 +361,30 @@ mod tests {
             }
         }
         let gate = AssertionGate::new(Arc::new(Never), 3, Duration::from_secs(60));
-        for _ in 0..3 {
-            assert!(gate.try_reserve("10.0.0.1"));
-        }
+        let slots: Vec<_> = (0..3).map(|_| gate.try_reserve("10.0.0.1")).collect();
+        assert!(slots.iter().all(Option::is_some));
         // Three in hand (in flight, or kept as refusals): no fourth.
-        assert!(!gate.try_reserve("10.0.0.1"));
-        assert!(gate.try_reserve("10.0.0.2"));
+        assert!(gate.try_reserve("10.0.0.1").is_none());
+        assert!(gate.try_reserve("10.0.0.2").is_some());
         // One turned out not to be a counted refusal: its slot comes back.
-        gate.release("10.0.0.1");
-        assert!(gate.try_reserve("10.0.0.1"));
-        assert!(!gate.try_reserve("10.0.0.1"));
+        gate.release("10.0.0.1", slots[0].unwrap());
+        assert!(gate.try_reserve("10.0.0.1").is_some());
+        assert!(gate.try_reserve("10.0.0.1").is_none());
 
-        // The window passing clears it.
+        // A source with nothing held leaves nothing behind.
+        let only = gate.try_reserve("10.0.0.9").unwrap();
+        gate.release("10.0.0.9", only);
+        assert!(!gate.lock().contains_key("10.0.0.9"));
+
+        // The window passing clears it, and a slot from the OLD window is not
+        // given back against the new one.
         let brief = AssertionGate::new(Arc::new(Never), 1, Duration::from_millis(20));
-        assert!(brief.try_reserve("10.0.0.1"));
-        assert!(!brief.try_reserve("10.0.0.1"));
+        let old = brief.try_reserve("10.0.0.1").unwrap();
+        assert!(brief.try_reserve("10.0.0.1").is_none());
         std::thread::sleep(Duration::from_millis(40));
-        assert!(brief.try_reserve("10.0.0.1"));
-        assert!(!brief.try_reserve("10.0.0.1"));
+        assert!(brief.try_reserve("10.0.0.1").is_some());
+        brief.release("10.0.0.1", old);
+        assert!(brief.try_reserve("10.0.0.1").is_none());
     }
 
     #[test]

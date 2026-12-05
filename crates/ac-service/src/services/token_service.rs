@@ -11,7 +11,7 @@ use crate::observability::metrics::{
     record_audit_log_failure, record_client_assertion, record_rate_limit_decision,
 };
 use crate::repositories::{auth_events, service_credentials, signing_keys, users};
-use crate::services::token_review::{self, AssertionGate, Reviewed, TokenReview};
+use crate::services::token_review::{self, AssertionGate, Reviewed};
 use chrono::Utc;
 use common::secret::SecretBox;
 use sqlx::PgPool;
@@ -203,64 +203,29 @@ pub async fn issue_service_token_for_assertion(
     ip_address: Option<&str>,
     user_agent: Option<&str>,
 ) -> Result<TokenResponse, AcError> {
-    // Size first: nothing below parses an oversized body.
-    if assertion.len() > common::jwt::MAX_JWT_SIZE_BYTES {
-        record_client_assertion(AssertionOutcome::Malformed);
-        return Err(AcError::InvalidCredentials);
-    }
-    // The limiter's key: the source address AND the service account the token
-    // claims. Callers that share an address (host tooling behind one forwarded
-    // address) do not share a bucket unless they claim the same account, and a
-    // token that claims nothing registered costs nothing and is never counted.
-    let source = ip_address.and_then(|ip| {
-        token_review::claimed_subject(assertion).map(|subject| format!("{ip}|{subject}"))
-    });
-    // One of the source's refusals is taken BEFORE the review, so parallel
-    // requests cannot all slip past a limit none of them has yet reached.
-    if source.as_deref().is_some_and(|key| !gate.try_reserve(key)) {
-        record_client_assertion(AssertionOutcome::RateLimited);
-        record_rate_limit_decision("rejected");
-        return Err(AcError::RateLimitExceeded);
-    }
-    let result =
-        authenticate_assertion(pool, gate.reviewer(), assertion, ip_address, user_agent).await;
-    // Only a refusal that COST a review and an audit row is held against its
-    // source. Anything else — success, a token refused before the review, AC
-    // unable to ask the cluster, AC's own database — gives the slot back.
-    let counted = matches!(
-        &result,
-        Err((
-            Some(
-                AssertionOutcome::NotAuthenticated
-                    | AssertionOutcome::SubjectMismatch
-                    | AssertionOutcome::Inactive
-            ),
-            _
-        ))
-    );
-    if !counted {
-        if let Some(key) = &source {
-            gate.release(key);
-        }
-    }
-    let credential = match result {
-        Ok(credential) => {
-            record_client_assertion(AssertionOutcome::Accepted);
-            credential
-        }
-        Err((Some(outcome), error)) => {
-            record_client_assertion(outcome);
-            tracing::warn!(
-                target: "ac.token",
-                outcome = outcome.as_str(),
-                "Client assertion refused"
-            );
-            return Err(error);
-        }
-        // AC's own fault (the database): the existing error and database
-        // metrics carry it, and it is no statement about the assertion.
-        Err((None, error)) => return Err(error),
-    };
+    let credential =
+        match authenticate_assertion(pool, gate, assertion, ip_address, user_agent).await {
+            Ok(credential) => {
+                record_client_assertion(AssertionOutcome::Accepted);
+                credential
+            }
+            Err((Some(outcome), error)) => {
+                record_client_assertion(outcome);
+                if outcome == AssertionOutcome::RateLimited {
+                    record_rate_limit_decision("rejected");
+                } else {
+                    tracing::warn!(
+                        target: "ac.token",
+                        outcome = outcome.as_str(),
+                        "Client assertion refused"
+                    );
+                }
+                return Err(error);
+            }
+            // AC's own fault (the database): the existing error and database
+            // metrics carry it, and it is no statement about the assertion.
+            Err((None, error)) => return Err(error),
+        };
     issue_for_credential(
         pool,
         master_key,
@@ -274,7 +239,7 @@ pub async fn issue_service_token_for_assertion(
 
 async fn authenticate_assertion(
     pool: &PgPool,
-    reviewer: &dyn TokenReview,
+    gate: &AssertionGate,
     assertion: &str,
     ip_address: Option<&str>,
     user_agent: Option<&str>,
@@ -294,13 +259,35 @@ async fn authenticate_assertion(
         .map_err(|e| (None, e))?
         .ok_or(refused(AssertionOutcome::UnknownSubject))?;
 
-    let failure = match reviewer.review(assertion).await {
+    // From here a request costs a review and, if refused, an audit row. One
+    // of its source's refusals is taken BEFORE the review, so requests sent in
+    // parallel cannot all slip past a limit none of them has yet reached. The
+    // key is the source address and the REGISTERED subject just looked up, so
+    // its space is bounded by real clients, never by what a token claims.
+    let reservation = ip_address.map(|ip| format!("{ip}|{claimed}"));
+    let reserved = match &reservation {
+        Some(key) => Some(gate.try_reserve(key).ok_or((
+            Some(AssertionOutcome::RateLimited),
+            AcError::RateLimitExceeded,
+        ))?),
+        None => None,
+    };
+    // Given back unless the outcome is a counted refusal (below).
+    let give_back = || {
+        if let (Some(key), Some(slot)) = (&reservation, reserved) {
+            gate.release(key, slot);
+        }
+    };
+
+    let failure = match gate.reviewer().review(assertion).await {
         Err(unavailable) => {
             tracing::error!(
                 target: "ac.token",
                 reason = unavailable.0,
                 "The cluster could not review a client assertion"
             );
+            // AC's failure, not the caller's.
+            give_back();
             return Err((
                 Some(AssertionOutcome::ReviewUnavailable),
                 AcError::Unavailable("Client assertions cannot be validated right now; retry"),
@@ -321,7 +308,10 @@ async fn authenticate_assertion(
         Ok(Reviewed::Authenticated { .. }) if !credential.is_active => {
             (AssertionOutcome::Inactive, "Credential is inactive")
         }
-        Ok(Reviewed::Authenticated { .. }) => return Ok(credential),
+        Ok(Reviewed::Authenticated { .. }) => {
+            give_back();
+            return Ok(credential);
+        }
     };
 
     let (outcome, reason) = failure;

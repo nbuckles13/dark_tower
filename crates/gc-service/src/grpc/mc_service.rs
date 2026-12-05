@@ -205,15 +205,21 @@ impl McService {
     /// Validate the gRPC endpoint an MC registers: bounds, and TLS only
     /// (ADR-0041 §4).
     ///
-    /// GC dials this endpoint with its bearer. What stops a registrant
-    /// pointing GC at an address of its choosing to collect that bearer is not
-    /// an address list but the dial itself: GC sends nothing to an endpoint
-    /// that does not present the MC service's certificate
-    /// (`services::McClient`). An `https://` scheme is required here so the
-    /// registration fails at the source rather than at the first dial.
+    /// GC dials this endpoint with its bearer. What keeps that bearer from an
+    /// address of the registrant's choosing is the dial itself: GC sends
+    /// nothing to an endpoint that does not present the MC service's
+    /// certificate (`services::McClient`). What this check adds is about the
+    /// CONNECTION: `https`, an IP literal (no resolver in the path), and an
+    /// address that can be a peer's — never loopback, link-local, unspecified,
+    /// multicast or broadcast (`common::tls::require_peer_endpoint`).
     fn validate_grpc_endpoint(endpoint: &str) -> Result<(), Status> {
         super::validate_endpoint_bounds(endpoint, "grpc_endpoint")?;
-        common::tls::require_https("grpc_endpoint", endpoint).map_err(Status::invalid_argument)
+        common::tls::require_peer_endpoint(
+            "grpc_endpoint",
+            endpoint,
+            common::tls::LoopbackPeers::Refused,
+        )
+        .map_err(Status::invalid_argument)
     }
 
     /// Validate a client-facing endpoint URL (shape + http/https prefix).
