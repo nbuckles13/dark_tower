@@ -18,12 +18,8 @@ Local development scripts are in `infra/kind/scripts/`. See ADR-0013 for details
 # Start kind cluster with infrastructure
 ./infra/kind/scripts/setup.sh
 
-# Run AC service locally
-export DATABASE_URL="postgresql://darktower:dev_password_change_in_production@localhost:5432/dark_tower"
-cargo run --bin auth-controller
-
-# Telepresence iteration (route cluster traffic to local process)
-./infra/kind/scripts/iterate.sh ac
+# Deploy code or config changes (rolls only what changed)
+./infra/kind/scripts/deploy.sh
 
 # Teardown when done
 ./infra/kind/scripts/teardown.sh

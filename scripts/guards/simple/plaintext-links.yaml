@@ -58,10 +58,6 @@ pending:
     rule: postgres-without-verify-full
     count: 1
     because: "AC DATABASE_URL Secret (row 9)"
-  - file: infra/kind/scripts/iterate.sh
-    rule: postgres-without-verify-full
-    count: 1
-    because: "host-run DATABASE_URL (row 9)"
   - file: infra/kind/scripts/setup.sh
     rule: postgres-without-verify-full
     count: 1

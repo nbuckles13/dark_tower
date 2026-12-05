@@ -8,7 +8,7 @@
 #   2. infra/kind/scripts/deploy.sh     — the APPLICATION: content-tagged images,
 #      the migration Job, the ONE environment root
 #      (infra/kubernetes/overlays/kind/), rolling only what changed
-#   3. host conveniences: Telepresence, port-forwards, access info
+#   3. host conveniences: port-forwards, access info
 #
 # It is NOT what a devloop gate runs: Layer 7 runs the helper's `provision` and
 # `deploy` verbs (ADR-0030), which call provision.sh and deploy.sh directly.
@@ -395,26 +395,6 @@ SQL
     printf 'PROVISIONED_ORG org_id=%s subdomain=%s\n' "$org_id" "$sub"
 }
 
-# Install Telepresence traffic-manager (optional)
-install_telepresence() {
-    log_step "Checking Telepresence..."
-
-    if ! command -v telepresence &> /dev/null; then
-        log_warn "Telepresence CLI not installed. Skipping traffic-manager installation."
-        log_info "Install from: https://www.telepresence.io/docs/latest/install/"
-        log_info "Then use: ./scripts/dev/iterate.sh ac"
-        return 0
-    fi
-
-    # Install traffic-manager if not present
-    if ! ${KUBECTL} get deployment traffic-manager -n ambassador &> /dev/null 2>&1; then
-        log_info "Installing Telepresence traffic-manager..."
-        telepresence helm install || log_warn "Failed to install traffic-manager (may already exist)"
-    else
-        log_info "Telepresence traffic-manager already installed."
-    fi
-}
-
 # Setup port-forwards
 setup_port_forwards() {
     log_step "Setting up port-forwards (running in background)..."
@@ -527,16 +507,6 @@ print_access_info() {
     echo "    -d '{\"grant_type\":\"client_credentials\",\"client_assertion_type\":\"urn:ietf:params:oauth:client-assertion-type:jwt-bearer\",\"client_assertion\":\"'\"\$(kubectl create token gc-service -n dark-tower --audience ${sa_audience})\"'\",\"scope\":\"service.write.mc\"}'"
     echo "  (a token for GC, obtained as GC's service account)"
     echo ""
-    echo "Local Development (Telepresence):"
-    echo ""
-    echo "  To iterate on AC service locally while connected to the cluster:"
-    echo "    ./scripts/dev/iterate.sh ac"
-    echo ""
-    echo "  This will:"
-    echo "    - Scale down in-cluster AC pods"
-    echo "    - Route cluster traffic to your local cargo run"
-    echo "    - Auto-restore cluster state on Ctrl+C"
-    echo ""
     echo "View Logs & Metrics:"
     echo ""
     echo "  Open http://localhost:${p_grafana} (Grafana)"
@@ -583,7 +553,6 @@ main() {
     [[ "${AUTO_YES}" != "true" ]] || yes=(--yes)
     DT_CALLER=setup.sh "${SCRIPT_DIR}/provision.sh" "${yes[@]}"
     DT_CALLER=setup.sh "${SCRIPT_DIR}/deploy.sh"
-    install_telepresence
     setup_port_forwards
     print_access_info
 }

@@ -171,7 +171,7 @@ The dev cluster has two layers with different lifecycles (ADR-0038), and `setup.
    node lacks it; PostgreSQL and Redis; database migrations as an in-cluster Job
    (`db-migrate-<hash>`); seed the test + demo organizations; the OTel collector; the ONE
    environment root (services, collector, observability stack); wait for every rollout.
-3. Port-forwarding, Telepresence and the access summary (host conveniences).
+3. Port-forwarding and the access summary (host conveniences).
 
 **To deploy code or config changes: `./infra/kind/scripts/deploy.sh`** (from the devloop
 container: `dev-cluster deploy`). Only workloads whose image or configuration actually changed
@@ -179,9 +179,9 @@ roll; nothing is restarted unconditionally. `deploy.sh` refuses a cluster whose 
 missing, half-built or stale, naming `provision.sh`. Out-of-band `kubectl` edits are
 overwritten by the next deploy — the tree is the source of truth.
 
-**Note**: the services ARE deployed in-cluster by deploy.sh. The "Deploy AC Service" section
-below covers running AC *locally* instead (cargo or Telepresence) for fast iteration —
-that is an alternative to the in-cluster pod, not a required step.
+**Note**: the services run in-cluster, deployed by deploy.sh. Running a service from source
+outside the cluster is not supported (ADR-0041: every service needs the cluster's internal CA,
+a certificate issued by it, and — for GC, MC and MH — a Kubernetes service account token).
 
 > Running the **browser client** against this cluster has its own runbook:
 > `docs/runbooks/client-dev-local.md` (two-machine Windows/WSL2 topology, first-run failure modes).
@@ -205,30 +205,18 @@ After setup completes, services are available at:
 - Loki datasource
 - AC Service dashboard
 
-### 3. Run AC Service
+### 3. Iterate on a service
 
-The setup script deploys infrastructure only. You run the AC service separately.
-
-**Option A: Run locally with cargo** (recommended - fast iteration)
+The services run in the cluster. After a code or config change:
 
 ```bash
-# Set environment variables
-export DATABASE_URL="postgresql://darktower:dev_password_change_in_production@localhost:5432/dark_tower"
-export AC_MASTER_KEY="$(./scripts/generate-master-key.sh)"
-
-# Run the service (available at http://localhost:8082)
-cargo run --bin auth-controller
+./infra/kind/scripts/deploy.sh
 ```
 
-- Sub-second rebuilds with `cargo build`
-- Metrics appear in Grafana (Prometheus scrapes localhost:8082)
-- Logs go to stdout (standard Rust development experience)
-
-**Option B: Run it in the cluster** (full K8s observability)
-
-The in-cluster AC is what deploy.sh deploys. After a code change, roll it with
-`./infra/kind/scripts/deploy.sh` (logs land in Loki). (Skaffold was retired by
-ADR-0038: it was a second, drifted deploy path that could not run the migration Job.)
+Only the workloads whose image or configuration changed roll; logs land in Loki and metrics in
+Prometheus. There is no host-run mode: a service cannot start without the cluster's internal
+CA, a certificate issued by it and (for GC, MC and MH) a Kubernetes service account token
+(ADR-0041). (Skaffold was retired by ADR-0038, and the Telepresence `iterate.sh` by ADR-0041.)
 
 ### 4. View Logs and Metrics
 
