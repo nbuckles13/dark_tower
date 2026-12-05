@@ -98,7 +98,7 @@ tokens they already use, now requested per recipient.** There are no client cert
     name of the service class it expects, from config. An MC endpoint must present the
     `mc-service` certificate whatever IP it is at.
   - Host-side clients that reach a service through a port-forward (env-tests, `deploy.sh`,
-    the Vite proxy, `iterate.sh` host-run) follow the same rule: they dial the forwarded
+    the Vite proxy) follow the same rule: they dial the forwarded
     address and verify the service's DNS name. No `localhost` SAN is issued and verification
     is never switched off.
 
@@ -160,8 +160,9 @@ Kubernetes service account token instead of `client_id` / `client_secret`:
 - AC's NetworkPolicy gains egress to the Kubernetes API server, and AC's ServiceAccount is
   bound to `system:auth-delegator`.
 - Clients that are not pods keep client secrets: the bootstrap admin and clients created
-  through the admin API (env-tests, operators). `iterate.sh` host-run mode obtains a service
-  account token with `kubectl create token`.
+  through the admin API (env-tests, operators). There is no host-run mode for a service:
+  `iterate.sh` was deleted (2026-12-05) rather than taught to borrow cluster credentials.
+  Tooling that needs a service's token asks the cluster for one (`kubectl create token`).
 
 The service account token names the pod, but AC does not copy that into the issued token:
 instance identity stays deferred. Adding it later is a change to AC alone.
@@ -299,7 +300,7 @@ listener's probes and Prometheus scrape config, manifests, tests, runbooks and T
 | 5 | MC and MH gRPC listeners (50052, 50053) on TLS: GC → MC, MC → MH and MH → MC dials verify the expected service class at a pod IP (`MC_GRPC_TLS_NAME`, `MH_GRPC_TLS_NAME`); registered gRPC endpoints are `https` only; GC's internal MH endpoint allowlists (`GC_MH_GRPC_ALLOWED_*`) deleted and ADR-0039 §7 amended; MC and MH TLS metrics, alerts, dashboards and runbooks; S6 and RegisterMC TODO entries updated | ✅ Done | S6: encryption and class authentication closed; instance identity stays deferred. The env-tests reach MH gRPC with their own verifying connector (`cluster::connect_internal_grpc`) |
 | 6 | MC and MH health/metrics listeners (8081, 8083) on TLS with the class certificate; kubelet probes `scheme: HTTPS`; Prometheus scrapes verify the service name at the pod IP; MC and MH runbook commands are the working TLS form | ✅ Done | No env-test or browser test reads these ports directly (they go through Prometheus), so no client code changed. With this row every TCP listener of the four services is TLS |
 | 7 | One token per recipient (§3): GC, MC and MH each run one token manager per service they call, requesting that recipient's scope alone; AC refuses to issue a `service.write.*` scope together with any other | ✅ Done | Caller-side scope names live once in `common::jwt` (`SCOPE_CALL_*`); each recipient's required scope is pinned to them by a test |
-| 8 | Service account authentication (§3): ServiceAccounts for AC, GC, MC, MH; AC accepts a service account token as a client assertion, validates it by TokenReview, and matches the client record by `subject` (schema: a subject or a secret hash, never both; never `default`; unique); AC's `system:auth-delegator` binding and API-server egress; projected token mounts (audience `ac-service`); GC/MC/MH token managers read the token file; their client secrets, Secrets and seeded hashes deleted; `iterate.sh` uses `kubectl create token` | ✅ Done | Decisions made in implementation: no lockout on this path, and a secret guessed at a service-account client is treated as an unknown client (so nobody can lock a service out); a token that does not claim a registered subject is refused without asking the API server; TokenReview unavailable is 503, with `ac_client_assertions_total{outcome}` and an alert; the wire format stays JSON; subject records are still seeded by SQL in Kind (the admin API does not create them) |
+| 8 | Service account authentication (§3): ServiceAccounts for AC, GC, MC, MH; AC accepts a service account token as a client assertion, validates it by TokenReview, and matches the client record by `subject` (schema: a subject or a secret hash, never both; never `default`; unique); AC's `system:auth-delegator` binding and API-server egress; projected token mounts (audience `ac-service`); GC/MC/MH token managers read the token file; their client secrets, Secrets and seeded hashes deleted | ✅ Done | Decisions made in implementation: no lockout on this path, and a secret guessed at a service-account client is treated as an unknown client (so nobody can lock a service out); a token that does not claim a registered subject is refused without asking the API server; TokenReview unavailable is 503, with `ac_client_assertions_total{outcome}` and an alert; the wire format stays JSON; subject records are still seeded by SQL in Kind (the admin API does not create them) |
 | 9 | Postgres: server TLS and key permissions; clients on `verify-full`; db-migrate image with a TLS backend; reload sidecar | ❌ Pending | |
 | 10 | Redis | ❌ Pending | |
 | 11 | OTLP, Prometheus/Grafana/Loki/Promtail, node-exporter, kube-state-metrics | ❌ Pending | |

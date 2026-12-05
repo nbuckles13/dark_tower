@@ -525,7 +525,7 @@ create_ac_secrets() {
     # Dev HMAC key for correlation hashing (ADR-0011); REQUIRED by AC — it no
     # longer falls back to 32 zero bytes. DISTINCT from MASTER_KEY (key
     # separation: never one value as both the key-encryption key and the HMAC
-    # key); bytes 32..63. Same value as iterate.sh's local run. It keys only
+    # key); bytes 32..63. It keys only
     # log-field correlation HMACs, so nothing persisted depends on it.
     # Existing clusters must re-run this provisioning before deploying AC.
     local HASH_SECRET="ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8="

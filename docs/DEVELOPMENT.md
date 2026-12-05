@@ -2,7 +2,7 @@
 
 This guide helps you set up your local development environment for Dark Tower.
 
-> **Recommended**: For full local development with a kind cluster, Prometheus, Grafana, and Loki, see [LOCAL_DEVELOPMENT.md](LOCAL_DEVELOPMENT.md). This provides production parity and the `iterate.sh` workflow for fast development.
+> **Recommended**: For full local development with a kind cluster, Prometheus, Grafana, and Loki, see [LOCAL_DEVELOPMENT.md](LOCAL_DEVELOPMENT.md). The services run in that cluster; there is no host-run mode for them (ADR-0041), so the `cargo run` and `http://localhost` instructions that remain in this guide describe a configuration that no longer starts — see the note under "Environment Variables".
 
 ## Prerequisites
 
@@ -189,18 +189,16 @@ cargo test
 cargo clippy -- -W clippy::pedantic
 ```
 
-### 5. Run Individual Components
+### 5. Run the services
+
+The services (AC, GC, MC, MH) run in the Kind cluster, not with `cargo run` on the host:
 
 ```bash
-# Global Controller
-cargo run --bin global-controller
-
-# Meeting Controller
-cargo run --bin meeting-controller
-
-# Media Handler
-cargo run --bin media-handler
+./infra/kind/scripts/setup.sh    # first time: cluster, platform, application
+./infra/kind/scripts/deploy.sh   # after a change: rolls only what changed
 ```
+
+See [LOCAL_DEVELOPMENT.md](LOCAL_DEVELOPMENT.md).
 
 ### 6. Set Up the Client
 
@@ -476,7 +474,7 @@ See guard script comments and `docs/specialist-knowledge/security/` for the stan
 
 ## Environment Variables
 
-> **Since ADR-0041 a service cannot run without a cluster behind it.** Every internal listener serves TLS with a certificate from the cluster's internal CA, every internal client verifies against that CA's bundle, and GC, MC and MH authenticate to AC with a Kubernetes service account token that AC has the cluster's API server validate. None of that exists on a bare machine. The supported way to run one service from source is `infra/kind/scripts/iterate.sh <service>` against a Kind cluster: it copies the class certificate and CA bundle out of the cluster, obtains a service account token with `kubectl create token`, and points the keys below at them. The blocks below list what each service reads; the `INTERNAL_TLS_*`, `INTERNAL_CA_BUNDLE_PATH`, `AC_TOKEN_REVIEW_*` and `AC_CLIENT_ASSERTION_PATH` values in them only work with material from a cluster.
+> **Since ADR-0041 a service cannot run without a cluster behind it.** Every internal listener serves TLS with a certificate from the cluster's internal CA, every internal client verifies against that CA's bundle, and GC, MC and MH authenticate to AC with a Kubernetes service account token that AC has the cluster's API server validate. None of that exists on a bare machine, and there is no supported host-run mode: iterate by deploying to the Kind cluster (`./infra/kind/scripts/deploy.sh` rolls only what changed). The blocks below list what each service reads; the `INTERNAL_TLS_*`, `INTERNAL_CA_BUNDLE_PATH`, `AC_TOKEN_REVIEW_*` and `AC_CLIENT_ASSERTION_PATH` values in them only work with material from a cluster.
 
 <!-- ANCHOR (DRY): the required-variable set in the per-service blocks below
      mirrors crates/<svc>/src/config.rs::Config::from_vars() — specifically its
@@ -564,47 +562,9 @@ cargo run --bin auth-controller
 
 #### Service Registration Workflow
 
-Before other services (GC, MC, MH) can authenticate, they must be registered with Auth Controller to receive OAuth 2.0 credentials.
+GC, MC and MH are not registered with a client secret (ADR-0041). Each runs in the cluster as its own Kubernetes ServiceAccount and authenticates to Auth Controller with its pod's service account token; AC's client record for each names that service account. In Kind those records are written by `infra/kind/scripts/deploy.sh` (`seed_test_data`).
 
-**1. Start Auth Controller**:
-```bash
-cargo run --bin auth-controller
-```
-
-**2. Register a service** through the admin API, with a token for the bootstrap admin
-client (start AC with `AC_BOOTSTRAP_ADMIN_CLIENT_ID` and `AC_BOOTSTRAP_ADMIN_CLIENT_SECRET`
-set; the secret is 32-72 bytes — see `docs/runbooks/ac-service-deployment.md`, "Bootstrap
-admin client"):
-```bash
-ADMIN_TOKEN=$(curl -sf -X POST http://localhost:8082/api/v1/auth/service/token \
-  -H 'Content-Type: application/json' \
-  -d "{\"grant_type\":\"client_credentials\",\"client_id\":\"$AC_BOOTSTRAP_ADMIN_CLIENT_ID\",\"client_secret\":\"$AC_BOOTSTRAP_ADMIN_CLIENT_SECRET\"}" \
-  | jq -r .accessToken)
-curl -sf -X POST http://localhost:8082/api/v1/admin/clients \
-  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"service_type":"global-controller","region":"us-west-1"}'
-```
-
-This returns `client_id` and `client_secret`. Save these to the service's `.env`:
-```bash
-# Global Controller .env
-AC_CLIENT_ID=<generated-client-id>
-AC_CLIENT_SECRET=<generated-client-secret>
-AC_URL=http://localhost:8082
-```
-
-**3. Start the service**:
-```bash
-# Service automatically acquires token on startup using client credentials
-cargo run --bin global-controller
-```
-
-**Manual registration** (without script):
-```bash
-curl -X POST http://localhost:8082/api/v1/admin/services/register \
-  -H "Content-Type: application/json" \
-  -d '{"service_type": "meeting-controller", "region": "us-west-1"}'
-```
+Clients that are not pods — a test, an operator — are created through AC's admin API with a token for the bootstrap admin client, and do receive a `client_id` and `client_secret`: see `docs/runbooks/ac-service-deployment.md`, "Bootstrap admin client".
 
 ### Global Controller
 

@@ -812,7 +812,7 @@ mod tests {
 
     #[test]
     fn scope() {
-        assert!(in_scope("infra/kind/scripts/iterate.sh"));
+        assert!(in_scope("infra/kind/scripts/deploy.sh"));
         assert!(in_scope("scripts/layer7.sh"));
         assert!(in_scope("crates/env-tests/src/canary.rs"));
         assert!(in_scope("packages/web-app/e2e/fixtures.ts"));
