@@ -504,7 +504,7 @@ print_access_info() {
     echo "  curl --cacert /tmp/dt-ca.pem --connect-to ${AC_TLS_NAME}:${p_ac}:localhost:${p_ac} \\"
     echo "    -X POST https://${AC_TLS_NAME}:${p_ac}/api/v1/auth/service/token \\"
     echo "    -H 'Content-Type: application/json' \\"
-    echo "    -d '{\"grant_type\":\"client_credentials\",\"client_assertion_type\":\"urn:ietf:params:oauth:client-assertion-type:jwt-bearer\",\"client_assertion\":\"'\"\$(kubectl create token gc-service -n dark-tower --audience ${sa_audience})\"'\",\"scope\":\"service.write.mc\"}'"
+    echo "    -d '{\"grantType\":\"client_credentials\",\"clientAssertionType\":\"urn:ietf:params:oauth:client-assertion-type:jwt-bearer\",\"clientAssertion\":\"'\"\$(kubectl create token gc-service -n dark-tower --audience ${sa_audience})\"'\",\"scope\":\"service.write.mc\"}'"
     echo "  (a token for GC, obtained as GC's service account)"
     echo ""
     echo "View Logs & Metrics:"

@@ -92,14 +92,24 @@ impl AssertionGate {
     /// Take one of `source`'s refusals for the current window BEFORE the
     /// review, or `None` when it has none left. Taken up front, under the
     /// lock, so requests sent in parallel cannot all pass a check that none of
-    /// them has yet failed. The returned slot names the window it was taken
-    /// in; [`Self::release`] gives it back when the attempt turns out not to
-    /// be a counted refusal.
+    /// them has yet failed.
+    ///
+    /// The slot stays taken for the rest of the window UNLESS the returned
+    /// [`Reservation`] is released: a review that started is counted as a
+    /// refusal by default, including when the caller disconnects before the
+    /// answer, so abandoning requests is not a way to avoid being counted.
+    /// [`Reservation::release`] gives it back for the two outcomes that are
+    /// not the caller's failure: success, and AC being unable to ask the
+    /// cluster.
+    ///
+    /// In-flight requests therefore count against the allowance too. One pod
+    /// makes at most two token requests at once (one per recipient), well
+    /// inside the allowance; the source address is the pod's own.
     ///
     /// Callers pass a `source` built from a REGISTERED subject, so the map is
     /// bounded by (addresses x registered clients), not by what tokens claim.
     #[must_use]
-    pub fn try_reserve(&self, source: &str) -> Option<ReservedSlot> {
+    pub fn try_reserve(&self, source: &str) -> Option<Reservation<'_>> {
         let mut failures = self.lock();
         if failures.len() > GATE_PRUNE_ABOVE {
             failures.retain(|_, (_, since)| since.elapsed() < self.window);
@@ -114,17 +124,20 @@ impl AssertionGate {
             return None;
         }
         entry.0 += 1;
-        Some(ReservedSlot(entry.1))
+        Some(Reservation {
+            gate: self,
+            source: source.to_owned(),
+            window: entry.1,
+        })
     }
 
-    /// Give back a reservation: the attempt succeeded, or was refused in a way
-    /// that is not held against its source. A slot from a window that has
-    /// since been replaced is not given back against the new one, and an entry
-    /// that reaches zero is removed.
-    pub fn release(&self, source: &str, slot: ReservedSlot) {
+    /// Give a slot back. A slot from a window that has since been replaced is
+    /// not given back against the new one, and an entry that reaches zero is
+    /// removed.
+    fn release(&self, source: &str, window: std::time::Instant) {
         let mut failures = self.lock();
         if let Some(entry) = failures.get_mut(source) {
-            if entry.1 == slot.0 {
+            if entry.1 == window {
                 entry.0 = entry.0.saturating_sub(1);
                 if entry.0 == 0 {
                     failures.remove(source);
@@ -134,9 +147,21 @@ impl AssertionGate {
     }
 }
 
-/// One reserved refusal, tied to the window it was taken in.
-#[derive(Debug, Clone, Copy)]
-pub struct ReservedSlot(std::time::Instant);
+/// One of a source's refusals, taken before a review. It stays taken unless
+/// [`Self::release`] is called.
+#[must_use = "a reservation is a counted refusal unless released"]
+pub struct Reservation<'a> {
+    gate: &'a AssertionGate,
+    source: String,
+    window: std::time::Instant,
+}
+
+impl Reservation<'_> {
+    /// The attempt was not a refusal of the token: give the slot back.
+    pub fn release(self) {
+        self.gate.release(&self.source, self.window);
+    }
+}
 
 /// The `sub` a token CLAIMS, read without verifying anything.
 ///
@@ -361,20 +386,27 @@ mod tests {
             }
         }
         let gate = AssertionGate::new(Arc::new(Never), 3, Duration::from_secs(60));
-        let slots: Vec<_> = (0..3).map(|_| gate.try_reserve("10.0.0.1")).collect();
-        assert!(slots.iter().all(Option::is_some));
-        // Three in hand (in flight, or kept as refusals): no fourth.
-        assert!(gate.try_reserve("10.0.0.1").is_none());
-        assert!(gate.try_reserve("10.0.0.2").is_some());
-        // One turned out not to be a counted refusal: its slot comes back.
-        gate.release("10.0.0.1", slots[0].unwrap());
-        assert!(gate.try_reserve("10.0.0.1").is_some());
+        // Three reviews started and never released (refused, or abandoned by
+        // the caller mid-review): all three are counted...
+        for _ in 0..3 {
+            drop(gate.try_reserve("10.0.0.1"));
+        }
+        // ...so there is no fourth, for that source only.
         assert!(gate.try_reserve("10.0.0.1").is_none());
 
-        // A source with nothing held leaves nothing behind.
-        let only = gate.try_reserve("10.0.0.9").unwrap();
-        gate.release("10.0.0.9", only);
-        assert!(!gate.lock().contains_key("10.0.0.9"));
+        // A released slot (success, or AC unable to ask the cluster) comes
+        // back, and a source with nothing held leaves nothing behind.
+        gate.try_reserve("10.0.0.2").unwrap().release();
+        assert!(!gate.lock().contains_key("10.0.0.2"));
+        let in_flight: Vec<_> = (0..3).map(|_| gate.try_reserve("10.0.0.3")).collect();
+        assert!(
+            gate.try_reserve("10.0.0.3").is_none(),
+            "in flight count too"
+        );
+        for slot in in_flight {
+            slot.unwrap().release();
+        }
+        assert!(gate.try_reserve("10.0.0.3").is_some());
 
         // The window passing clears it, and a slot from the OLD window is not
         // given back against the new one.
@@ -382,8 +414,8 @@ mod tests {
         let old = brief.try_reserve("10.0.0.1").unwrap();
         assert!(brief.try_reserve("10.0.0.1").is_none());
         std::thread::sleep(Duration::from_millis(40));
-        assert!(brief.try_reserve("10.0.0.1").is_some());
-        brief.release("10.0.0.1", old);
+        drop(brief.try_reserve("10.0.0.1").unwrap());
+        old.release();
         assert!(brief.try_reserve("10.0.0.1").is_none());
     }
 

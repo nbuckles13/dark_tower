@@ -285,11 +285,11 @@ mod tests {
         };
 
         let json = serde_json::to_string(&request).unwrap();
-        assert!(json.contains("\"participant_type\":\"member\""));
+        assert!(json.contains("\"participantType\":\"member\""));
         assert!(json.contains("\"role\":\"participant\""));
-        assert!(json.contains("\"ttl_seconds\":900"));
+        assert!(json.contains("\"ttlSeconds\":900"));
         // home_org_id is always present (required by AC)
-        assert!(json.contains("home_org_id"));
+        assert!(json.contains("homeOrgId"));
     }
 
     #[test]
@@ -306,8 +306,8 @@ mod tests {
         };
 
         let json = serde_json::to_string(&request).unwrap();
-        assert!(json.contains("home_org_id"));
-        assert!(json.contains("\"participant_type\":\"external\""));
+        assert!(json.contains("homeOrgId"));
+        assert!(json.contains("\"participantType\":\"external\""));
     }
 
     #[test]
@@ -322,14 +322,14 @@ mod tests {
         };
 
         let json = serde_json::to_string(&request).unwrap();
-        assert!(json.contains("\"display_name\":\"Test Guest\""));
-        assert!(json.contains("\"waiting_room\":true"));
-        assert!(json.contains("\"ttl_seconds\":900"));
+        assert!(json.contains("\"displayName\":\"Test Guest\""));
+        assert!(json.contains("\"waitingRoom\":true"));
+        assert!(json.contains("\"ttlSeconds\":900"));
     }
 
     #[test]
     fn test_token_response_deserialization() {
-        let json = r#"{"token":"eyJ...","expires_in":900}"#;
+        let json = r#"{"token":"eyJ...","expiresIn":900}"#;
         let response: TokenResponse = serde_json::from_str(json).unwrap();
         assert_eq!(response.token, "eyJ...");
         assert_eq!(response.expires_in, 900);
@@ -360,7 +360,7 @@ mod tests {
 
         let response_body = serde_json::json!({
             "token": "eyJ.test.token",
-            "expires_in": 900
+            "expiresIn": 900
         });
 
         Mock::given(method("POST"))
@@ -635,7 +635,7 @@ mod tests {
 
         let response_body = serde_json::json!({
             "token": "eyJ.guest.token",
-            "expires_in": 900
+            "expiresIn": 900
         });
 
         Mock::given(method("POST"))

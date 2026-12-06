@@ -54,7 +54,7 @@ async fn ac_client_meeting_token_request_carries_active_span_traceparent() {
         .and(path("/api/v1/auth/internal/meeting-token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "token": "eyJ.test.token",
-            "expires_in": 900
+            "expiresIn": 900
         })))
         .mount(&mock_server)
         .await;
@@ -130,7 +130,7 @@ async fn ac_client_guest_token_request_carries_active_span_traceparent() {
         .and(path("/api/v1/auth/internal/guest-token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "token": "eyJ.guest.token",
-            "expires_in": 900
+            "expiresIn": 900
         })))
         .mount(&mock_server)
         .await;

@@ -94,9 +94,9 @@ async fn token_response(
         .client()
         .post(format!("{}/api/v1/auth/service/token", server.url()))
         .json(&json!({
-            "grant_type": "client_credentials",
-            "client_id": client_id,
-            "client_secret": client_secret,
+            "grantType": "client_credentials",
+            "clientId": client_id,
+            "clientSecret": client_secret,
         }))
         .send()
         .await?)
@@ -187,15 +187,15 @@ async fn admin_created_client_is_issued_tokens_with_its_narrowed_scopes(
         .client()
         .post(format!("{}/api/v1/admin/clients", server.url()))
         .bearer_auth(&admin)
-        .json(&json!({ "service_type": "media-handler" }))
+        .json(&json!({ "serviceType": "media-handler" }))
         .send()
         .await?
         .error_for_status()?
         .json()
         .await?;
     let id = string_field(&created, "id")?;
-    let client_id = string_field(&created, "client_id")?;
-    let client_secret = string_field(&created, "client_secret")?;
+    let client_id = string_field(&created, "clientId")?;
+    let client_secret = string_field(&created, "clientSecret")?;
 
     for scopes in [vec!["service.write.gc"], vec![]] {
         let response = server
@@ -231,7 +231,7 @@ async fn admin_api_cannot_create_an_auth_admin_client(pool: PgPool) -> Result<()
             .client()
             .post(format!("{}{path}", server.url()))
             .bearer_auth(&admin)
-            .json(&json!({ "service_type": BOOTSTRAP_ADMIN_SERVICE_TYPE }))
+            .json(&json!({ "serviceType": BOOTSTRAP_ADMIN_SERVICE_TYPE }))
             .send()
             .await?;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
@@ -352,7 +352,7 @@ async fn admin_api_cannot_revoke_the_configured_bootstrap_admin(
         .client()
         .post(format!("{}/api/v1/admin/clients", server.url()))
         .bearer_auth(&admin)
-        .json(&json!({ "service_type": "media-handler" }))
+        .json(&json!({ "serviceType": "media-handler" }))
         .send()
         .await?
         .error_for_status()?
@@ -451,14 +451,14 @@ async fn ephemeral_sweep_leaves_the_bootstrap_admin_alone(
         .client()
         .post(format!("{}/api/v1/admin/clients", server.url()))
         .bearer_auth(&admin)
-        .json(&json!({ "service_type": "media-handler", "ephemeral": true }))
+        .json(&json!({ "serviceType": "media-handler", "ephemeral": true }))
         .send()
         .await?
         .error_for_status()?
         .json()
         .await?;
-    let client_id = string_field(&created, "client_id")?;
-    let client_secret = string_field(&created, "client_secret")?;
+    let client_id = string_field(&created, "clientId")?;
+    let client_secret = string_field(&created, "clientSecret")?;
 
     let swept: Value = server
         .client()

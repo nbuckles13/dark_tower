@@ -76,10 +76,10 @@ async fn test_key_rotation_during_validation(pool: PgPool) -> Result<(), anyhow:
         "Rotation should be successful"
     );
 
-    let new_key_id = rotation_body["new_key_id"]
+    let new_key_id = rotation_body["newKeyId"]
         .as_str()
         .expect("Should have new_key_id");
-    let _old_key_id = rotation_body["old_key_id"]
+    let _old_key_id = rotation_body["oldKeyId"]
         .as_str()
         .expect("Should have old_key_id");
 
@@ -326,7 +326,7 @@ async fn test_jwks_updates_after_rotation(pool: PgPool) -> Result<(), anyhow::Er
     assert_eq!(rotate_response.status(), StatusCode::OK);
 
     let rotation_body: serde_json::Value = rotate_response.json().await?;
-    let new_key_id = rotation_body["new_key_id"]
+    let new_key_id = rotation_body["newKeyId"]
         .as_str()
         .expect("Should have new_key_id");
 
@@ -386,9 +386,9 @@ async fn test_force_rotation_under_load(pool: PgPool) -> Result<(), anyhow::Erro
             let _ = reqwest::Client::new()
                 .post(format!("{}/api/v1/auth/service/token", server_url))
                 .json(&serde_json::json!({
-                    "client_id": format!("background-client-{}", i),
-                    "client_secret": "test-secret-12345",
-                    "grant_type": "client_credentials"
+                    "clientId": format!("background-client-{}", i),
+                    "clientSecret": "test-secret-12345",
+                    "grantType": "client_credentials"
                 }))
                 .send()
                 .await;

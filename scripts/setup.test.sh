@@ -2216,10 +2216,10 @@ esac
 [[ -z "\${STUB_AC_DOWN:-}" ]] || down
 case "\$method \$path" in
   "POST /api/v1/auth/service/token")
-    if [[ "\$body" == '{"grant_type":"client_credentials","client_id":"${D4_ADMIN_ID}","client_secret":"${D4_ADMIN_SECRET}"}' ]]; then
+    if [[ "\$body" == '{"grantType":"client_credentials","clientId":"${D4_ADMIN_ID}","clientSecret":"${D4_ADMIN_SECRET}"}' ]]; then
       [[ -z "\${STUB_AC_ADMIN_TOKEN_CODE:-}" ]] || answer "\${STUB_AC_ADMIN_TOKEN_CODE}" '{"error":"x"}'
       answer 200 '{"accessToken":"${D4_ADMIN_TOKEN}","tokenType":"Bearer","expiresIn":900}'
-    elif [[ "\$body" == '{"grant_type":"client_credentials","client_id":"${D4_CLIENT_ID}","client_secret":"${D4_CLIENT_SECRET}"}' ]]; then
+    elif [[ "\$body" == '{"grantType":"client_credentials","clientId":"${D4_CLIENT_ID}","clientSecret":"${D4_CLIENT_SECRET}"}' ]]; then
       [[ -z "\${STUB_AC_CLIENT_TOKEN_CODE:-}" ]] || answer "\${STUB_AC_CLIENT_TOKEN_CODE}" '{"error":"x"}'
       answer 200 '{"accessToken":"${D4_GC_TOKEN}","tokenType":"Bearer","expiresIn":900}'
     fi
@@ -2227,14 +2227,14 @@ case "\$method \$path" in
   "POST /api/v1/admin/clients")
     bearer '${D4_ADMIN_TOKEN}'
     [[ -z "\${STUB_AC_CREATE_CODE:-}" ]] || answer "\${STUB_AC_CREATE_CODE}" '{"error":"x"}'
-    [[ "\$body" == '{"service_type":"media-handler","ephemeral":true}' ]] || answer 400 '{"error":"bad_request"}'
+    [[ "\$body" == '{"serviceType":"media-handler","ephemeral":true}' ]] || answer 400 '{"error":"bad_request"}'
     : > "${MARK}/ac.created"
-    answer 200 '{"id":"${D4_CLIENT_UUID}","client_id":"${D4_CLIENT_ID}","client_secret":"${D4_CLIENT_SECRET}","service_type":"media-handler","scopes":["service.write.mc","service.write.gc"],"ephemeral":'"\${STUB_AC_CREATED_EPHEMERAL:-true}"'}' ;;
+    answer 200 '{"id":"${D4_CLIENT_UUID}","clientId":"${D4_CLIENT_ID}","clientSecret":"${D4_CLIENT_SECRET}","serviceType":"media-handler","scopes":["service.write.mc","service.write.gc"],"ephemeral":'"\${STUB_AC_CREATED_EPHEMERAL:-true}"'}' ;;
   "PUT /api/v1/admin/clients/${D4_CLIENT_UUID}")
     bearer '${D4_ADMIN_TOKEN}'
     [[ -z "\${STUB_AC_NARROW_CODE:-}" ]] || answer "\${STUB_AC_NARROW_CODE}" '{"error":"x"}'
     [[ "\$body" == '{"scopes":["service.write.gc"]}' ]] || answer 400 '{"error":"bad_request"}'
-    answer 200 '{"id":"${D4_CLIENT_UUID}","client_id":"${D4_CLIENT_ID}","service_type":"media-handler","scopes":["service.write.gc"],"is_active":true}' ;;
+    answer 200 '{"id":"${D4_CLIENT_UUID}","clientId":"${D4_CLIENT_ID}","serviceType":"media-handler","scopes":["service.write.gc"],"isActive":true}' ;;
   "DELETE /api/v1/admin/clients/"*)
     bearer '${D4_ADMIN_TOKEN}'
     [[ -z "\${STUB_AC_REVOKE_CODE:-}" ]] || answer "\${STUB_AC_REVOKE_CODE}" '{"error":"x"}'
@@ -2730,7 +2730,7 @@ assert_rc "mh-removed-ac-calls-verified-for-the-service" 5 "$(grep -c -- "--cace
 assert_rc "mh-removed-gc-call-verified-for-the-service" 1 "$(grep -c -- "--cacert /dev/fd/[0-9]* --connect-to gc-service.dark-tower.svc.cluster.local:${D8C_GC##*:}:${D8C_GC#https://} ${D8C_GC_TLS}/" "${MARK}/curl.argv" 2>/dev/null)"
 # The client is an EPHEMERAL media-handler narrowed to exactly GC's fleet-read scope (the stub
 # refuses any other create/narrow body with a 400, which would fail the wait).
-assert_status "mh-removed-client-type" 'POST {"service_type":"media-handler","ephemeral":true}' "$(cat "${MARK}/curl.bodies" 2>/dev/null)"
+assert_status "mh-removed-client-type" 'POST {"serviceType":"media-handler","ephemeral":true}' "$(cat "${MARK}/curl.bodies" 2>/dev/null)"
 assert_status "mh-removed-client-narrowed" 'PUT {"scopes":["service.write.gc"]}' "$(cat "${MARK}/curl.bodies" 2>/dev/null)"
 # No bundle = no AC call at all (never an unverified one): the wait fails naming it.
 settle STUB_CA_BUNDLE_ABSENT=1
@@ -2875,8 +2875,8 @@ assert_no_marker "mh-removed-exit-trap-idle-no-http" "$MARK" "curl.calls"
 # SECRET DISCIPLINE, over EVERY case above: neither secret and neither token appears in anything
 # deploy printed, nor in the argv of any command it ran (curl, kubectl, mh.sh). Positive
 # controls: both secrets DID travel (on curl's stdin), and the output/argv records are non-empty.
-assert_status "mh-removed-admin-secret-sent-on-stdin" "\"client_secret\":\"${D4_ADMIN_SECRET}\"" "$(cat "$D8C_BODIES")"
-assert_status "mh-removed-client-secret-sent-on-stdin" "\"client_secret\":\"${D4_CLIENT_SECRET}\"" "$(cat "$D8C_BODIES")"
+assert_status "mh-removed-admin-secret-sent-on-stdin" "\"clientSecret\":\"${D4_ADMIN_SECRET}\"" "$(cat "$D8C_BODIES")"
+assert_status "mh-removed-client-secret-sent-on-stdin" "\"clientSecret\":\"${D4_CLIENT_SECRET}\"" "$(cat "$D8C_BODIES")"
 assert_status "mh-removed-outputs-recorded" "$D8C_TOKEN_LINE" "$(cat "$D8C_OUT")"
 assert_status "mh-removed-argv-recorded" "/api/v1/media-handlers/selectable" "$(cat "$D8C_ARGV")"
 for sec in admin-secret:"$D4_ADMIN_SECRET" client-secret:"$D4_CLIENT_SECRET" admin-token:"$D4_ADMIN_TOKEN" gc-token:"$D4_GC_TOKEN"; do

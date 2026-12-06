@@ -217,7 +217,7 @@ ac $AC/metrics | grep ac_key_rotation_last_success_timestamp
 # First, get an admin token
 export ADMIN_TOKEN=$(ac -X POST $AC/api/v1/auth/service/token \
   -H "Content-Type: application/json" \
-  -d '{"client_id":"admin-client","client_secret":"<admin-secret>","grant_type":"client_credentials","scope":"admin:keys"}' \
+  -d '{"clientId":"admin-client","clientSecret":"<admin-secret>","grantType":"client_credentials","scope":"admin:keys"}' \
   | jq -r '.accessToken')
 
 # Trigger rotation
@@ -424,7 +424,7 @@ kubectl exec -it -n dark-tower deployment/ac-service -- date
 # recipient per token; omitting it is 400 for a client that holds several)
 TOKEN=$(ac -X POST $AC/api/v1/auth/service/token \
   -H "Content-Type: application/json" \
-  -d "{\"client_id\":\"$CLIENT_ID\",\"client_secret\":\"$CLIENT_SECRET\",\"grant_type\":\"client_credentials\",\"scope\":\"$SCOPE\"}" \
+  -d "{\"clientId\":\"$CLIENT_ID\",\"clientSecret\":\"$CLIENT_SECRET\",\"grantType\":\"client_credentials\",\"scope\":\"$SCOPE\"}" \
   | jq -r '.accessToken')
 
 # Decode token (use jwt.io or jwt-cli)
@@ -654,7 +654,7 @@ To obtain a token as a service, from a machine with cluster access:
 ```bash
 SA_TOKEN=$(kubectl create token mc-service -n dark-tower --audience ac-service)
 ac -X POST $AC/api/v1/auth/service/token -H 'Content-Type: application/json' \
-  -d "{\"grant_type\":\"client_credentials\",\"client_assertion_type\":\"urn:ietf:params:oauth:client-assertion-type:jwt-bearer\",\"client_assertion\":\"$SA_TOKEN\",\"scope\":\"service.write.mh\"}"
+  -d "{\"grantType\":\"client_credentials\",\"clientAssertionType\":\"urn:ietf:params:oauth:client-assertion-type:jwt-bearer\",\"clientAssertion\":\"$SA_TOKEN\",\"scope\":\"service.write.mh\"}"
 ```
 
 ---
@@ -862,7 +862,7 @@ kubectl exec -it -n dark-tower deployment/ac-service -- sh -c 'psql $DATABASE_UR
 # 3. Generate admin token for rotation
 export ADMIN_TOKEN=$(ac -X POST $AC/api/v1/auth/service/token \
   -H "Content-Type: application/json" \
-  -d '{"client_id":"admin-client","client_secret":"'"$ADMIN_SECRET"'","grant_type":"client_credentials","scope":"admin:keys"}' \
+  -d '{"clientId":"admin-client","clientSecret":"'"$ADMIN_SECRET"'","grantType":"client_credentials","scope":"admin:keys"}' \
   | jq -r '.accessToken')
 
 # 4. Trigger emergency rotation

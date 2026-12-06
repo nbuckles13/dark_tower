@@ -22,6 +22,7 @@ pub const MEETING_TOKEN_MAX_TTL_SECONDS: u32 = 900;
 ///
 /// Sent by GC to `POST /api/v1/auth/internal/meeting-token`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MeetingTokenRequest {
     /// User ID of the participant.
     pub subject_user_id: Uuid,
@@ -57,6 +58,7 @@ pub struct MeetingTokenRequest {
 ///
 /// Sent by GC to `POST /api/v1/auth/internal/guest-token`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GuestTokenRequest {
     /// CSPRNG-generated guest identifier.
     pub guest_id: Uuid,
@@ -81,6 +83,7 @@ pub struct GuestTokenRequest {
 
 /// Response from AC for token requests.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TokenResponse {
     /// The issued JWT token.
     pub token: String,
@@ -301,7 +304,7 @@ mod tests {
 
         let json = serde_json::to_string(&request).unwrap();
         assert!(
-            json.contains("home_org_id"),
+            json.contains("homeOrgId"),
             "home_org_id must always be present in serialized output"
         );
     }
@@ -309,10 +312,10 @@ mod tests {
     #[test]
     fn test_meeting_token_request_defaults_on_minimal_json() {
         let json = serde_json::json!({
-            "subject_user_id": "550e8400-e29b-41d4-a716-446655440001",
-            "meeting_id": "550e8400-e29b-41d4-a716-446655440002",
-            "meeting_org_id": "550e8400-e29b-41d4-a716-446655440003",
-            "home_org_id": "550e8400-e29b-41d4-a716-446655440004"
+            "subjectUserId": "550e8400-e29b-41d4-a716-446655440001",
+            "meetingId": "550e8400-e29b-41d4-a716-446655440002",
+            "meetingOrgId": "550e8400-e29b-41d4-a716-446655440003",
+            "homeOrgId": "550e8400-e29b-41d4-a716-446655440004"
         })
         .to_string();
 
@@ -356,10 +359,10 @@ mod tests {
     #[test]
     fn test_guest_token_request_defaults_on_minimal_json() {
         let json = serde_json::json!({
-            "guest_id": "550e8400-e29b-41d4-a716-446655440001",
-            "display_name": "Alice",
-            "meeting_id": "550e8400-e29b-41d4-a716-446655440002",
-            "meeting_org_id": "550e8400-e29b-41d4-a716-446655440003"
+            "guestId": "550e8400-e29b-41d4-a716-446655440001",
+            "displayName": "Alice",
+            "meetingId": "550e8400-e29b-41d4-a716-446655440002",
+            "meetingOrgId": "550e8400-e29b-41d4-a716-446655440003"
         })
         .to_string();
 

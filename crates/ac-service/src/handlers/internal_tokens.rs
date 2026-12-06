@@ -390,14 +390,14 @@ mod tests {
     #[test]
     fn test_meeting_token_request_deserialization() {
         let json = r#"{
-            "subject_user_id": "550e8400-e29b-41d4-a716-446655440001",
-            "meeting_id": "550e8400-e29b-41d4-a716-446655440002",
-            "meeting_org_id": "550e8400-e29b-41d4-a716-446655440003",
-            "home_org_id": "550e8400-e29b-41d4-a716-446655440004",
-            "participant_type": "member",
+            "subjectUserId": "550e8400-e29b-41d4-a716-446655440001",
+            "meetingId": "550e8400-e29b-41d4-a716-446655440002",
+            "meetingOrgId": "550e8400-e29b-41d4-a716-446655440003",
+            "homeOrgId": "550e8400-e29b-41d4-a716-446655440004",
+            "participantType": "member",
             "role": "host",
             "capabilities": ["video", "audio", "screen_share"],
-            "ttl_seconds": 600
+            "ttlSeconds": 600
         }"#;
 
         let req: MeetingTokenRequest = serde_json::from_str(json).expect("Should deserialize");
@@ -414,10 +414,10 @@ mod tests {
     #[test]
     fn test_meeting_token_request_defaults() {
         let json = r#"{
-            "subject_user_id": "550e8400-e29b-41d4-a716-446655440001",
-            "meeting_id": "550e8400-e29b-41d4-a716-446655440002",
-            "meeting_org_id": "550e8400-e29b-41d4-a716-446655440003",
-            "home_org_id": "550e8400-e29b-41d4-a716-446655440004"
+            "subjectUserId": "550e8400-e29b-41d4-a716-446655440001",
+            "meetingId": "550e8400-e29b-41d4-a716-446655440002",
+            "meetingOrgId": "550e8400-e29b-41d4-a716-446655440003",
+            "homeOrgId": "550e8400-e29b-41d4-a716-446655440004"
         }"#;
 
         let req: MeetingTokenRequest = serde_json::from_str(json).expect("Should deserialize");
@@ -431,12 +431,12 @@ mod tests {
     #[test]
     fn test_guest_token_request_deserialization() {
         let json = r#"{
-            "guest_id": "550e8400-e29b-41d4-a716-446655440001",
-            "display_name": "Alice Guest",
-            "meeting_id": "550e8400-e29b-41d4-a716-446655440002",
-            "meeting_org_id": "550e8400-e29b-41d4-a716-446655440003",
-            "waiting_room": false,
-            "ttl_seconds": 300
+            "guestId": "550e8400-e29b-41d4-a716-446655440001",
+            "displayName": "Alice Guest",
+            "meetingId": "550e8400-e29b-41d4-a716-446655440002",
+            "meetingOrgId": "550e8400-e29b-41d4-a716-446655440003",
+            "waitingRoom": false,
+            "ttlSeconds": 300
         }"#;
 
         let req: GuestTokenRequest = serde_json::from_str(json).expect("Should deserialize");
@@ -448,10 +448,10 @@ mod tests {
     #[test]
     fn test_guest_token_request_defaults() {
         let json = r#"{
-            "guest_id": "550e8400-e29b-41d4-a716-446655440001",
-            "display_name": "Alice Guest",
-            "meeting_id": "550e8400-e29b-41d4-a716-446655440002",
-            "meeting_org_id": "550e8400-e29b-41d4-a716-446655440003"
+            "guestId": "550e8400-e29b-41d4-a716-446655440001",
+            "displayName": "Alice Guest",
+            "meetingId": "550e8400-e29b-41d4-a716-446655440002",
+            "meetingOrgId": "550e8400-e29b-41d4-a716-446655440003"
         }"#;
 
         let req: GuestTokenRequest = serde_json::from_str(json).expect("Should deserialize");
@@ -475,7 +475,7 @@ mod tests {
 
         let json = serde_json::to_string(&response).expect("Should serialize");
         assert!(json.contains("\"token\""));
-        assert!(json.contains("\"expires_in\":900"));
+        assert!(json.contains("\"expiresIn\":900"));
     }
 
     #[test]

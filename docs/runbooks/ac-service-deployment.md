@@ -667,7 +667,7 @@ ADMIN_SECRET=$(jq -r '.data.AC_BOOTSTRAP_ADMIN_CLIENT_SECRET | @base64d' <<<"$AD
 unset ADMIN_JSON
 ADMIN_TOKEN=$(ac -f -X POST $AC/api/v1/auth/service/token \
   -H 'Content-Type: application/json' \
-  -d "{\"grant_type\":\"client_credentials\",\"client_id\":\"$ADMIN_ID\",\"client_secret\":\"$ADMIN_SECRET\"}" \
+  -d "{\"grantType\":\"client_credentials\",\"clientId\":\"$ADMIN_ID\",\"clientSecret\":\"$ADMIN_SECRET\"}" \
   | jq -r .accessToken)
 ```
 
@@ -1062,7 +1062,7 @@ ac -i $AC/ready
 # HTTP/1.1 200 OK
 # Content-Type: application/json
 #
-# {"status":"ready","database":"healthy","signing_key":"available"}
+# {"status":"ready","database":"healthy","signingKey":"available"}
 
 # Kill port-forward
 kill %1
@@ -1134,8 +1134,8 @@ jq '.keys[0].kid' # Should match pattern: auth-{cluster}-{year}-{seq}
 **Prerequisites:**
 - A service client's credentials. No test client is seeded: create one through the admin
   API with a bootstrap admin token ([Bootstrap admin client](#bootstrap-admin-client)):
-  `ac -f -X POST $AC/api/v1/admin/clients -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' -d '{"service_type":"media-handler"}'`
-  returns `client_id` and `client_secret` (shown once).
+  `ac -f -X POST $AC/api/v1/admin/clients -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' -d '{"serviceType":"media-handler"}'`
+  returns `clientId` and `clientSecret` (shown once).
 
 **Test with existing credentials:**
 
@@ -1149,7 +1149,7 @@ kubectl port-forward -n dark-tower ac-service-0 8082:8082 &
 # 400 INVALID_REQUEST.
 ac -i -X POST $AC/api/v1/auth/service/token \
   -u "$CLIENT_ID:$CLIENT_SECRET" \
-  -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials","scope":"service.write.gc"}'
+  -H 'Content-Type: application/json' -d '{"grantType":"client_credentials","scope":"service.write.gc"}'
 
 # Expected response:
 # HTTP/1.1 200 OK
@@ -1179,7 +1179,7 @@ kill %1
 # Extract accessToken from response
 ACCESS_TOKEN=$(ac -X POST $AC/api/v1/auth/service/token \
   -u "$CLIENT_ID:$CLIENT_SECRET" \
-  -H 'Content-Type: application/json' -d '{"grant_type":"client_credentials","scope":"service.write.gc"}' | jq -r '.accessToken')
+  -H 'Content-Type: application/json' -d '{"grantType":"client_credentials","scope":"service.write.gc"}' | jq -r '.accessToken')
 
 # Decode JWT header (without verification)
 echo $ACCESS_TOKEN | cut -d. -f1 | base64 -d 2>/dev/null | jq .

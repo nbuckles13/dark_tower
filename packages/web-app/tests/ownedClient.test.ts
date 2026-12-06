@@ -53,9 +53,9 @@ function scripted(script: ReadonlyArray<{ status: number; body: unknown }>): {
 
 const created = {
   id: '11111111-1111-1111-1111-111111111111',
-  client_id: 'svc-abc',
-  client_secret: CLIENT_SECRET,
-  service_type: 'media-handler',
+  clientId: 'svc-abc',
+  clientSecret: CLIENT_SECRET,
+  serviceType: 'media-handler',
   ephemeral: true,
 };
 
@@ -80,16 +80,16 @@ describe('createOwnedClient (twin of AuthClient::create_owned_client)', () => {
         url: `${AC}/api/v1/auth/service/token`,
         auth: undefined,
         body: {
-          grant_type: 'client_credentials',
-          client_id: 'admin-id',
-          client_secret: ADMIN_SECRET,
+          grantType: 'client_credentials',
+          clientId: 'admin-id',
+          clientSecret: ADMIN_SECRET,
         },
       },
       {
         method: 'POST',
         url: `${AC}/api/v1/admin/clients`,
         auth: 'Bearer admin-token',
-        body: { service_type: 'media-handler', ephemeral: true },
+        body: { serviceType: 'media-handler', ephemeral: true },
       },
       {
         method: 'PUT',
@@ -197,13 +197,13 @@ describe('createOwnedClient (twin of AuthClient::create_owned_client)', () => {
   test('a create response with an id but another field missing is revoked', async () => {
     const { deps, seen } = scripted([
       { status: 200, body: { accessToken: 'admin-token' } },
-      { status: 201, body: { ...created, service_type: undefined } },
+      { status: 201, body: { ...created, serviceType: undefined } },
       { status: 200, body: { deleted: true } },
     ]);
     const err = (await createOwnedClient(deps, 'media-handler', []).catch(
       (e: unknown) => e,
     )) as Error;
-    expect(err.message).toContain('`service_type`');
+    expect(err.message).toContain('`serviceType`');
     expect(err.message).toContain(`The half-made client ${created.id} was revoked`);
     expect(err.message).not.toContain(CLIENT_SECRET);
     expect(seen.map((r) => `${r.method} ${r.url}`)).toEqual([
@@ -227,9 +227,9 @@ describe('issueOwnedClientToken', () => {
     const { deps, seen } = scripted([{ status: 200, body: { accessToken: 'svc-token' } }]);
     expect(await issueOwnedClientToken(deps, client)).toBe('svc-token');
     expect(seen[0]?.body).toEqual({
-      grant_type: 'client_credentials',
-      client_id: 'svc-abc',
-      client_secret: CLIENT_SECRET,
+      grantType: 'client_credentials',
+      clientId: 'svc-abc',
+      clientSecret: CLIENT_SECRET,
     });
   });
 

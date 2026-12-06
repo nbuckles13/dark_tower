@@ -178,7 +178,7 @@ async fn test_auth_flow_e2e() {
         .post(&format!("{}/api/v1/auth/service/token", server.url()))
         .basic_auth("client-id", Some("secret"))
         .json(&serde_json::json!({
-            "grant_type": "client_credentials"
+            "grantType": "client_credentials"
         }))
         .send()
         .await

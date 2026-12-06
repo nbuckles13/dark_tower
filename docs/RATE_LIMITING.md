@@ -217,7 +217,7 @@ for i in {1..10}; do
   curl -w "\n%{http_code}\n" \
     -X POST https://auth.example.com/api/v1/auth/service/token \
     -H "Content-Type: application/json" \
-    -d '{"grant_type":"client_credentials","client_id":"test","client_secret":"test"}'
+    -d '{"grantType":"client_credentials","clientId":"test","clientSecret":"test"}'
   sleep 0.1
 done
 ```
@@ -231,7 +231,7 @@ for i in {1..6}; do
   curl -w "\n%{http_code}\n" \
     -X POST https://auth.example.com/api/v1/auth/service/token \
     -H "Content-Type: application/json" \
-    -d '{"grant_type":"client_credentials","client_id":"valid-client-id","client_secret":"WRONG_SECRET"}'
+    -d '{"grantType":"client_credentials","clientId":"valid-client-id","clientSecret":"WRONG_SECRET"}'
   sleep 1
 done
 ```

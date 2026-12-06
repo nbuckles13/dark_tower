@@ -264,19 +264,15 @@ async fn authenticate_assertion(
     // parallel cannot all slip past a limit none of them has yet reached. The
     // key is the source address and the REGISTERED subject just looked up, so
     // its space is bounded by real clients, never by what a token claims.
-    let reservation = ip_address.map(|ip| format!("{ip}|{claimed}"));
-    let reserved = match &reservation {
-        Some(key) => Some(gate.try_reserve(key).ok_or((
+    // Counted against the source unless released below. A request the caller
+    // abandons mid-review is therefore counted: walking away is not a way to
+    // have a refused token reviewed for free.
+    let reservation = match ip_address {
+        Some(ip) => Some(gate.try_reserve(&format!("{ip}|{claimed}")).ok_or((
             Some(AssertionOutcome::RateLimited),
             AcError::RateLimitExceeded,
         ))?),
         None => None,
-    };
-    // Given back unless the outcome is a counted refusal (below).
-    let give_back = || {
-        if let (Some(key), Some(slot)) = (&reservation, reserved) {
-            gate.release(key, slot);
-        }
     };
 
     let failure = match gate.reviewer().review(assertion).await {
@@ -286,8 +282,10 @@ async fn authenticate_assertion(
                 reason = unavailable.0,
                 "The cluster could not review a client assertion"
             );
-            // AC's failure, not the caller's.
-            give_back();
+            // AC's failure, not the caller's: the slot is given back.
+            if let Some(reservation) = reservation {
+                reservation.release();
+            }
             return Err((
                 Some(AssertionOutcome::ReviewUnavailable),
                 AcError::Unavailable("Client assertions cannot be validated right now; retry"),
@@ -309,10 +307,15 @@ async fn authenticate_assertion(
             (AssertionOutcome::Inactive, "Credential is inactive")
         }
         Ok(Reviewed::Authenticated { .. }) => {
-            give_back();
+            if let Some(reservation) = reservation {
+                reservation.release();
+            }
             return Ok(credential);
         }
     };
+    // A counted refusal: it cost a review and costs an audit row. The
+    // reservation is simply not released.
+    drop(reservation);
 
     let (outcome, reason) = failure;
     if let Err(e) = auth_events::log_event(

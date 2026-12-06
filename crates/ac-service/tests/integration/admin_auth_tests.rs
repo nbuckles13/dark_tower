@@ -28,7 +28,7 @@ async fn test_admin_endpoint_requires_authentication(pool: PgPool) -> Result<(),
     let response = client
         .post(format!("{}/api/v1/admin/services/register", server.url()))
         .json(&serde_json::json!({
-            "service_type": "global-controller",
+            "serviceType": "global-controller",
             "region": "us-west-2"
         }))
         .send()
@@ -70,7 +70,7 @@ async fn test_admin_endpoint_rejects_invalid_token(pool: PgPool) -> Result<(), a
         .post(format!("{}/api/v1/admin/services/register", server.url()))
         .header("Authorization", "InvalidFormat some-random-token")
         .json(&serde_json::json!({
-            "service_type": "global-controller",
+            "serviceType": "global-controller",
         }))
         .send()
         .await?;
@@ -107,7 +107,7 @@ async fn test_admin_endpoint_rejects_garbage_token(pool: PgPool) -> Result<(), a
         .post(format!("{}/api/v1/admin/services/register", server.url()))
         .bearer_auth("not-a-valid-jwt-token")
         .json(&serde_json::json!({
-            "service_type": "meeting-controller",
+            "serviceType": "meeting-controller",
         }))
         .send()
         .await?;
@@ -153,7 +153,7 @@ async fn test_admin_endpoint_rejects_insufficient_scope(pool: PgPool) -> Result<
         .post(format!("{}/api/v1/admin/services/register", server.url()))
         .bearer_auth(&token)
         .json(&serde_json::json!({
-            "service_type": "media-handler",
+            "serviceType": "media-handler",
         }))
         .send()
         .await?;
@@ -207,7 +207,7 @@ async fn test_admin_endpoint_accepts_valid_admin_token(pool: PgPool) -> Result<(
         .post(format!("{}/api/v1/admin/services/register", server.url()))
         .bearer_auth(&admin_token)
         .json(&serde_json::json!({
-            "service_type": "global-controller",
+            "serviceType": "global-controller",
             "region": "us-east-1"
         }))
         .send()
@@ -226,7 +226,7 @@ async fn test_admin_endpoint_accepts_valid_admin_token(pool: PgPool) -> Result<(
         .post(format!("{}/api/v1/admin/services/register", server.url()))
         .bearer_auth(&admin_token)
         .json(&serde_json::json!({
-            "service_type": "meeting-controller",
+            "serviceType": "meeting-controller",
         }))
         .send()
         .await?;
@@ -235,15 +235,15 @@ async fn test_admin_endpoint_accepts_valid_admin_token(pool: PgPool) -> Result<(
 
     let body: serde_json::Value = response.json().await?;
     assert!(
-        body["client_id"].is_string(),
+        body["clientId"].is_string(),
         "Response should include client_id"
     );
     assert!(
-        body["client_secret"].is_string(),
+        body["clientSecret"].is_string(),
         "Response should include client_secret"
     );
     assert_eq!(
-        body["service_type"].as_str(),
+        body["serviceType"].as_str(),
         Some("meeting-controller"),
         "Response should include service_type"
     );
@@ -280,7 +280,7 @@ async fn test_admin_endpoint_accepts_scope_bearing_token_without_service_type(
         .post(format!("{}/api/v1/admin/services/register", server.url()))
         .bearer_auth(&token)
         .json(&serde_json::json!({
-            "service_type": "global-controller",
+            "serviceType": "global-controller",
         }))
         .send()
         .await?;
@@ -347,7 +347,7 @@ async fn test_admin_endpoint_rejects_expired_token(pool: PgPool) -> Result<(), a
         .post(format!("{}/api/v1/admin/services/register", server.url()))
         .bearer_auth(&expired_token)
         .json(&serde_json::json!({
-            "service_type": "global-controller",
+            "serviceType": "global-controller",
         }))
         .send()
         .await?;
@@ -400,7 +400,7 @@ async fn test_admin_endpoint_rejects_wrong_signature(pool: PgPool) -> Result<(),
         .post(format!("{}/api/v1/admin/services/register", server.url()))
         .bearer_auth(&tampered_token)
         .json(&serde_json::json!({
-            "service_type": "meeting-controller",
+            "serviceType": "meeting-controller",
         }))
         .send()
         .await?;
@@ -446,7 +446,7 @@ async fn test_admin_endpoint_accepts_multiple_scopes(pool: PgPool) -> Result<(),
         .post(format!("{}/api/v1/admin/services/register", server.url()))
         .bearer_auth(&multi_scope_token)
         .json(&serde_json::json!({
-            "service_type": "media-handler",
+            "serviceType": "media-handler",
         }))
         .send()
         .await?;
@@ -485,7 +485,7 @@ async fn test_admin_endpoint_scope_case_sensitive(pool: PgPool) -> Result<(), an
         .post(format!("{}/api/v1/admin/services/register", server.url()))
         .bearer_auth(&wrong_case_token)
         .json(&serde_json::json!({
-            "service_type": "global-controller",
+            "serviceType": "global-controller",
         }))
         .send()
         .await?;
@@ -532,7 +532,7 @@ async fn test_admin_endpoint_rejects_scope_prefix_suffix(
         .post(format!("{}/api/v1/admin/services/register", server.url()))
         .bearer_auth(&suffix_token)
         .json(&serde_json::json!({
-            "service_type": "global-controller",
+            "serviceType": "global-controller",
         }))
         .send()
         .await?;
@@ -552,7 +552,7 @@ async fn test_admin_endpoint_rejects_scope_prefix_suffix(
         .post(format!("{}/api/v1/admin/services/register", server.url()))
         .bearer_auth(&prefix_token)
         .json(&serde_json::json!({
-            "service_type": "meeting-controller",
+            "serviceType": "meeting-controller",
         }))
         .send()
         .await?;
@@ -613,7 +613,7 @@ mod admin_clients {
             .client()
             .post(format!("{}/api/v1/admin/clients", f.server.url()))
             .bearer_auth(&f.admin)
-            .json(&json!({ "service_type": service_type }))
+            .json(&json!({ "serviceType": service_type }))
             .send()
             .await?;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -626,8 +626,8 @@ mod admin_clients {
         };
         Ok(Client {
             id: field("id"),
-            client_id: field("client_id"),
-            secret: field("client_secret"),
+            client_id: field("clientId"),
+            secret: field("clientSecret"),
         })
     }
 
@@ -666,15 +666,15 @@ mod admin_clients {
     ) -> Result<reqwest::Response, anyhow::Error> {
         let body = match scope {
             Some(scope) => json!({
-                "grant_type": "client_credentials",
-                "client_id": client_id,
-                "client_secret": secret,
+                "grantType": "client_credentials",
+                "clientId": client_id,
+                "clientSecret": secret,
                 "scope": scope,
             }),
             None => json!({
-                "grant_type": "client_credentials",
-                "client_id": client_id,
-                "client_secret": secret,
+                "grantType": "client_credentials",
+                "clientId": client_id,
+                "clientSecret": secret,
             }),
         };
         Ok(f.server
@@ -702,7 +702,7 @@ mod admin_clients {
             .as_object()
             .map(|o| o.keys().collect())
             .unwrap_or_default();
-        assert!(!keys.iter().any(|k| *k == "client_secret"), "body: {body}");
+        assert!(!keys.iter().any(|k| *k == "clientSecret"), "body: {body}");
         assert!(
             keys.iter().all(|k| !k.contains("hash")),
             "body has a hash key: {body}"
@@ -785,8 +785,8 @@ mod admin_clients {
         let f = fixture(pool).await?;
         let c = create_client(&f, "global-controller").await?;
         let body = get_detail(&f, &c.id).await?;
-        assert_eq!(body["client_id"], c.client_id.as_str());
-        assert_eq!(body["is_active"], true);
+        assert_eq!(body["clientId"], c.client_id.as_str());
+        assert_eq!(body["isActive"], true);
         assert_no_secret_keys(&body);
         Ok(())
     }
@@ -861,7 +861,7 @@ mod admin_clients {
 
         // Soft delete: still readable, inactive.
         let detail = get_detail(&f, &c.id).await?;
-        assert_eq!(detail["is_active"], false);
+        assert_eq!(detail["isActive"], false);
 
         // Repeat DELETE: 200, no new audit row.
         let before = total_events(f.server.pool()).await?;
@@ -882,7 +882,7 @@ mod admin_clients {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(total_events(f.server.pool()).await? - before, 1);
         let detail = get_detail(&f, &c.id).await?;
-        assert_eq!(detail["is_active"], false);
+        assert_eq!(detail["isActive"], false);
         assert_eq!(detail["scopes"], json!([]));
 
         // Its credentials no longer get a token — and the refusal is the same
@@ -928,7 +928,7 @@ mod admin_clients {
             entry.is_some(),
             "deactivated client missing from list: {list}"
         );
-        assert_eq!(entry.unwrap_or_default()["is_active"], false);
+        assert_eq!(entry.unwrap_or_default()["isActive"], false);
 
         let scopes_before = get_detail(&f, &c.id).await?["scopes"].clone();
         let before = total_events(f.server.pool()).await?;
@@ -951,7 +951,7 @@ mod admin_clients {
         assert_eq!(reason.as_deref(), Some("scope_not_permitted"));
         let detail = get_detail(&f, &c.id).await?;
         assert_eq!(detail["scopes"], scopes_before);
-        assert_eq!(detail["is_active"], false);
+        assert_eq!(detail["isActive"], false);
         Ok(())
     }
 
@@ -966,11 +966,11 @@ mod admin_clients {
             .await?;
         assert_eq!(resp.status(), StatusCode::OK);
         let body: Value = resp.json().await?;
-        let new_secret = body["client_secret"]
+        let new_secret = body["clientSecret"]
             .as_str()
             .unwrap_or_default()
             .to_string();
-        assert_eq!(body["client_id"], c.client_id.as_str());
+        assert_eq!(body["clientId"], c.client_id.as_str());
         assert!(!new_secret.is_empty() && new_secret != c.secret);
 
         // Exactly one audit row, secret-free.
@@ -1054,7 +1054,7 @@ mod admin_clients {
         let body: Value = resp.json().await?;
         assert_eq!(body["error"]["code"], "CONFLICT");
         assert_eq!(body["error"]["message"], "client is deactivated");
-        assert!(body.get("client_secret").is_none());
+        assert!(body.get("clientSecret").is_none());
 
         let hash_after: (String,) = sqlx::query_as(
             "SELECT client_secret_hash FROM service_credentials WHERE credential_id = $1::uuid",
@@ -1246,7 +1246,7 @@ mod admin_clients {
                 .client()
                 .post(format!("{}{}", f.server.url(), path))
                 .bearer_auth(&f.admin)
-                .json(&json!({ "service_type": "echo-me-back" }))
+                .json(&json!({ "serviceType": "echo-me-back" }))
                 .send()
                 .await?;
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
@@ -1303,7 +1303,7 @@ mod admin_clients {
             .client()
             .post(format!("{}/api/v1/admin/clients", f.server.url()))
             .bearer_auth(&f.admin)
-            .json(&json!({ "service_type": "media-handler" }))
+            .json(&json!({ "serviceType": "media-handler" }))
             .send()
             .await?;
         assert_eq!(cache_control(&created).as_deref(), Some("no-store"));
@@ -1351,7 +1351,7 @@ mod admin_clients {
             .client()
             .post(format!("{}/api/v1/admin/clients", f.server.url()))
             .bearer_auth(&f.admin)
-            .json(&json!({ "service_type": "media-handler", "ephemeral": true }))
+            .json(&json!({ "serviceType": "media-handler", "ephemeral": true }))
             .send()
             .await?;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1369,8 +1369,8 @@ mod admin_clients {
         };
         Ok(Client {
             id: field("id"),
-            client_id: field("client_id"),
-            secret: field("client_secret"),
+            client_id: field("clientId"),
+            secret: field("clientSecret"),
         })
     }
 
@@ -1407,7 +1407,7 @@ mod admin_clients {
             .client()
             .post(format!("{}/api/v1/admin/clients", f.server.url()))
             .bearer_auth(&f.admin)
-            .json(&json!({ "service_type": "media-handler" }))
+            .json(&json!({ "serviceType": "media-handler" }))
             .send()
             .await?;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1432,7 +1432,7 @@ mod admin_clients {
             .client()
             .post(format!("{}/api/v1/admin/clients", f.server.url()))
             .bearer_auth(&f.admin)
-            .json(&json!({ "service_type": "media-handler", "ephemeral": "yes" }))
+            .json(&json!({ "serviceType": "media-handler", "ephemeral": "yes" }))
             .send()
             .await?;
         assert!(resp.status().is_client_error(), "got {}", resp.status());
@@ -1482,7 +1482,7 @@ mod admin_clients {
             .await?;
         assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 
-        assert_eq!(get_detail(&f, &c.id).await?["is_active"], true);
+        assert_eq!(get_detail(&f, &c.id).await?["isActive"], true);
         let events = total_events(f.server.pool()).await?;
         // The one token issued above is the only new event.
         assert_eq!(events - before, 1, "no revocation was audited");
@@ -1524,7 +1524,7 @@ mod admin_clients {
 
         for c in [&first, &second] {
             let detail = get_detail(&f, &c.id).await?;
-            assert_eq!(detail["is_active"], false);
+            assert_eq!(detail["isActive"], false);
             assert_eq!(detail["ephemeral"], true);
             let (metadata,): (Value,) = sqlx::query_as(
                 "SELECT metadata FROM auth_events WHERE credential_id = $1::uuid \
@@ -1545,7 +1545,7 @@ mod admin_clients {
         }
         // The service client: active, not ephemeral, still issued tokens.
         let detail = get_detail(&f, &service.id).await?;
-        assert_eq!(detail["is_active"], true);
+        assert_eq!(detail["isActive"], true);
         assert_eq!(detail["ephemeral"], false);
         let issued = service_token(
             &f,

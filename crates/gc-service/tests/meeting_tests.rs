@@ -104,7 +104,7 @@ impl TestMeetingServer {
             .and(header("Authorization", "Bearer test-token"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSJ9.test-meeting-token",
-                "expires_in": 900
+                "expiresIn": 900
             })))
             .mount(&mock_server)
             .await;
@@ -115,7 +115,7 @@ impl TestMeetingServer {
             .and(header("Authorization", "Bearer test-token"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSJ9.test-guest-token",
-                "expires_in": 900
+                "expiresIn": 900
             })))
             .mount(&mock_server)
             .await;
@@ -2362,7 +2362,7 @@ async fn test_same_org_join_sends_home_org_id_equal_to_user_org_id(pool: PgPool)
         serde_json::from_slice(&token_requests[0].body).expect("Request body should be valid JSON");
 
     // The core invariant: home_org_id must be present and equal to the user's org_id
-    let home_org_id = body["home_org_id"]
+    let home_org_id = body["homeOrgId"]
         .as_str()
         .expect("home_org_id must be present in request body (not null/missing)");
 
@@ -2373,7 +2373,7 @@ async fn test_same_org_join_sends_home_org_id_equal_to_user_org_id(pool: PgPool)
     );
 
     // Also verify meeting_org_id matches (same-org scenario)
-    let meeting_org_id = body["meeting_org_id"]
+    let meeting_org_id = body["meetingOrgId"]
         .as_str()
         .expect("meeting_org_id must be present");
 

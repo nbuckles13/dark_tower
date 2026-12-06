@@ -38,6 +38,8 @@ This document defines the interfaces and communication patterns between Dark Tow
 
 **Endpoint**: `POST /api/v1/meetings`
 
+> The JSON examples in 1.1–1.3 are early design sketches and use snake_case keys. The implemented API uses camelCase keys throughout (ADR-0004, "JSON bodies"): `displayName`, `maxParticipants`, `meetingId`, `createdAt`, and so on.
+
 **Request**:
 ```json
 {
@@ -100,23 +102,24 @@ This document defines the interfaces and communication patterns between Dark Tow
 
 ### 1.4 Authentication
 
-**Endpoint**: `POST /api/v1/auth/token`
+**Endpoint**: `POST /api/v1/auth/service/token` (Auth Controller). JSON keys are camelCase (ADR-0004, "JSON bodies"). A deployed service sends `clientAssertionType` and `clientAssertion` (its Kubernetes service account token, ADR-0041) instead of `clientId` and `clientSecret`, and names one `scope`.
 
 **Request**:
 ```json
 {
-  "grant_type": "client_credentials",
-  "client_id": "...",
-  "client_secret": "..."
+  "grantType": "client_credentials",
+  "clientId": "...",
+  "clientSecret": "..."
 }
 ```
 
 **Response** (200 OK):
 ```json
 {
-  "access_token": "eyJhbGciOiJIUzI1NiIs...",
-  "token_type": "Bearer",
-  "expires_in": 3600
+  "accessToken": "eyJhbGciOiJIUzI1NiIs...",
+  "tokenType": "Bearer",
+  "expiresIn": 3600,
+  "scope": "service.write.gc"
 }
 ```
 

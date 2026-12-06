@@ -65,7 +65,14 @@ pub struct UserRegistrationResponse {
 /// - Implements Debug with "[REDACTED]" to prevent accidental logging
 /// - Zeroizes memory on drop to prevent secrets lingering in memory
 /// - Requires explicit `.expose_secret()` call to access the value
+///
+/// Wire keys are camelCase like every other JSON body AC accepts (ADR-0004
+/// "JSON bodies"): `grantType`, `clientId`, `clientSecret`,
+/// `clientAssertionType`, `clientAssertion`, `scope`. Rust field idents stay
+/// snake_case. There is no OAuth snake_case carve-out and no alias: a body
+/// with `grant_type` is missing `grantType` and is refused.
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServiceTokenRequest {
     pub grant_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -231,7 +238,8 @@ pub async fn handle_register(
 ///
 /// Accepts credentials via:
 /// - HTTP Basic Auth (preferred)
-/// - Request body (client_id, client_secret)
+/// - Request body (`clientId`, `clientSecret`), or a client assertion
+///   (`clientAssertionType`, `clientAssertion`) for a deployed service
 ///
 /// ADR-0011: Handler instrumented with skip_all to prevent PII leakage.
 /// Only safe fields (grant_type, status) are recorded.
@@ -365,13 +373,13 @@ async fn issue_for_assertion(
         || has_basic_auth
     {
         return Err(AcError::BadRequest(
-            "A client assertion is sent alone: client_assertion_type must be \
-             urn:ietf:params:oauth:client-assertion-type:jwt-bearer, with client_assertion \
-             and no client_id, client_secret or Basic credentials",
+            "A client assertion is sent alone: clientAssertionType must be \
+             urn:ietf:params:oauth:client-assertion-type:jwt-bearer, with clientAssertion \
+             and no clientId, clientSecret or Basic credentials",
         ));
     }
     let assertion = payload.client_assertion.ok_or(AcError::BadRequest(
-        "client_assertion is required with client_assertion_type",
+        "clientAssertion is required with clientAssertionType",
     ))?;
     let gate = state.token_review.as_deref().ok_or(AcError::Unavailable(
         "Client assertions are not configured on this Auth Controller",
@@ -703,9 +711,9 @@ mod tests {
     #[test]
     fn test_service_token_request_full_deserialization() {
         let json = r#"{
-            "grant_type": "client_credentials",
-            "client_id": "test-client",
-            "client_secret": "test-secret",
+            "grantType": "client_credentials",
+            "clientId": "test-client",
+            "clientSecret": "test-secret",
             "scope": "read write"
         }"#;
 
@@ -722,7 +730,7 @@ mod tests {
     /// Test ServiceTokenRequest deserialization with minimal fields
     #[test]
     fn test_service_token_request_minimal_deserialization() {
-        let json = r#"{"grant_type": "client_credentials"}"#;
+        let json = r#"{"grantType": "client_credentials"}"#;
 
         let req: ServiceTokenRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.grant_type, "client_credentials");
@@ -779,6 +787,57 @@ mod tests {
                  no per-field OAuth carve-out). DO NOT silently re-baseline; re-camelCase the field."
             );
         }
+    }
+
+    /// WIRE-SHAPE LOCK — `ServiceTokenRequest` (deserialize side).
+    ///
+    /// The service-token request is camelCase like every other JSON body AC
+    /// accepts (ADR-0004 "JSON bodies"): there is no OAuth snake_case
+    /// carve-out and no alias. A body that still says `grant_type` is missing
+    /// `grantType` and does not deserialize.
+    #[test]
+    fn test_service_token_request_wire_shape() {
+        let secret_form: ServiceTokenRequest = serde_json::from_str(
+            r#"{"grantType":"client_credentials","clientId":"c","clientSecret":"s","scope":"x"}"#,
+        )
+        .expect("camelCase secret form should deserialize");
+        assert_eq!(secret_form.grant_type, "client_credentials");
+        assert_eq!(secret_form.client_id.as_deref(), Some("c"));
+        assert_eq!(
+            secret_form
+                .client_secret
+                .as_ref()
+                .map(|s| s.expose_secret()),
+            Some("s")
+        );
+        assert_eq!(secret_form.scope.as_deref(), Some("x"));
+
+        let assertion_form: ServiceTokenRequest = serde_json::from_str(
+            r#"{"grantType":"client_credentials","clientAssertionType":"t","clientAssertion":"a"}"#,
+        )
+        .expect("camelCase assertion form should deserialize");
+        assert_eq!(assertion_form.client_assertion_type.as_deref(), Some("t"));
+        assert_eq!(
+            assertion_form
+                .client_assertion
+                .as_ref()
+                .map(|s| s.expose_secret()),
+            Some("a")
+        );
+
+        // The former snake_case keys are not accepted: `grant_type` is not
+        // `grantType`, and the other four are simply not read.
+        assert!(serde_json::from_str::<ServiceTokenRequest>(
+            r#"{"grant_type":"client_credentials","client_id":"c","client_secret":"s"}"#
+        )
+        .is_err());
+        let ignored: ServiceTokenRequest = serde_json::from_str(
+            r#"{"grantType":"client_credentials","client_id":"c","client_secret":"s",
+                "client_assertion_type":"t","client_assertion":"a"}"#,
+        )
+        .expect("deserializes; the snake_case keys are unknown fields");
+        assert!(ignored.client_id.is_none() && ignored.client_secret.is_none());
+        assert!(ignored.client_assertion_type.is_none() && ignored.client_assertion.is_none());
     }
 
     /// WIRE-SHAPE LOCK — `UserRegistrationRequest` (deserialize side).
@@ -928,29 +987,6 @@ mod tests {
 
         // Explicit intentional-reject: no snake_case wire key survives.
         assert_no_snake_keys(&value, "login response");
-    }
-
-    /// Test ServiceTokenRequest is left unchanged as OAuth-shaped (snake_case wire keys).
-    ///
-    /// Per the OAuth RFC 6749 disposition: this DTO is a pure OAuth 2.0
-    /// client_credentials grant request. snake_case IS the spec; no derive added.
-    #[test]
-    fn test_service_token_request_unchanged_oauth_shape() {
-        let json = r#"{
-            "grant_type": "client_credentials",
-            "client_id": "svc-test",
-            "client_secret": "shh",
-            "scope": "service.write.mh"
-        }"#;
-        let req: ServiceTokenRequest = serde_json::from_str(json)
-            .expect("snake_case OAuth shape must continue to deserialize");
-        assert_eq!(req.grant_type, "client_credentials");
-        assert_eq!(req.client_id.as_deref(), Some("svc-test"));
-        assert_eq!(
-            req.client_secret.as_ref().map(|s| s.expose_secret()),
-            Some("shh")
-        );
-        assert_eq!(req.scope.as_deref(), Some("service.write.mh"));
     }
 
     /// Test UserTokenRequest Debug implementation doesn't leak password

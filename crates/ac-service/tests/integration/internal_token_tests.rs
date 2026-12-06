@@ -29,14 +29,14 @@ fn meeting_token_request(
     home_org_id: Uuid,
 ) -> serde_json::Value {
     serde_json::json!({
-        "subject_user_id": subject_user_id.to_string(),
-        "meeting_id": meeting_id.to_string(),
-        "meeting_org_id": meeting_org_id.to_string(),
-        "home_org_id": home_org_id.to_string(),
-        "participant_type": "member",
+        "subjectUserId": subject_user_id.to_string(),
+        "meetingId": meeting_id.to_string(),
+        "meetingOrgId": meeting_org_id.to_string(),
+        "homeOrgId": home_org_id.to_string(),
+        "participantType": "member",
         "role": "participant",
         "capabilities": ["video", "audio"],
-        "ttl_seconds": 600
+        "ttlSeconds": 600
     })
 }
 
@@ -47,12 +47,12 @@ fn guest_token_request(
     meeting_org_id: Uuid,
 ) -> serde_json::Value {
     serde_json::json!({
-        "guest_id": guest_id.to_string(),
-        "display_name": "Test Guest",
-        "meeting_id": meeting_id.to_string(),
-        "meeting_org_id": meeting_org_id.to_string(),
-        "waiting_room": true,
-        "ttl_seconds": 300
+        "guestId": guest_id.to_string(),
+        "displayName": "Test Guest",
+        "meetingId": meeting_id.to_string(),
+        "meetingOrgId": meeting_org_id.to_string(),
+        "waitingRoom": true,
+        "ttlSeconds": 300
     })
 }
 
@@ -420,7 +420,7 @@ async fn test_meeting_token_success(pool: PgPool) -> Result<(), anyhow::Error> {
     // Verify response structure
     assert!(body["token"].is_string(), "Response should include token");
     assert!(
-        body["expires_in"].is_number(),
+        body["expiresIn"].is_number(),
         "Response should include expires_in"
     );
 
@@ -440,7 +440,7 @@ async fn test_meeting_token_success(pool: PgPool) -> Result<(), anyhow::Error> {
     );
 
     // Verify expires_in is capped at 900 (requested was 600, should be 600)
-    let expires_in = body["expires_in"].as_u64().unwrap();
+    let expires_in = body["expiresIn"].as_u64().unwrap();
     assert_eq!(expires_in, 600, "expires_in should match requested TTL");
 
     Ok(())
@@ -500,7 +500,7 @@ async fn test_meeting_token_ttl_capping(pool: PgPool) -> Result<(), anyhow::Erro
     let (subject_user_id, _) = seed_meeting_subject(&server).await?;
     let mut payload =
         meeting_token_request(subject_user_id, test_uuid(2), test_uuid(3), test_uuid(4));
-    payload["ttl_seconds"] = serde_json::json!(3600); // 1 hour
+    payload["ttlSeconds"] = serde_json::json!(3600); // 1 hour
 
     // Act
     let response = client
@@ -519,7 +519,7 @@ async fn test_meeting_token_ttl_capping(pool: PgPool) -> Result<(), anyhow::Erro
     let body: serde_json::Value = response.json().await?;
 
     // Verify TTL was capped to 900
-    let expires_in = body["expires_in"].as_u64().unwrap();
+    let expires_in = body["expiresIn"].as_u64().unwrap();
     assert_eq!(
         expires_in, 900,
         "TTL should be capped to 900 (15 minutes), got: {}",
@@ -592,7 +592,7 @@ async fn test_meeting_token_host_role(pool: PgPool) -> Result<(), anyhow::Error>
     let mut payload =
         meeting_token_request(subject_user_id, test_uuid(2), test_uuid(3), test_uuid(4));
     payload["role"] = serde_json::json!("host");
-    payload["participant_type"] = serde_json::json!("member");
+    payload["participantType"] = serde_json::json!("member");
     payload["capabilities"] = serde_json::json!(["video", "audio", "screen_share"]);
 
     // Act
@@ -633,7 +633,7 @@ async fn test_meeting_token_external_participant(pool: PgPool) -> Result<(), any
     let (subject_user_id, _) = seed_meeting_subject(&server).await?;
     let mut payload =
         meeting_token_request(subject_user_id, test_uuid(2), test_uuid(3), test_uuid(4));
-    payload["participant_type"] = serde_json::json!("external");
+    payload["participantType"] = serde_json::json!("external");
 
     // Act
     let response = client
@@ -736,7 +736,7 @@ async fn test_guest_token_success(pool: PgPool) -> Result<(), anyhow::Error> {
     // Verify response structure
     assert!(body["token"].is_string(), "Response should include token");
     assert!(
-        body["expires_in"].is_number(),
+        body["expiresIn"].is_number(),
         "Response should include expires_in"
     );
 
@@ -746,7 +746,7 @@ async fn test_guest_token_success(pool: PgPool) -> Result<(), anyhow::Error> {
     assert_eq!(parts.len(), 3, "Issued token should be a valid JWT format");
 
     // Verify expires_in matches requested TTL (300)
-    let expires_in = body["expires_in"].as_u64().unwrap();
+    let expires_in = body["expiresIn"].as_u64().unwrap();
     assert_eq!(expires_in, 300, "expires_in should match requested TTL");
 
     Ok(())
@@ -767,7 +767,7 @@ async fn test_guest_token_ttl_capping(pool: PgPool) -> Result<(), anyhow::Error>
 
     // Request with TTL above maximum
     let mut payload = guest_token_request(test_uuid(1), test_uuid(2), test_uuid(3));
-    payload["ttl_seconds"] = serde_json::json!(7200); // 2 hours
+    payload["ttlSeconds"] = serde_json::json!(7200); // 2 hours
 
     // Act
     let response = client
@@ -783,7 +783,7 @@ async fn test_guest_token_ttl_capping(pool: PgPool) -> Result<(), anyhow::Error>
     let body: serde_json::Value = response.json().await?;
 
     // Verify TTL was capped to 900
-    let expires_in = body["expires_in"].as_u64().unwrap();
+    let expires_in = body["expiresIn"].as_u64().unwrap();
     assert_eq!(
         expires_in, 900,
         "TTL should be capped to 900 (15 minutes), got: {}",
@@ -807,7 +807,7 @@ async fn test_guest_token_no_waiting_room(pool: PgPool) -> Result<(), anyhow::Er
         .await?;
 
     let mut payload = guest_token_request(test_uuid(1), test_uuid(2), test_uuid(3));
-    payload["waiting_room"] = serde_json::json!(false);
+    payload["waitingRoom"] = serde_json::json!(false);
 
     // Act
     let response = client
@@ -1022,10 +1022,10 @@ async fn test_meeting_token_minimal_request(pool: PgPool) -> Result<(), anyhow::
     // Request with only required fields (use defaults for optionals)
     let (subject_user_id, _) = seed_meeting_subject(&server).await?;
     let payload = serde_json::json!({
-        "subject_user_id": subject_user_id.to_string(),
-        "meeting_id": test_uuid(2).to_string(),
-        "meeting_org_id": test_uuid(3).to_string(),
-        "home_org_id": test_uuid(4).to_string()
+        "subjectUserId": subject_user_id.to_string(),
+        "meetingId": test_uuid(2).to_string(),
+        "meetingOrgId": test_uuid(3).to_string(),
+        "homeOrgId": test_uuid(4).to_string()
     });
 
     // Act
@@ -1048,7 +1048,7 @@ async fn test_meeting_token_minimal_request(pool: PgPool) -> Result<(), anyhow::
 
     let body: serde_json::Value = response.json().await?;
     // Default TTL should be 900
-    let expires_in = body["expires_in"].as_u64().unwrap();
+    let expires_in = body["expiresIn"].as_u64().unwrap();
     assert_eq!(expires_in, 900, "Default TTL should be 900");
 
     Ok(())
@@ -1069,10 +1069,10 @@ async fn test_guest_token_minimal_request(pool: PgPool) -> Result<(), anyhow::Er
 
     // Request with only required fields
     let payload = serde_json::json!({
-        "guest_id": test_uuid(1).to_string(),
-        "display_name": "Guest User",
-        "meeting_id": test_uuid(2).to_string(),
-        "meeting_org_id": test_uuid(3).to_string()
+        "guestId": test_uuid(1).to_string(),
+        "displayName": "Guest User",
+        "meetingId": test_uuid(2).to_string(),
+        "meetingOrgId": test_uuid(3).to_string()
     });
 
     // Act
@@ -1092,7 +1092,7 @@ async fn test_guest_token_minimal_request(pool: PgPool) -> Result<(), anyhow::Er
 
     let body: serde_json::Value = response.json().await?;
     // Default TTL should be 900 (default)
-    let expires_in = body["expires_in"].as_u64().unwrap();
+    let expires_in = body["expiresIn"].as_u64().unwrap();
     assert_eq!(expires_in, 900, "Default TTL should be 900");
 
     Ok(())
@@ -1207,8 +1207,8 @@ async fn test_guest_token_claims_structure(pool: PgPool) -> Result<(), anyhow::E
     let meeting_org_id = test_uuid(700);
 
     let mut payload = guest_token_request(guest_id, meeting_id, meeting_org_id);
-    payload["display_name"] = serde_json::json!("Alice Guest");
-    payload["waiting_room"] = serde_json::json!(false);
+    payload["displayName"] = serde_json::json!("Alice Guest");
+    payload["waitingRoom"] = serde_json::json!(false);
 
     // Act
     let response = client

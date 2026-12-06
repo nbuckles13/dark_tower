@@ -230,6 +230,7 @@ pub fn bootstrap_admin_secret() -> String {
 /// OAuth 2.0 token request: a client id and secret, OR a client assertion (a
 /// Kubernetes service account token, ADR-0041 §3) — never both.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TokenRequest {
     pub grant_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -595,8 +596,9 @@ impl std::fmt::Debug for OwnedClient {
     }
 }
 
-/// AC's `POST /api/v1/admin/clients` response.
+/// AC's `POST /api/v1/admin/clients` response (camelCase wire keys, ADR-0004).
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CreatedClient {
     id: Uuid,
     client_id: String,
@@ -671,7 +673,7 @@ impl AuthClient {
             .http_client
             .post(format!("{}/api/v1/admin/clients", self.base_url))
             .bearer_auth(&admin_token)
-            .json(&serde_json::json!({ "service_type": service_type, "ephemeral": true }))
+            .json(&serde_json::json!({ "serviceType": service_type, "ephemeral": true }))
             .send()
             .await
             .unwrap_or_else(|e| panic!("AC create-client request for {service_type}: {e}"));

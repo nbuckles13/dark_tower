@@ -144,7 +144,9 @@ Kubernetes service account token instead of `client_id` / `client_secret`:
   issues it, rotates it (1-hour lifetime) and binds it to the pod; nothing is stored in git, a
   Secret or the database.
 - The token request stays the `client_credentials` grant. The service account token is sent as
-  the client assertion (RFC 7523: `client_assertion_type=...:jwt-bearer`, `client_assertion`).
+  the client assertion (RFC 7523's assertion type, `...:jwt-bearer`), in the JSON body AC's token
+  endpoint already takes: `clientAssertionType`, `clientAssertion` (camelCase, ADR-0004 "JSON
+  bodies").
 - AC validates the assertion with the cluster's TokenReview API, which checks signature,
   audience, expiry and that the pod still exists. AC then looks up the service client whose
   record names that service account (`system:serviceaccount:<namespace>:<name>`) and issues
