@@ -1118,7 +1118,7 @@ kubectl exec -it deployment/gc-service -n dark-tower -- \
 
 | Variable | Required | Description | Default | Example |
 |----------|----------|-------------|---------|---------|
-| `REDIS_URL` | **Yes** | Redis connection URL for session state. Composed in the Deployment from the `redis-secrets` Secret. | None | `redis://:pw@redis.dark-tower:6379` |
+| `REDIS_URL` | **Yes** | Redis connection URL for session state. Composed in the Deployment from the `redis-secrets` Secret. Must be `rediss://` (ADR-0041): Redis serves TLS only, and MC verifies its certificate for the host named here against the internal CA bundle (`INTERNAL_CA_BUNDLE_PATH`, read once at start). MC refuses to start on a `redis://` URL. | None | `rediss://:pw@redis.dark-tower:6379` |
 | `MC_BINDING_TOKEN_SECRET` | **Yes** | Base64 master secret for binding-token HMAC (ADR-0023). From `mc-service-secrets`. | None | `openssl rand -base64 32` |
 | `AC_ENDPOINT` | **Yes** | Auth Controller endpoint for OAuth token acquisition (ADR-0010). Must be `https://` (ADR-0041): a plaintext URL stops startup. | None | `https://ac-service.dark-tower:8082` |
 | `AC_CLIENT_ASSERTION_PATH` | **Yes** | MC's credential to AC (ADR-0041 §3): the path of the pod's projected Kubernetes service account token (audience `ac-service`, the `ac-client-assertion` volume), sent to AC as a client assertion and re-read on every refresh. There is no client id or secret. A missing or empty file stops startup. | None | `/var/run/secrets/ac-service/token` |

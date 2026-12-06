@@ -507,7 +507,7 @@ See guard script comments and `docs/specialist-knowledge/security/` for the stan
 
 ```bash
 export DATABASE_URL="postgresql://darktower:dev_password_change_in_production@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full&sslrootcert=/etc/internal-ca/ca-bundle.pem"   # in-cluster form (ADR-0041): TLS, server verified; AC and GC refuse anything else
-export REDIS_URL="redis://:dev_password_change_in_production@localhost:6379"
+export REDIS_URL="rediss://:dev_password_change_in_production@redis.dark-tower:6379"
 export AC_MASTER_KEY="<generated-base64-key>"  # Generate with: ./scripts/generate-master-key.sh
 export RUST_LOG="info,ac_service=debug"
 export BIND_ADDRESS="0.0.0.0:8082"
@@ -570,7 +570,7 @@ Clients that are not pods — a test, an operator — are created through AC's a
 
 ```bash
 export DATABASE_URL="postgresql://darktower:dev_password_change_in_production@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full&sslrootcert=/etc/internal-ca/ca-bundle.pem"   # in-cluster form (ADR-0041): TLS, server verified; AC and GC refuse anything else
-export REDIS_URL="redis://:dev_password_change_in_production@localhost:6379"
+export REDIS_URL="rediss://:dev_password_change_in_production@redis.dark-tower:6379"
 export RUST_LOG="info,global_controller=debug"
 export AC_CLIENT_ID="<from-service-registration>"
 export AC_CLIENT_SECRET="<from-service-registration>"
@@ -602,7 +602,7 @@ export OTEL_COLLECTOR_ENDPOINT="http://localhost:4318"
      max_video_receive_slots, audio_*, video_* fields). -->
 
 ```bash
-export REDIS_URL="redis://:dev_password_change_in_production@localhost:6379"
+export REDIS_URL="rediss://:dev_password_change_in_production@redis.dark-tower:6379"
 # The log target is the crate name, mc_service (not "meeting_controller").
 export RUST_LOG="info,mc_service=debug"
 # MC reads MC_WEBTRANSPORT_BIND_ADDRESS, not the unprefixed BIND_ADDRESS (which it ignores).
@@ -738,7 +738,7 @@ Create `.env` in project root (use `.env.example` as template):
 DATABASE_URL=postgresql://darktower:dev_password_change_in_production@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full&sslrootcert=/etc/internal-ca/ca-bundle.pem
 
 # Redis
-REDIS_URL=redis://:dev_password_change_in_production@localhost:6379
+REDIS_URL=rediss://:dev_password_change_in_production@redis.dark-tower:6379
 
 # Auth Controller - Master key (GENERATE with: ./scripts/generate-master-key.sh)
 AC_MASTER_KEY=<generated-key>

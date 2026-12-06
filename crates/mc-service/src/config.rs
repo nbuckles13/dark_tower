@@ -638,6 +638,15 @@ impl Config {
         ] {
             common::tls::require_https(key, url).map_err(ConfigError::PlaintextInternalUrl)?;
         }
+        // Redis is TLS only too (ADR-0041 §5): `rediss://`, never `redis://`.
+        // The message names the key and nothing of the URL, which carries the
+        // password.
+        if !common::secret::ExposeSecret::expose_secret(&self.redis_url).starts_with("rediss://") {
+            return Err(ConfigError::PlaintextInternalUrl(
+                "REDIS_URL must be a rediss:// URL: internal links are TLS-only (ADR-0041)"
+                    .to_string(),
+            ));
+        }
         // What this service registers for its peers to dial is checked here
         // by the SAME rule they apply on receipt (`https`, a canonical IP
         // literal, an address a peer can be at), so a value they would refuse
@@ -1433,8 +1442,26 @@ mod tests {
             "MC_GRPC_ADVERTISE_ADDRESS".to_string(),
             "https://10.0.0.5:5005".to_string(),
         );
+        vars.insert(
+            "REDIS_URL".to_string(),
+            "rediss://:S3NT1NEL@redis.dark-tower:6379".to_string(),
+        );
         let config = Config::from_vars(&vars).expect("config");
         config.require_tls_internal_urls().expect("https passes");
+
+        // Redis is TLS only: a plaintext scheme is refused, and the refusal
+        // names the key without echoing the URL (it carries the password).
+        let mut plaintext_redis = vars.clone();
+        plaintext_redis.insert(
+            "REDIS_URL".to_string(),
+            "redis://:S3NT1NEL@redis.dark-tower:6379".to_string(),
+        );
+        let err = Config::from_vars(&plaintext_redis)
+            .expect("loads")
+            .require_tls_internal_urls()
+            .expect_err("a plaintext Redis URL");
+        assert!(err.to_string().contains("REDIS_URL"), "{err}");
+        assert!(!err.to_string().contains("S3NT1NEL"), "{err}");
 
         // The advertised gRPC address is what peers dial: they refuse a host
         // name, a loopback address or a non-canonical spelling, so this

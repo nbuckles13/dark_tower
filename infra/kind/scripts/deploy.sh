@@ -574,6 +574,14 @@ deploy_redis() {
 
     ${KUBECTL} apply -k "${PROJECT_ROOT}/infra/kubernetes/overlays/kind/services/redis/"
 
+    # Redis serves TLS only (ADR-0041 §5) and mounts this certificate: as for
+    # PostgreSQL, a certificate that is never issued is reported as that.
+    if ! ${KUBECTL} wait --for=condition=Ready certificate/redis-internal-tls -n dark-tower --timeout=120s; then
+        ${KUBECTL} describe certificate/redis-internal-tls -n dark-tower 2>&1 | tail -n 20 >&2 || true
+        deploy_failed pki-not-ready "dark-tower/certificate/redis-internal-tls"
+        return 1
+    fi
+
     log_info "Waiting for the Redis rollout..."
     await_statefulset_rollout redis
     log_info "Redis deployed successfully."

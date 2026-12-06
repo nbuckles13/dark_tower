@@ -138,7 +138,7 @@ spec:
               name: redis-secrets
               key: REDIS_PASSWORD
         - name: REDIS_URL
-          value: "redis://:$(REDIS_PASSWORD)@redis.dark-tower:6379"
+          value: "rediss://:$(REDIS_PASSWORD)@redis.dark-tower:6379"
         - name: MC_BINDING_TOKEN_SECRET
           valueFrom:
             secretKeyRef:
