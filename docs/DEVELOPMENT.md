@@ -2,7 +2,7 @@
 
 This guide helps you set up your local development environment for Dark Tower.
 
-> **Recommended**: For full local development with a kind cluster, Prometheus, Grafana, and Loki, see [LOCAL_DEVELOPMENT.md](LOCAL_DEVELOPMENT.md). The services run in that cluster; there is no host-run mode for them (ADR-0041), so the `cargo run` and `http://localhost` instructions that remain in this guide describe a configuration that no longer starts — see the note under "Environment Variables".
+> The services, their datastores and the observability stack run in a Kind cluster: see [LOCAL_DEVELOPMENT.md](LOCAL_DEVELOPMENT.md). There is no host-run mode and no docker-compose stack (ADR-0041): every internal link is TLS with certificates from the cluster's internal CA. This guide covers the toolchain, building, testing and code quality.
 
 ## Prerequisites
 
@@ -148,32 +148,24 @@ git clone https://github.com/nbuckles13/dark_tower.git
 cd dark_tower
 ```
 
-### 2. Start Infrastructure Services
+### 2. Start the Cluster
 
-Start PostgreSQL, Redis, and observability tools:
+PostgreSQL, Redis, the four services and the observability stack (Prometheus, Grafana,
+Loki, the OTel collector) all run in a local Kind cluster:
 
 ```bash
-docker-compose up -d
+./infra/kind/scripts/setup.sh
 ```
 
-This starts:
-- **PostgreSQL** (port 5432): Main database
-- **Redis** (port 6379): Ephemeral storage
-- **pgAdmin** (port 8080): PostgreSQL web UI
-- **Redis Commander** (port 8081): Redis web UI
-- **Prometheus** (port 9090): Metrics collection
-- **Grafana** (port 3000): Metrics visualization
-- **Jaeger** (port 16686): Distributed tracing
+[LOCAL_DEVELOPMENT.md](LOCAL_DEVELOPMENT.md) covers prerequisites, what the script creates,
+how to reach each component and how to tear it down. Unit and integration tests do not
+need the cluster (see [Testing](#testing)).
 
-### 3. Verify Services
+### 3. Verify the Cluster
 
 ```bash
-# Check all services are running
-docker-compose ps
-
-# Check service health
-docker-compose logs postgres | grep "ready to accept connections"
-docker-compose logs redis | grep "Ready to accept connections"
+kubectl get pods -n dark-tower
+kubectl get pods -n dark-tower-observability
 ```
 
 ### 4. Build the Rust Workspace
@@ -200,15 +192,10 @@ The services (AC, GC, MC, MH) run in the Kind cluster, not with `cargo run` on t
 
 See [LOCAL_DEVELOPMENT.md](LOCAL_DEVELOPMENT.md).
 
-### 6. Set Up the Client
+### 6. Run the Client
 
-```bash
-cd client
-npm install
-npm run dev
-```
-
-The client will be available at `http://localhost:5173`.
+The browser client is `packages/web-app` (pnpm + Nx); see
+[packages/web-app/README.md](../packages/web-app/README.md).
 
 ## Development Workflow
 
@@ -227,66 +214,18 @@ cargo watch -x test
 cargo watch -x 'clippy -- -W clippy::pedantic'
 ```
 
-### Database Management
+### Database and Redis
 
-#### Accessing the Database
-
-Using `psql`:
-```bash
-docker-compose exec postgres psql -U darktower -d dark_tower
-```
-
-Using pgAdmin:
-1. Open `http://localhost:8080`
-2. Login: `admin@darktower.dev` / `admin`
-3. Add server:
-   - Host: `postgres`
-   - Port: `5432`
-   - Database: `dark_tower`
-   - Username: `darktower`
-   - Password: `dev_password_change_in_production`
-
-#### Running Migrations
+Both run in the cluster and serve TLS only. To connect to PostgreSQL, run migrations or
+reset the database, see "Database Operations" in [LOCAL_DEVELOPMENT.md](LOCAL_DEVELOPMENT.md).
+Redis is not forwarded to the host; reach it from its own pod:
 
 ```bash
-# Apply migrations (to be implemented)
-cargo run --bin migrate -- up
-
-# Rollback migrations
-cargo run --bin migrate -- down
+kubectl exec -n dark-tower -c redis redis-0 -- redis-cli -s /var/run/redis/redis.sock ping
 ```
 
-#### Resetting the Database
-
-```bash
-# Stop and remove containers
-docker-compose down
-
-# Remove volumes (WARNING: deletes all data)
-docker-compose down -v
-
-# Start fresh
-docker-compose up -d
-```
-
-### Redis Management
-
-#### Using redis-cli
-
-```bash
-# Connect to Redis
-docker-compose exec redis redis-cli -a dev_password_change_in_production
-
-# Common commands
-> KEYS *                    # List all keys
-> GET key                   # Get value
-> HGETALL meeting:*        # Get all hash fields
-> FLUSHALL                 # Clear all data (use with caution!)
-```
-
-#### Using Redis Commander
-
-Open `http://localhost:8081` in your browser.
+The Rust integration tests use their own throwaway PostgreSQL and Redis
+(`docker-compose.test.yml`, started by `scripts/lang/rust/test.sh`), not the cluster's.
 
 ### Protocol Buffer Development
 
@@ -361,9 +300,12 @@ Open Grafana: `https://localhost:3000` (TLS only, as above)
 
 #### Viewing Traces
 
-Open Jaeger: `http://localhost:16686`
+There is no trace UI. AC, GC and MC export spans to the OTel collector, which writes them
+to its own log:
 
-Select service and explore traces.
+```bash
+kubectl logs -n dark-tower deployment/otel-collector --tail=100
+```
 
 ### Code Quality
 
@@ -472,311 +414,41 @@ See guard script comments and `docs/specialist-knowledge/security/` for the stan
 - Acceptable patterns
 - False positive handling (`guard:ignore`)
 
-## Environment Variables
+## Configuration
 
-> **Since ADR-0041 a service cannot run without a cluster behind it.** Every internal listener serves TLS with a certificate from the cluster's internal CA, every internal client verifies against that CA's bundle, and GC, MC and MH authenticate to AC with a Kubernetes service account token that AC has the cluster's API server validate. None of that exists on a bare machine, and there is no supported host-run mode: iterate by deploying to the Kind cluster (`./infra/kind/scripts/deploy.sh` rolls only what changed). The blocks below list what each service reads; the `INTERNAL_TLS_*`, `INTERNAL_CA_BUNDLE_PATH`, `AC_TOKEN_REVIEW_*` and `AC_CLIENT_ASSERTION_PATH` values in them only work with material from a cluster.
+A service's configuration is its environment, and every key is required: a service refuses
+to start naming the first key it is missing. The complete, working set for each service is
+the one the cluster runs:
 
-<!-- ANCHOR (DRY): the required-variable set in the per-service blocks below
-     mirrors crates/<svc>/src/config.rs::Config::from_vars() — specifically its
-     ConfigError::MissingEnvVar(...) set, which is the source of truth for what
-     each service refuses to start without.
+| Service | Configuration | What it requires |
+|---------|---------------|------------------|
+| Auth Controller | `infra/services/ac-service/config.env` | `crates/ac-service/src/config.rs` |
+| Global Controller | `infra/services/gc-service/config.env` | `crates/gc-service/src/config.rs` |
+| Meeting Controller | `infra/services/mc-service/config.env` | `crates/mc-service/src/config.rs` |
+| Media Handler | `infra/services/mh-service/config.env` | `crates/mh-service/src/config.rs` |
 
-     The mirror is one-directional: every MissingEnvVar must appear here, but
-     these blocks also legitimately carry non-required vars (RUST_LOG,
-     OTEL_ENABLED, OTLP_ENDPOINT). This is NOT a set-equality contract — a
-     future guard asserting equality will red on correct docs.
+The Kind overlay (`infra/kubernetes/overlays/kind/services/`) patches a few keys, and each
+workload manifest adds the per-pod values and Secrets. `dt-guard env-config` checks the
+manifests against what each service reads. Each service's deployment runbook
+(`docs/runbooks/*-deployment.md`) describes its keys.
 
-     STATUS, PER SERVICE — stated per service on purpose, not as one count,
-     so correcting one block cannot silently falsify a total. NOTHING CHECKS
-     ANY OF THESE; the status is as true as the date on it. Tracked in
-     docs/TODO.md § Cross-Service Duplication (DRY).
-       - MH: CORRECTED 2026-09-23, extended 2026-10-20 (story 3) — complete
-         against its required set, plus the story-3 keys MH-A1/MH-A2 make
-         required (MH-B adds none).
-       - MC: CORRECTED 2026-10-22 (story 3 MC-A) — complete against its
-         required set as of that date; the retired MC_MAX_RECEIVE_SLOTS and
-         MC_AUDIO_* keys removed (no longer read).
-       - GC: INCOMPLETE (measured 2026-08-28; re-read 2026-12-04) — the block
-         predates GC's required set (AC_CLIENT_ASSERTION_PATH, the internal TLS
-         keys, …) and still shows AC_CLIENT_ID / AC_CLIENT_SECRET, which GC
-         does not read.
-       - AC: complete (measured 2026-08-28).
-     Do not read the MC or GC block as a working local configuration. -->
+A service cannot be started on a bare machine (ADR-0041): it needs a certificate from the
+cluster's internal CA, that CA's bundle and, for GC, MC and MH, a Kubernetes service account
+token that AC validates with the cluster's API server. Iterate by deploying to the Kind
+cluster: `./infra/kind/scripts/deploy.sh` rolls only what changed.
 
-### Auth Controller
+### Secrets
 
-```bash
-export DATABASE_URL="postgresql://darktower:dev_password_change_in_production@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full&sslrootcert=/etc/internal-ca/ca-bundle.pem"   # in-cluster form (ADR-0041): TLS, server verified; AC and GC refuse anything else
-export REDIS_URL="rediss://:dev_password_change_in_production@redis.dark-tower:6379"
-export AC_MASTER_KEY="<generated-base64-key>"  # Generate with: ./scripts/generate-master-key.sh
-export RUST_LOG="info,ac_service=debug"
-export BIND_ADDRESS="0.0.0.0:8082"
-export OTLP_ENDPOINT="http://localhost:4317"
-export OTEL_ENABLED="false"  # OTel span export is gated on the explicit boolean OTEL_ENABLED, NOT on OTLP_ENDPOINT being set;
-# leaving this "false" means OTLP_ENDPOINT above has no effect. Enabling needs a reachable collector
-# (init_otel probes eagerly and fails hard at startup).
-```
+`AC_MASTER_KEY` encrypts AC's signing keys at rest (AES-256-GCM; 32 random bytes, base64).
+Generate one with `./scripts/generate-master-key.sh` or `openssl rand -base64 32`. Never
+commit it, log it or return it from an API. In Kind, `infra/kind/scripts/provision.sh`
+creates the Secrets.
 
-**⚠️ CRITICAL**: Never commit `AC_MASTER_KEY` to git. Store in `.env` file (git-ignored).
-
-#### Generating Master Encryption Key
-
-The Auth Controller uses `AC_MASTER_KEY` to encrypt signing keys at rest using AES-256-GCM. This key must be cryptographically secure (32 bytes, base64-encoded).
-
-**Generate a secure key**:
-```bash
-./scripts/generate-master-key.sh
-```
-
-Or manually with OpenSSL:
-```bash
-openssl rand -base64 32
-```
-
-**Security requirements**:
-- ✅ Use OpenSSL or equivalent CSPRNG
-- ✅ Store in `.env` file (never commit)
-- ❌ Never log the key
-- ❌ Never expose in API responses
-- ❌ Never use weak/predictable values
-
-#### TLS Certificates for Local Development
-
-Auth Controller requires TLS for HTTPS and services need AC's certificate for JWKS certificate pinning (MITM protection).
-
-**Generate self-signed certificates**:
-```bash
-./scripts/generate-dev-certs.sh
-```
-
-This creates:
-- `infra/docker/certs/auth-localhost.key` - Private key
-- `infra/docker/certs/auth-localhost.crt` - Certificate (services pin this)
-
-**Start Auth Controller with TLS**:
-```bash
-export TLS_CERT_PATH="infra/docker/certs/auth-localhost.crt"
-export TLS_KEY_PATH="infra/docker/certs/auth-localhost.key"
-cargo run --bin auth-controller
-```
-
-#### Service Registration Workflow
+### Service Registration
 
 GC, MC and MH are not registered with a client secret (ADR-0041). Each runs in the cluster as its own Kubernetes ServiceAccount and authenticates to Auth Controller with its pod's service account token; AC's client record for each names that service account. In Kind those records are written by `infra/kind/scripts/deploy.sh` (`seed_test_data`).
 
 Clients that are not pods — a test, an operator — are created through AC's admin API with a token for the bootstrap admin client, and do receive a `client_id` and `client_secret`: see `docs/runbooks/ac-service-deployment.md`, "Bootstrap admin client".
-
-### Global Controller
-
-```bash
-export DATABASE_URL="postgresql://darktower:dev_password_change_in_production@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full&sslrootcert=/etc/internal-ca/ca-bundle.pem"   # in-cluster form (ADR-0041): TLS, server verified; AC and GC refuse anything else
-export REDIS_URL="rediss://:dev_password_change_in_production@redis.dark-tower:6379"
-export RUST_LOG="info,global_controller=debug"
-export AC_CLIENT_ID="<from-service-registration>"
-export AC_CLIENT_SECRET="<from-service-registration>"
-export AC_URL="http://localhost:8082"
-export OTLP_ENDPOINT="http://localhost:4317"
-export OTEL_ENABLED="false"  # OTel span export is gated on the explicit boolean OTEL_ENABLED, NOT on OTLP_ENDPOINT being set;
-# leaving this "false" means OTLP_ENDPOINT above has no effect. Enabling needs a reachable collector
-# (init_otel probes eagerly and fails hard at startup).
-# GC also reads OTEL_COLLECTOR_ENDPOINT (the :4318 OTLP-HTTP endpoint its /api/v1/telemetry
-# proxy forwards browser spans to). Its compiled-in default points at the in-cluster
-# otel-collector, unresolvable bare-metal, so set it for a local run. Write the BARE base with
-# NO /v1/... suffix -- GC appends the per-signal path itself; a suffixed value double-appends
-# and 502s (see docs/TODO.md OTEL_COLLECTOR_ENDPOINT double-suffix entry).
-export OTEL_COLLECTOR_ENDPOINT="http://localhost:4318"
-```
-
-### Meeting Controller
-
-<!-- ANCHOR (DRY): this block is COMPLETE against MC's required set as of
-     2026-10-22 (story 3 MC-A) — every ConfigError::MissingEnvVar in
-     crates/mc-service/src/config.rs::Config::from_vars(). VALUES mirror
-     infra/services/mc-service/config.env (MC-only knobs, including the
-     minimum keyframe interval) and
-     infra/services/media-codec-profile/profile.env (the eight shared MEDIA_*
-     encoding keys, also read by MH); those files are the single homes — if
-     they disagree, they win. The four RETIRED keys (MC_MAX_RECEIVE_SLOTS,
-     MC_AUDIO_*) are no longer read and are deliberately absent here. MC logs
-     the effective values at startup (max_audio_receive_slots,
-     max_video_receive_slots, audio_*, video_* fields). -->
-
-```bash
-export REDIS_URL="rediss://:dev_password_change_in_production@redis.dark-tower:6379"
-# The log target is the crate name, mc_service (not "meeting_controller").
-export RUST_LOG="info,mc_service=debug"
-# MC reads MC_WEBTRANSPORT_BIND_ADDRESS, not the unprefixed BIND_ADDRESS (which it ignores).
-export MC_WEBTRANSPORT_BIND_ADDRESS="0.0.0.0:4433"
-# Advertised addresses (required). gRPC is what GC dials; WebTransport is what clients dial.
-export MC_GRPC_ADVERTISE_ADDRESS="https://localhost:50052"
-export MC_WEBTRANSPORT_ADVERTISE_ADDRESS="https://localhost:4433"
-# TLS for WebTransport (required). Generate with ./scripts/generate-dev-certs.sh.
-export MC_TLS_CERT_PATH="infra/docker/certs/mc-webtransport.crt"
-export MC_TLS_KEY_PATH="infra/docker/certs/mc-webtransport.key"
-# Credential to AC (required): a Kubernetes service account token for ServiceAccount
-# mc-service, audience ac-service (ADR-0041). There is no client id or secret.
-#   kubectl create token mc-service -n dark-tower --audience ac-service > /tmp/mc-sa-token
-export AC_CLIENT_ASSERTION_PATH="/tmp/mc-sa-token"
-# Session binding token secret (required; base64).
-export MC_BINDING_TOKEN_SECRET="<generate: openssl rand -base64 32>"
-# AC endpoints (required). MC reads AC_ENDPOINT, NOT AC_URL.
-export AC_ENDPOINT="https://ac-service.dark-tower:8082"   # TLS only (ADR-0041); verified against the internal CA bundle
-export AC_JWKS_URL="https://ac-service.dark-tower:8082/.well-known/jwks.json"
-# Client-facing media signalling (required).
-export MC_MAX_RECEIVE_CAPABILITY_DECLARATIONS="64"
-export MC_KEK_ROTATION_DEBOUNCE_SECONDS="60"
-export MC_MEDIA_CONNECT_SETTLE_MS="1500"
-# Capacity caps (required since story 4 MC-A, R-37): missing, unparseable or 0 refuses boot.
-export MC_MAX_MEETINGS="1000"
-export MC_MAX_PARTICIPANTS="10000"
-# Story 3 per-kind receive-slot caps (required). Video 0 is the video-off lever.
-export MC_MAX_AUDIO_RECEIVE_SLOTS="8"
-export MC_MAX_VIDEO_RECEIVE_SLOTS="4"
-# Story 3 minimum keyframe interval MC directs (required; MC-only, not a profile key).
-export MC_VIDEO_MIN_KEYFRAME_INTERVAL_MS="500"
-# Story 3 shared media codec profile (required). Home: infra/services/media-codec-profile/profile.env.
-export MEDIA_VIDEO_CODEC="vp8"
-export MEDIA_VIDEO_WIDTH="640"
-export MEDIA_VIDEO_HEIGHT="360"
-export MEDIA_VIDEO_FRAME_RATE_HZ="30"
-export MEDIA_VIDEO_MAX_BITRATE_BPS="800000"
-export MEDIA_AUDIO_CODEC="opus"
-export MEDIA_AUDIO_MAX_BITRATE_BPS="48000"
-export MEDIA_AUDIO_FRAME_RATE_HZ="50"
-export OTLP_ENDPOINT="http://localhost:4317"
-export OTEL_ENABLED="false"  # OTel span export is gated on the explicit boolean OTEL_ENABLED, NOT on OTLP_ENDPOINT being set;
-# leaving this "false" means OTLP_ENDPOINT above has no effect. Enabling needs a reachable collector
-# (init_otel probes eagerly and fails hard at startup).
-```
-
-### Media Handler
-
-<!-- ANCHOR (DRY): this block is COMPLETE against MH's required set as of
-     2026-09-23 — every ConfigError::MissingEnvVar in
-     crates/mh-service/src/config.rs::Config::from_vars() (which since story 2
-     task 8 includes the four egress-budget keys and the four ADR-0036 §8
-     bounds), plus MH_MAX_REGISTERED_MEETINGS and
-     MH_MAX_SOURCE_STREAMS_PER_MEETING (both required), plus the story-3
-     stream keys MH-A1/MH-A2 make required (MH-B adds none: keyframe and
-     recovery requests have no keys). VALUES
-     mirror infra/services/mh-service/config.env (the budget mirrors the Kind
-     overlay's, so a local run is not starved) and, for the four MEDIA_* keys,
-     infra/services/media-codec-profile/profile.env; those files are the
-     single homes — if they disagree, they win. MH_POD_MEMORY_LIMIT_BYTES is
-     injected in-cluster by the downward API from resources.limits.memory (no
-     ConfigMap key); set it by hand for a local run. MH_MAX_STREAMS is
-     deliberately absent: it is retired and no longer read, as are
-     MH_STREAM_COST_* and MH_MAX_MUTED_SOURCES_PER_MEETING (both stream costs are
-     derived from the MEDIA_* profile keys above). -->
-
-```bash
-# The log target is the crate name, mh_service (not "media_handler").
-export RUST_LOG="info,mh_service=debug"
-# MH reads MH_WEBTRANSPORT_BIND_ADDRESS, not the unprefixed BIND_ADDRESS (which it ignores).
-export MH_WEBTRANSPORT_BIND_ADDRESS="0.0.0.0:4434"
-# Advertised addresses (required). gRPC is what MC dials; WebTransport is what clients dial.
-export MH_GRPC_ADVERTISE_ADDRESS="https://127.0.0.1:50053"   # an IP literal: GC refuses a hostname here
-export MH_WEBTRANSPORT_ADVERTISE_ADDRESS="https://localhost:4434"
-# TLS for WebTransport (required). Generate with ./scripts/generate-dev-certs.sh.
-export MH_TLS_CERT_PATH="infra/docker/certs/mh-webtransport.crt"
-export MH_TLS_KEY_PATH="infra/docker/certs/mh-webtransport.key"
-# OAuth client credentials (required). MH reads MH_-prefixed names, NOT AC_CLIENT_ID/AC_CLIENT_SECRET.
-# Credential to AC: a Kubernetes service account token for ServiceAccount mh-service,
-# audience ac-service (ADR-0041). There is no client id or secret.
-#   kubectl create token mh-service -n dark-tower --audience ac-service > /tmp/mh-sa-token
-export AC_CLIENT_ASSERTION_PATH="/tmp/mh-sa-token"
-# AC endpoints (required). MH reads AC_ENDPOINT, NOT AC_URL.
-export AC_ENDPOINT="https://ac-service.dark-tower:8082"   # TLS only (ADR-0041); verified against the internal CA bundle
-export AC_JWKS_URL="https://ac-service.dark-tower:8082/.well-known/jwks.json"
-# QUIC transport parameters (required; ADR-0036 §1).
-export MH_MAX_CONCURRENT_UNI_STREAMS="64"
-export MH_DATAGRAM_BUFFER_AUDIO_FRAMES="32"
-export MH_KEEPALIVE_INTERVAL_MS="2000"
-# QUIC idle timeout (required; >= 3 x keepalive, sized to MC's MC_MH_HEARTBEAT_TIMEOUT_MS).
-export MH_MAX_IDLE_TIMEOUT_MS="6000"
-export MH_MAX_CONNECTIONS="500"
-# Drain budget (required): MH drains for grace - 5 s on SIGTERM. In-cluster this is derived from the
-# pod's grace period; locally, set it.
-export MH_TERMINATION_GRACE_SECONDS="35"
-# Owner-silence release (required, 300..=3600).
-export MH_MEETING_OWNER_SILENCE_TIMEOUT_SECONDS="900"
-# Egress-budget chain (required).
-export MH_EGRESS_BUDGET_BPS="82640000"
-export MH_EGRESS_REJECTION_RATIO_THRESHOLD="0.05"
-export MH_MAX_REGISTERED_MEETINGS="8192"
-# ADR-0036 §8 policy bounds (required).
-export MH_MAX_EGRESS_STREAMS_PER_MEETING="512"
-export MH_MAX_CANDIDATE_SOURCES_PER_EGRESS="16"
-export MH_MAX_TOTAL_EGRESS_EDGES="65536"
-export MH_POLICY_APPLY_TIMEOUT_MS="1000"
-# Story 3 stream keys (required since MH-A1 / MH-A2).
-export MH_MAX_SOURCE_STREAMS_PER_MEETING="1024"
-export MH_STREAM_OPENS_PER_CONNECTION_PER_SEC="10"
-export MH_EGRESS_STREAM_BACKLOG_BYTES="262144"
-export MH_STREAM_MID_FRAME_STALL_MS="1000"
-# Pod memory limit in bytes (required once MH-A2 lands). In-cluster: downward API from
-# resources.limits.memory, never a ConfigMap key. Locally: the memory you allow the process.
-export MH_POD_MEMORY_LIMIT_BYTES="1073741824"
-# Story 3 shared media codec profile, the four keys MH reads (required since MH-A1).
-# Home: infra/services/media-codec-profile/profile.env.
-export MEDIA_VIDEO_MAX_BITRATE_BPS="800000"
-export MEDIA_VIDEO_FRAME_RATE_HZ="30"
-export MEDIA_AUDIO_MAX_BITRATE_BPS="48000"
-export MEDIA_AUDIO_FRAME_RATE_HZ="50"
-export OTLP_ENDPOINT="http://localhost:4317"
-export OTEL_ENABLED="false"  # OTel span export is gated on the explicit boolean OTEL_ENABLED, NOT on OTLP_ENDPOINT being set;
-# leaving this "false" means OTLP_ENDPOINT above has no effect. Enabling needs a reachable collector
-# (init_otel probes eagerly and fails hard at startup).
-```
-
-### Using .env File
-
-Create `.env` in project root (use `.env.example` as template):
-
-```bash
-# Database
-DATABASE_URL=postgresql://darktower:dev_password_change_in_production@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full&sslrootcert=/etc/internal-ca/ca-bundle.pem
-
-# Redis
-REDIS_URL=rediss://:dev_password_change_in_production@redis.dark-tower:6379
-
-# Auth Controller - Master key (GENERATE with: ./scripts/generate-master-key.sh)
-AC_MASTER_KEY=<generated-key>
-
-# Service credentials (generated by Auth Controller registration)
-AC_CLIENT_ID=<from-registration>
-AC_CLIENT_SECRET=<from-registration>
-AC_URL=http://localhost:8082
-
-# Logging
-RUST_LOG=info
-
-# Observability
-OTLP_ENDPOINT=http://localhost:4317
-# OTel span export is OFF unless OTEL_ENABLED=true; setting OTLP_ENDPOINT alone does nothing.
-# Enabling requires a reachable collector (init_otel fails hard at startup if it is not).
-OTEL_ENABLED=false
-# GC only: bare base, NO /v1/... suffix (GC appends the per-signal path itself).
-OTEL_COLLECTOR_ENDPOINT=http://localhost:4318
-```
-
-**⚠️ WARNING**: `.env` is git-ignored and contains secrets. Never commit it.
-
-Load with:
-```bash
-set -a; source .env; set +a
-```
-
-`set -a` is required, not cosmetic. The template uses bare `KEY=value`, so a plain
-`source .env` creates **shell** variables — child processes (`cargo run`) inherit only
-*exported* ones and would see none of them. The failure is silent and easy to miss:
-assigning to a name that is already exported in your shell preserves that export
-attribute, so `source .env` appears to work for whichever variables your environment
-happened to already carry, and quietly does nothing for the rest. In a clean shell it
-exports nothing at all. `OTEL_ENABLED` is exactly the kind of new variable that will
-not be in anyone's ambient environment.
-
-Or use `.env` file automatically with tools like `direnv` or `cargo-watch`.
 
 ## Troubleshooting
 
@@ -788,8 +460,6 @@ lsof -i :5432
 
 # Kill process
 kill -9 <PID>
-
-# Or change port in docker-compose.yml
 ```
 
 ### Docker Permission Issues
@@ -868,24 +538,20 @@ cargo build
 ### Database Connection Errors
 
 ```bash
-# Verify PostgreSQL is running
-docker-compose ps postgres
+# Verify PostgreSQL is running, and read its logs
+kubectl get pod postgres-0 -n dark-tower
+kubectl logs -n dark-tower -c postgres postgres-0 --tail=50
 
-# Check logs
-docker-compose logs postgres
-
-# Verify connection string
+# Verify the server answers
 kubectl exec -n dark-tower -c postgres postgres-0 -- sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT 1"'   # in-pod, local socket (the server is TLS only on the network)
 ```
 
 ### Redis Connection Errors
 
 ```bash
-# Verify Redis is running
-docker-compose ps redis
-
-# Test connection
-redis-cli -h localhost -p 6379 -a dev_password_change_in_production ping
+# Verify Redis is running, and that it answers (in-pod, local socket; the server is TLS only on the network)
+kubectl get pod redis-0 -n dark-tower
+kubectl exec -n dark-tower -c redis redis-0 -- redis-cli -s /var/run/redis/redis.sock ping
 ```
 
 ## Performance Tips

@@ -662,7 +662,7 @@ never wrote `active`, so every legacy meeting is still `scheduled`. After the fi
 `GC_MEETING_UNSTARTED_EXPIRY_SECONDS` and that have no live-MC assignment are **cancelled**. Cancelled
 is terminal (join 404), so those old meeting links stop working rather than becoming re-joinable.
 The same applies to a meeting joined and ended through an old replica during the roll. This is
-accepted: there is no production data. In Kind, the `init.sql` seed `dev-test-123` (status
+accepted: there is no production data. In Kind, a seeded meeting such as `dev-test-123` (status
 `active`, no assignment) is swept to `ended` and stays re-joinable by a member. Expect a one-time
 burst of `gc_meeting_releases_total{path=orphaned|unstarted_expired}` and `gc.meeting.lifecycle`
 "Meeting released" lines, in `GC_MEETING_SWEEP_BATCH_SIZE`-sized batches over several ticks, and

@@ -65,7 +65,7 @@
 - Meeting-refusal triage → `docs/runbooks/gc-incident-response.md` Scenario 8; client dev-local (video ladder F23-F27) → `docs/runbooks/client-dev-local.md`, `scripts/dev-web.sh:probe_bundler()`
 
 ## Observability
-- Kustomize + Grafana → `infra/kubernetes/observability/`, `infra/grafana/dashboards/`, `infra/grafana/kustomization.yaml`; Prometheus → `infra/docker/prometheus/prometheus.yml`; alert inventory → `docs/observability/alerts.md`
+- Kustomize + Grafana → `infra/kubernetes/observability/`, `infra/grafana/dashboards/`, `infra/grafana/kustomization.yaml`; Prometheus → `infra/kubernetes/observability/prometheus.yml`; alert inventory → `docs/observability/alerts.md`
 - Conventions and objectives → `docs/observability/alert-conventions.md`, `dashboard-conventions.md`, `label-taxonomy.md` (§R4 media-path identity), `slos.md`; catalogs → `docs/observability/metrics/`; per-service metric handles → `crates/mh-service/src/observability/metrics.rs`, `crates/mc-service/src/observability/metrics.rs`; shared `MetricAssertion` → `crates/common/src/observability/testing.rs`
 
 ## Services

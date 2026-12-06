@@ -61,13 +61,9 @@ pub const DOC_PROMQL_VACUOUS_RULE_ID: &str = "doc_promql_vacuous";
 /// names a real rule must restate that rule's `expr` and `for:` exactly.
 const ALERT_INVENTORY: &str = "docs/observability/alerts.md";
 
-/// Where the Prometheus that actually runs reads its config from.
-/// `docs/observability/dashboard-conventions.md` makes this one authoritative;
-/// `infra/docker/prometheus/prometheus.yml` is the local-compose copy.
-const PROMETHEUS_CONFIGS: &[&str] = &[
-    "infra/kubernetes/observability/prometheus.yml",
-    "infra/docker/prometheus/prometheus.yml",
-];
+/// Where the Prometheus that runs reads its config from. There is one
+/// Prometheus (the cluster's) and so one config.
+const PROMETHEUS_CONFIGS: &[&str] = &["infra/kubernetes/observability/prometheus.yml"];
 
 /// The kustomization whose `configMapGenerator` decides which rules files are
 /// mounted into the cluster Prometheus. Separate from the observability
@@ -561,28 +557,27 @@ impl Finding {
 // # What this closes, and why lint-cleanliness never touched it
 //
 // Until 2026-09-09 nothing in this tree evaluated an alert rule. `rule_files:`
-// was commented out in the compose config and absent from the cluster config,
+// was commented out in the (since deleted) compose config and absent from the cluster config,
 // so every rule ever authored was a file no process read — while this very
 // guard reported `STATUS=OK REASON=alert-rules-clean-4-files`. That green was
 // **correct for what it measured** (rule *syntax*) and said nothing about
 // whether anything loads them. A guard that lints files nobody reads is the
 // "alive, never applied" shape, one layer out from the code it validates.
 //
-// # One predicate, three consumers, and only one of them can derive it
+// # One predicate, two consumers, and only one of them can derive it
 //
 // [`loadable_rules_files`] is the single home for *which files Prometheus must
-// load*. Three things have to agree with it:
+// load*. Two things have to agree with it:
 //
 // 1. the `rule_files:` glob in the cluster config,
-// 2. the `rule_files:` glob in the compose config,
-// 3. the `configMapGenerator` `files:` enumeration that decides what is
+// 2. the `configMapGenerator` `files:` enumeration that decides what is
 //    actually mounted in-cluster.
 //
-// None of the three can call this function — two are Prometheus config files
-// and one is kustomize input — so this check **reads each of them and asserts
-// set equality**, rather than restating the predicate a fourth time. Kustomize
+// Neither can call this function — one is a Prometheus config file and one
+// is kustomize input — so this check **reads each of them and asserts
+// set equality**, rather than restating the predicate a third time. Kustomize
 // in particular *cannot glob*: `files: [rules/*-alerts.yaml]` fails with an
-// evalsymlink error on the literal path, so consumer 3 is unavoidably an
+// evalsymlink error on the literal path, so consumer 2 is unavoidably an
 // enumeration, and a new rules file that is inside the glob but missing from
 // that list is never mounted and never loads.
 //
@@ -809,7 +804,7 @@ fn check_rule_file_loading(
             if dir != "rules" {
                 msgs.push(format!(
                     "{cfg_rel}: `rule_files` glob {glob:?} does not point at the mounted rules \
-                     directory (expected a `rules/` prefix; both deployments mount \
+                     directory (expected a `rules/` prefix; the cluster mounts \
                      {ALERTS_SUBDIR} at /etc/prometheus/rules)"
                 ));
             }

@@ -1,11 +1,8 @@
 # Prometheus server configuration for the Dark Tower Kind cluster.
 #
-# THIS IS THE AUTHORITATIVE CONFIG -- it is what runs
-# (docs/observability/dashboard-conventions.md §Two Prometheus configs).
-# `infra/docker/prometheus/prometheus.yml` is the local-compose one and is not
-# deployed. Keep the `rule_files` glob below BYTE-IDENTICAL to that file's, so
-# there is one string and nothing to drift; `dt-guard alert-rules-policy`
-# parses both and fails on a difference.
+# THIS IS THE ONLY PROMETHEUS CONFIG (the local-compose copy was deleted with
+# the compose stack, ADR-0041). `dt-guard alert-rules-policy` parses the
+# `rule_files` glob below and fails if it does not cover the rules files.
 #
 # EXTRACTED FROM AN INLINE ConfigMap on 2026-09-09. It used to live as a YAML
 # string inside `prometheus-config.yaml`'s `data:` block, which had two costs
@@ -48,8 +45,7 @@ rule_files:
 # left alone, so the infra jobs (prometheus, kube-state-metrics, node-exporter,
 # kubelet) keep the global cadence and their timeouts, and `otel-collector`
 # keeps its own per-job value.
-#   - MC and GC are 5s, finer than the 10s the local-only compose file
-#     (infra/docker/prometheus/prometheus.yml) intends. The ORIGINAL reason is
+#   - MC and GC are 5s. The ORIGINAL reason is
 #     gone (2026-11-28): no env-test or browser e2e waits on a per-instance MC
 #     counter any more (the `mh_notifications` serial group and every such gate
 #     were removed). What still rides on the cadence:
@@ -76,9 +72,6 @@ rule_files:
 #     job would go `up == 0` and EVERY Prometheus-gated env-test would fail
 #     with a symptom that does not mention scraping; check
 #     `up{job=~"ac-service|gc-service|mc-service|mh-service"}` first.
-#   - ANCHOR (DRY): the compose file's per-job values diverge from these on
-#     purpose (see its reciprocal note); the sync guard D1 asked for is still
-#     owed (docs/TODO.md D1).
 scrape_configs:
   # ADR-0041 §5: every target below serves TLS and is verified against the
   # internal CA bundle for its Service's name (targets are pod IPs or

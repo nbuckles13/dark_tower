@@ -258,8 +258,20 @@ pub async fn connect_internal_grpc(
             let connector = connector.clone();
             let server_name = server_name.clone();
             async move {
-                let host = uri.host().unwrap_or_default().to_owned();
-                let port = uri.port_u16().unwrap_or(443);
+                // An IPv6 literal's host is bracketed in a URI; a socket
+                // address is not. No port is a malformed address, not 443.
+                let host = uri
+                    .host()
+                    .unwrap_or_default()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_owned();
+                let port = uri.port_u16().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("internal gRPC address {uri} has no port"),
+                    )
+                })?;
                 let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
                 let tls = connector.connect(server_name, tcp).await?;
                 Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(tls))
