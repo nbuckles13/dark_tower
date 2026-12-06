@@ -34,6 +34,7 @@ import { DEV_SERVER_HOST, DEV_SERVER_PORT } from '../vite/devServer.js';
 import {
   AC_TLS_NAME,
   GC_TLS_NAME,
+  PROMETHEUS_TLS_NAME,
   internalFetch,
   type InternalFetchInit,
 } from '../vite/internalTls.js';
@@ -48,6 +49,9 @@ export type InternalFetch = (url: string, init?: InternalFetchInit) => Promise<R
 export const acFetch: InternalFetch = (url, init) => internalFetch(AC_TLS_NAME, url, init);
 /** `fetch` for the Global Controller: as {@link acFetch}, verified for the GC service. */
 export const gcFetch: InternalFetch = (url, init) => internalFetch(GC_TLS_NAME, url, init);
+/** `fetch` for Prometheus: as {@link acFetch}, verified for the Prometheus service. */
+export const prometheusFetch: InternalFetch = (url, init) =>
+  internalFetch(PROMETHEUS_TLS_NAME, url, init);
 
 /**
  * {@link gcFetch} in the shape of the global `fetch`, for clients that take a `fetch`
@@ -202,7 +206,8 @@ if (devServerHost !== DEV_SERVER_HOST) {
 // AC serves TLS only (ADR-0041); the harness reaches it with `acFetch` (below).
 const acUrl = readUrl('E2E_AC_URL', 'https://127.0.0.1:8443');
 const gcUrl = readUrl('E2E_GC_URL', 'https://127.0.0.1:8444');
-const prometheusUrl = readUrl('E2E_PROMETHEUS_URL', 'http://127.0.0.1:9090');
+// Prometheus serves TLS only as well (ADR-0041 §5); reached with `prometheusFetch`.
+const prometheusUrl = readUrl('E2E_PROMETHEUS_URL', 'https://127.0.0.1:9090');
 
 /** Resolved browser-E2E environment (see module header for the default sources). */
 export const e2eEnv = {

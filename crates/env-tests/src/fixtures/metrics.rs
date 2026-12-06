@@ -68,11 +68,21 @@ pub struct PrometheusClient {
 }
 
 impl PrometheusClient {
-    /// Create a new Prometheus client.
+    /// Create a new Prometheus client for `cluster.prometheus_base_url`.
+    ///
+    /// Prometheus serves TLS only (ADR-0041 §5): the client trusts the
+    /// internal CA alone and reaches Prometheus by the name its certificate
+    /// is verified for (`cluster::internal_http_client_builder`).
+    ///
+    /// # Panics
+    ///
+    /// PRECONDITION: as `internal_http_client_builder`.
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
-            http_client: Client::new(),
+            http_client: crate::cluster::internal_http_client_builder()
+                .build()
+                .unwrap_or_else(|e| panic!("PRECONDITION: Prometheus HTTP client: {e}")),
         }
     }
 

@@ -133,8 +133,12 @@ display_cluster_info() {
     grafana_url=$(jq -r '.container_urls.grafana // empty' "$ports_file")
     prometheus_url=$(jq -r '.container_urls.prometheus // empty' "$ports_file")
     loki_url=$(jq -r '.container_urls.loki // empty' "$ports_file")
+    # TLS only as well (ADR-0041 §5): https whatever the helper wrote.
+    [ -z "$grafana_url" ] || grafana_url="https://${grafana_url#*://}"
+    [ -z "$prometheus_url" ] || prometheus_url="https://${prometheus_url#*://}"
+    [ -z "$loki_url" ] || loki_url="https://${loki_url#*://}"
     echo "" >&2
-    echo "Observability (from container):" >&2
+    echo "Observability (from container; TLS, verify against the internal CA bundle):" >&2
     echo "  Grafana:    $grafana_url" >&2
     echo "  Prometheus: $prometheus_url" >&2
     echo "  Loki:       $loki_url" >&2
@@ -163,6 +167,9 @@ display_cluster_info() {
     prometheus_host=$(jq -r '.host_urls.prometheus // empty' "$ports_file")
     grafana_host=$(jq -r '.host_urls.grafana // empty' "$ports_file")
     loki_host=$(jq -r '.host_urls.loki // empty' "$ports_file")
+    [ -z "$prometheus_host" ] || prometheus_host="https://${prometheus_host#*://}"
+    [ -z "$grafana_host" ] || grafana_host="https://${grafana_host#*://}"
+    [ -z "$loki_host" ] || loki_host="https://${loki_host#*://}"
     if [ -n "$grafana_host" ]; then
         echo "" >&2
         echo "Browser access (from host):" >&2

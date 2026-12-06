@@ -43,7 +43,9 @@ spec:
         # VERIFIED DIGEST for this tag:
         #   sha256:fd328de2552466ad78385e1b1289c3f2402b1c45f265b252aab1955b42845ac1
         # `delta_to_cumulative`, `filter`, `transform`, `memory_limiter`,
-        # `health_check`, the `otlp` receiver and the `prometheus` exporter were all
+        # `health_check`, the `otlp` and `prometheus` receivers and the `prometheus`
+        # exporter (the `prometheus` receiver re-serves the collector's own
+        # telemetry over TLS, ADR-0041 §5) were all
         # confirmed present by running `otelcol-contrib components` from THAT digest
         # — not read from release notes. 0.103.1 is the proof that matters: it
         # loads this same config far enough to CrashLoop on a missing processor.
@@ -124,6 +126,7 @@ spec:
           httpGet:
             path: /
             port: health
+            scheme: HTTPS
           initialDelaySeconds: 10
           periodSeconds: 10
           timeoutSeconds: 5
@@ -133,6 +136,7 @@ spec:
           httpGet:
             path: /
             port: health
+            scheme: HTTPS
           initialDelaySeconds: 5
           periodSeconds: 5
           timeoutSeconds: 3
@@ -142,7 +146,7 @@ spec:
         - name: config
           mountPath: /etc/otelcol-contrib
           readOnly: true
-        # The serving certificate of the OTLP listeners (ADR-0041 §5); the
+        # The serving certificate of every listener (ADR-0041 §5); the
         # paths are the ones collector.yaml states.
         - name: internal-tls
           mountPath: /etc/internal-tls

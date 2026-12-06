@@ -339,7 +339,7 @@ cargo run --bin load-test -- --concurrent 100 --duration 60s
 
 #### Viewing Metrics
 
-Open Prometheus: `http://localhost:9090`
+Open Prometheus: `https://localhost:9090` (TLS only; see `docs/LOCAL_DEVELOPMENT.md` "Access Services" for the certificate)
 
 Example queries:
 ```promql
@@ -355,7 +355,7 @@ histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m]))
 
 #### Viewing Dashboards
 
-Open Grafana: `http://localhost:3000`
+Open Grafana: `https://localhost:3000` (TLS only, as above)
 - Username: `admin`
 - Password: `admin`
 

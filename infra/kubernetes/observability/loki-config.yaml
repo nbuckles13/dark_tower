@@ -33,6 +33,9 @@ spec:
         app: loki
         component: logging
     spec:
+      # The certificate Secret is mounted group-readable for the image's user.
+      securityContext:
+        fsGroup: 10001
       containers:
         - name: loki
           image: grafana/loki:2.9.3
@@ -45,13 +48,28 @@ spec:
           args:
             - "-config.file=/etc/loki/loki.yaml"
           ports:
-            - containerPort: 3100
+            - name: https
+              containerPort: 3100
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: https
+              scheme: HTTPS
+            periodSeconds: 5
+            timeoutSeconds: 3
           volumeMounts:
+            - name: internal-tls
+              mountPath: /etc/internal-tls
+              readOnly: true
             - name: config
               mountPath: /etc/loki
             - name: data
               mountPath: /loki
       volumes:
+        - name: internal-tls
+          secret:
+            secretName: loki-internal-tls
+            defaultMode: 0440
         - name: config
           configMap:
             name: loki-config
@@ -70,7 +88,9 @@ spec:
   selector:
     app: loki
   ports:
-    - port: 3100
+    # The NAME is the scheme host tooling uses for this port.
+    - name: https
+      port: 3100
       targetPort: 3100
       nodePort: 30080
   type: NodePort

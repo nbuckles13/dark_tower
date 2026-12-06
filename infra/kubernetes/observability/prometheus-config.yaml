@@ -78,6 +78,9 @@ spec:
         component: monitoring
     spec:
       serviceAccountName: prometheus
+      # The certificate Secret is mounted group-readable for this group.
+      securityContext:
+        fsGroup: 65534
       containers:
         - name: prometheus
           image: prom/prometheus:v2.48.0
@@ -91,6 +94,9 @@ spec:
           args:
             - "--config.file=/etc/prometheus/prometheus.yml"
             - "--storage.tsdb.path=/prometheus"
+            # TLS only (ADR-0041 §5): the API and UI are served with the
+            # certificate `prometheus-internal-tls`.
+            - "--web.config.file=/etc/web-tls/web.yml"
             # NO `--web.enable-lifecycle`. It was removed on 2026-09-09 with the
             # alert-rule loading change, and the reason is that change: the flag
             # enables unauthenticated `POST /-/reload` AND `POST /-/quit`, this
@@ -104,8 +110,24 @@ spec:
             # generated with content hashes, so a rules edit changes the
             # Deployment spec and rolls the pod.
           ports:
-            - containerPort: 9090
+            - name: https
+              containerPort: 9090
+          # The kubelet does not verify the certificate; that a certificate is
+          # served at all is what this adds over a TCP check.
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: https
+              scheme: HTTPS
+            periodSeconds: 5
+            timeoutSeconds: 3
           volumeMounts:
+            - name: web-tls
+              mountPath: /etc/web-tls
+              readOnly: true
+            - name: internal-tls
+              mountPath: /etc/internal-tls
+              readOnly: true
             - name: config
               mountPath: /etc/prometheus
             # Mounted at the path `rule_files: "rules/[a-z]*-alerts.yaml"`
@@ -127,6 +149,13 @@ spec:
         - name: config
           configMap:
             name: prometheus-config
+        - name: web-tls
+          configMap:
+            name: web-tls-config
+        - name: internal-tls
+          secret:
+            secretName: prometheus-internal-tls
+            defaultMode: 0440
         # ONE directory from one ConfigMap per rules file (generated in
         # infra/docker/prometheus/kustomization.yaml, which says why they are
         # split). Not `optional:`: a missing ConfigMap fails pod start rather
@@ -167,7 +196,9 @@ spec:
   selector:
     app: prometheus
   ports:
-    - port: 9090
+    # The NAME is the scheme host tooling uses for this port.
+    - name: https
+      port: 9090
       targetPort: 9090
       nodePort: 30090
   type: NodePort

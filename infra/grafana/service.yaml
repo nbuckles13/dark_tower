@@ -7,7 +7,9 @@ spec:
   selector:
     app: grafana
   ports:
-    - port: 3000
+    # The NAME is the scheme host tooling uses for this port.
+    - name: https
+      port: 3000
       targetPort: 3000
       nodePort: 30030
   type: NodePort

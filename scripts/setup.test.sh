@@ -3028,6 +3028,60 @@ for pair in "ac-service|OTLP_ENDPOINT|4317" "gc-service|OTLP_ENDPOINT|4317" "mc-
   assert_rc "otel-endpoint-is-tls-to-a-certified-name:${svc}:${key}" 0 "$([[ -n "$otel_host" ]] && grep -qxF "    - ${otel_host}" "${otel_dir}/certificate.yaml" && echo 0 || echo "1 (host='${otel_host}')")"
 done
 
+# ADR-0041 §5: the observability stack serves TLS only. Each name host tooling verifies
+# (shell, Rust and, for Prometheus, TypeScript) must agree and be on that component's
+# certificate; so must the name of every Prometheus scrape job and the host in Promtail's
+# and Grafana's URLs. Every file-based server names the certificate where it is mounted.
+obs="${REPO_ROOT}/infra/kubernetes/observability"
+rs_name() { sed -nE "/^pub const $1_TLS_NAME: &str =/ {N; s/.*\"([^\"]+)\";.*/\1/p}" "${REPO_ROOT}/crates/env-tests/src/cluster.rs"; }
+cert_has() { awk -v n="$2" '/^kind: Certificate/ {c = 1} /^---/ {c = 0} c && $0 == "    - " n {f = 1} END {exit f ? 0 : 1}' "$1"; }
+for pair in "PROMETHEUS|${obs}/certificates.yaml" "GRAFANA|${REPO_ROOT}/infra/grafana/certificate.yaml" "LOKI|${obs}/certificates.yaml"; do
+  key="${pair%%|*}"; cert_file="${pair#*|}"
+  names="$(sh_name "$key"; rs_name "$key")"
+  [[ "$key" == PROMETHEUS ]] && names+=$'\n'"$(sed -nE "s/^export const PROMETHEUS_TLS_NAME = '([^']+)';\$/\1/p" "${REPO_ROOT}/packages/web-app/vite/internalTls.ts")"
+  want=2; [[ "$key" == PROMETHEUS ]] && want=3
+  assert_rc "obs-tls-name-copies-found:${key}" "$want" "$(grep -c . <<< "$names")"
+  assert_rc "obs-tls-name-copies-agree:${key}" 1 "$(sort -u <<< "$names" | grep -c .)"
+  assert_rc "obs-tls-name-is-on-the-certificate:${key}" 0 "$(cert_has "$cert_file" "$(head -n1 <<< "$names")" && echo 0 || echo 1)"
+done
+job_name_of() { awk "/job_name: '$1'/ {j = 1} j && /server_name:/ {print \$2; exit}" "${obs}/prometheus.yml"; }
+for pair in "prometheus|${obs}/certificates.yaml" "kube-state-metrics|${obs}/certificates.yaml" "node-exporter|${obs}/certificates.yaml" "otel-collector|${otel_dir}/certificate.yaml" "otel-collector-telemetry|${otel_dir}/certificate.yaml"; do
+  job="${pair%%|*}"; cert_file="${pair#*|}"; n="$(job_name_of "$job")"
+  assert_rc "scrape-job-verifies-a-certified-name:${job}" 0 "$([[ -n "$n" ]] && cert_has "$cert_file" "$n" && echo 0 || echo "1 (name='${n}')")"
+done
+# No scrape job is plaintext, and none turns verification off.
+assert_rc "every-scrape-job-is-https" "$(grep -c '^  - job_name:' "${obs}/prometheus.yml")" "$(grep -c '^    scheme: https$' "${obs}/prometheus.yml")"
+assert_rc "no-scrape-job-skips-verification" 0 "$(grep -v '^[[:space:]]*#' "${obs}/prometheus.yml" | grep -c 'insecure_skip_verify')"
+promtail_host="$(sed -nE 's#^  - url: https://([^:/]+):3100/.*#\1#p' "${obs}/promtail.yaml")"
+assert_rc "promtail-pushes-over-tls-to-a-certified-name" 0 "$([[ -n "$promtail_host" ]] && cert_has "${obs}/certificates.yaml" "$promtail_host" && echo 0 || echo "1 (host='${promtail_host}')")"
+for pair in "prometheus:9090|${obs}/certificates.yaml" "loki:3100|${obs}/certificates.yaml"; do
+  hp="${pair%%|*}"; cert_file="${pair#*|}"
+  assert_rc "grafana-datasource-is-tls-to-a-certified-name:${hp}" 0 "$(grep -qxF "    url: https://${hp}" "${REPO_ROOT}/infra/grafana/provisioning/datasources/datasources.yaml" && cert_has "$cert_file" "${hp%%:*}" && echo 0 || echo 1)"
+done
+assert_rc "grafana-datasources-verify-against-the-ca" 2 "$(grep -c 'tlsCACert: \$__file{/etc/internal-ca/ca-bundle.pem}' "${REPO_ROOT}/infra/grafana/provisioning/datasources/datasources.yaml")"
+# web-tls.yml (Prometheus, node-exporter, kube-state-metrics), loki.yaml and Grafana's env
+# name the certificate files under the directory each workload mounts its certificate at.
+tls_mount_of() { awk '/- name: internal-tls$/ {f = 1; next} f && /mountPath:/ {print $2; exit}' "$1"; }
+for wl in "${obs}/prometheus-config.yaml" "${obs}/node-exporter.yaml" "${obs}/kube-state-metrics.yaml"; do
+  m="$(tls_mount_of "$wl")"
+  assert_rc "web-tls-names-the-mounted-certificate:$(basename "$wl")" 0 "$([[ -n "$m" ]] && grep -qxF "  cert_file: ${m}/tls.crt" "${obs}/web-tls.yml" && grep -qxF "  key_file: ${m}/tls.key" "${obs}/web-tls.yml" && echo 0 || echo 1)"
+done
+m="$(tls_mount_of "${obs}/loki-config.yaml")"
+assert_rc "loki-names-the-mounted-certificate" 0 "$([[ -n "$m" ]] && grep -qxF "    cert_file: ${m}/tls.crt" "${obs}/loki.yaml" && grep -qxF "    key_file: ${m}/tls.key" "${obs}/loki.yaml" && echo 0 || echo 1)"
+m="$(tls_mount_of "${REPO_ROOT}/infra/grafana/deployment.yaml")"
+assert_rc "grafana-names-the-mounted-certificate" 0 "$([[ -n "$m" ]] && grep -qxF "              value: ${m}/tls.crt" "${REPO_ROOT}/infra/grafana/deployment.yaml" && grep -qxF "              value: ${m}/tls.key" "${REPO_ROOT}/infra/grafana/deployment.yaml" && echo 0 || echo 1)"
+# The collector: every listener that leaves the pod names the mounted certificate (two OTLP
+# receivers, two Prometheus exporters, the health check), and its own telemetry reader,
+# which cannot serve TLS, listens on loopback only.
+assert_rc "otel-every-listener-serves-the-mounted-certificate" 5 "$(grep -cE "^ +cert_file: ${otel_mount}/tls.crt\$" "${otel_dir}/collector.yaml")"
+assert_rc "otel-no-plaintext-listener-leaves-the-pod" 5 "$(grep -v '^[[:space:]]*#' "${otel_dir}/collector.yaml" | grep -cE '^ +endpoint: 0\.0\.0\.0:')"
+assert_rc "otel-own-telemetry-reader-is-loopback" 1 "$(grep -cxF '                host: 127.0.0.1' "${otel_dir}/collector.yaml")"
+assert_rc "otel-nothing-else-binds-all-interfaces" 0 "$(grep -v '^[[:space:]]*#' "${otel_dir}/collector.yaml" | grep -cE '^ +host: 0\.0\.0\.0')"
+# The NodePorts host tooling reaches are NAMED for their scheme.
+for f in "${obs}/prometheus-config.yaml" "${obs}/loki-config.yaml" "${REPO_ROOT}/infra/grafana/service.yaml"; do
+  assert_rc "nodeport-is-named-https:$(basename "$f")" 0 "$(grep -B1 -E '^ +port: (9090|3100|3000)$' "$f" | grep -qE '^ +- name: https$' && echo 0 || echo 1)"
+done
+
 # ADR-0041 §5: every PostgreSQL client names the CA bundle by path (`sslrootcert=`) in its
 # DATABASE_URL. That path restates two facts owned elsewhere — where the workload mounts the
 # `internal-ca` volume, and the key the trust-manager Bundle writes. Guard the drift: each

@@ -62,6 +62,14 @@ configMapGenerator:
         component: monitoring
     files:
       - prometheus.yml
+  # The shared TLS server settings (web-tls.yml says who reads it).
+  - name: web-tls-config
+    namespace: dark-tower-observability
+    options:
+      labels:
+        component: monitoring
+    files:
+      - web.yml=web-tls.yml
   # Loki and Promtail server configs: same shape and same reasons as
   # `prometheus-config` above (hash suffix -> the StatefulSet / DaemonSet pod
   # template changes -> the pod rolls; `namespace:` load-bearing). Every

@@ -17,7 +17,7 @@
 # (see the note at that `sed`; the only permitted divergence). A harness carrying
 # its own copy of the config would only prove something about the copy.
 #
-# THE OTLP RECEIVERS ARE TLS ONLY (ADR-0041 §5), and the committed config names
+# EVERY COLLECTOR LISTENER IS TLS ONLY (ADR-0041 §5), and the committed config names
 # the certificate files where `deployment.yaml` mounts them. The harness mounts
 # a throwaway self-signed certificate for 127.0.0.1 at that same path and the
 # drivers verify it — the config is still the committed one, unedited.
@@ -106,7 +106,7 @@ spec:
     image: $IMAGE
     args: ["--config=/etc/col/config.yaml"]
     securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
-    readinessProbe: {httpGet: {path: /, port: 13133}, periodSeconds: 2}
+    readinessProbe: {httpGet: {path: /, port: 13133, scheme: HTTPS}, periodSeconds: 2}
     volumeMounts: [{name: c, mountPath: /etc/col}, {name: tmp, mountPath: /tmp}, {name: tls, mountPath: $TLS_MOUNT, readOnly: true}]
   volumes: [{name: c, configMap: {name: col}}, {name: tmp, emptyDir: {}}, {name: tls, secret: {secretName: col-tls, defaultMode: 0440}}]
 EOF
@@ -123,7 +123,7 @@ echo "imageID: $(kubectl -n "$NS" get pod col -o jsonpath='{.status.containerSta
 
 kubectl -n "$NS" port-forward pod/col 14318:4318 18889:8889 18888:8888 >/dev/null 2>&1 &
 PF=$!
-for _ in $(seq 40); do curl -s -o /dev/null http://127.0.0.1:18889/metrics && break; sleep 0.5; done
+for _ in $(seq 40); do curl -s --cacert "$WORK/tls.crt" -o /dev/null https://127.0.0.1:18889/metrics && break; sleep 0.5; done
 
 rc=0
 if [[ "$SCEN" == sdk ]]; then
@@ -134,7 +134,7 @@ if [[ "$SCEN" == sdk ]]; then
     (
       cd "$REPO_ROOT/packages/sdk-core"
       cp "$HERE/sdk_writers.mjs" ./.dt-sdk-writers.tmp.mjs
-      node ./.dt-sdk-writers.tmp.mjs https://127.0.0.1:14318 http://127.0.0.1:18889 "$mode"
+      node ./.dt-sdk-writers.tmp.mjs https://127.0.0.1:14318 https://127.0.0.1:18889 "$mode"
       r=$?
       rm -f ./.dt-sdk-writers.tmp.mjs
       exit $r
@@ -142,11 +142,11 @@ if [[ "$SCEN" == sdk ]]; then
   done
 else
   python3 "$HERE/acceptance_driver.py" \
-    https://127.0.0.1:14318 http://127.0.0.1:18889 4 "$SCEN" "$IDLE" || rc=$?
+    https://127.0.0.1:14318 https://127.0.0.1:18889 4 "$SCEN" "$IDLE" || rc=$?
 fi
 
 echo "--- collector self-telemetry (:8888)"
-curl -s http://127.0.0.1:18888/metrics \
+curl -s --cacert "$WORK/tls.crt" https://127.0.0.1:18888/metrics \
   | grep -E '^otelcol_(process_memory_rss|deltatocumulative|delta_to_cumulative|processor_(incoming|outgoing)_items|receiver_refused|processor_refused|exporter_send_failed)' \
   | cut -c1-240 || true
 echo "--- collector warnings/errors"

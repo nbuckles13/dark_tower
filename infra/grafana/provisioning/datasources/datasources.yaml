@@ -1,3 +1,7 @@
+# Both datasources are TLS only (ADR-0041 §5) and verified against the
+# internal CA bundle, for the Service name in the URL (each certificate names
+# its short Service name). Grafana reads the bundle file when it provisions,
+# at startup: after a CA rotation Grafana must be restarted.
 apiVersion: 1
 
 datasources:
@@ -5,13 +9,21 @@ datasources:
     type: prometheus
     uid: prometheus
     access: proxy
-    url: http://prometheus:9090
+    url: https://prometheus:9090
     isDefault: true
     editable: true
+    jsonData:
+      tlsAuthWithCACert: true
+    secureJsonData:
+      tlsCACert: $__file{/etc/internal-ca/ca-bundle.pem}
 
   - name: Loki
     type: loki
     uid: loki
     access: proxy
-    url: http://loki:3100
+    url: https://loki:3100
     editable: true
+    jsonData:
+      tlsAuthWithCACert: true
+    secureJsonData:
+      tlsCACert: $__file{/etc/internal-ca/ca-bundle.pem}

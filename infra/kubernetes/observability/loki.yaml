@@ -1,9 +1,22 @@
 auth_enabled: false
 
+# TLS only (ADR-0041 §5): the HTTP API is served with the certificate
+# `loki-internal-tls` (read on each handshake, so a renewal needs no restart),
+# TLS 1.3, no client certificate requested. Loki's gRPC port carries only this
+# single process talking to itself, so it listens on loopback and nothing else
+# can reach it.
 server:
   http_listen_port: 3100
+  http_tls_config:
+    cert_file: /etc/internal-tls/tls.crt
+    key_file: /etc/internal-tls/tls.key
+  tls_min_version: VersionTLS13
+  grpc_listen_address: 127.0.0.1
 
 common:
+  # Where this instance tells its own components to find it: the loopback
+  # gRPC listener above.
+  instance_addr: 127.0.0.1
   path_prefix: /loki
   storage:
     filesystem:

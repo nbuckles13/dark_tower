@@ -222,6 +222,29 @@ instance identity stays deferred. Adding it later is a change to AC alone.
   with `OTLP collector unreachable`. AC gains `INTERNAL_CA_BUNDLE_PATH` for this. GC's
   browser-telemetry forwarder uses the internal bundle's HTTPS-only client, and a non-empty
   `OTEL_COLLECTOR_ENDPOINT` must be `https://`.
+- **The observability stack** (row 11). Prometheus, node-exporter and kube-state-metrics share
+  one TLS server file (`web-tls.yml`); they and Loki read the certificate on each handshake.
+  Every Prometheus scrape job is `https` with the internal CA bundle and the target's service
+  name, including Prometheus's scrape of itself. Promtail and Grafana's two datasources verify
+  Loki and Prometheus the same way. Host tooling (env-tests, the browser suite, `layer7.sh`)
+  reaches Prometheus, Grafana and Loki as it reaches AC and GC: the forwarded address, verified
+  for the service's name.
+  - **The kubelet scrape verifies.** It always went through the API server's node proxy; the
+    `insecure_skip_verify` it carried was unnecessary and is deleted, so the API server is
+    verified against the cluster CA.
+  - **The collector's own telemetry** cannot be served over TLS by the collector (its reader
+    has no such setting). The reader listens on loopback and a second pipeline re-serves it on
+    the same port with the collector's certificate. The stored series are unchanged — names,
+    `job` and `instance` — which was measured, not assumed: without
+    `translation_strategy: UnderscoreEscapingWithoutSuffixes` the re-export renames counters.
+    The collector's client-metrics exporter and health check are TLS too.
+  - **Loki's gRPC port** carries only the single Loki process talking to itself: it listens on
+    loopback. **Promtail's own server** had no consumer and is off.
+  - **Grafana reads its certificate and the CA bundle once, at start** (measured on 10.2.2). A
+    liveness probe fails when either file is newer than the process, so the kubelet restarts
+    Grafana on a renewal or a CA rotation — a restart of a stateless UI roughly every 60 days.
+  - Kubelet probes of these listeners use `scheme: HTTPS`; the kubelet does not verify the
+    certificate, as for the services (row 2b).
 - **The local socket stays.** It is not a network listener: it is reachable only from inside
   the pod, by `kubectl exec`, the readiness probe and the reload sidecar.
 - **What sqlx does not let a caller control** (accepted, recorded): its rustls configuration
@@ -345,7 +368,7 @@ listener's probes and Prometheus scrape config, manifests, tests, runbooks and T
 | 8 | Service account authentication (§3): ServiceAccounts for AC, GC, MC, MH; AC accepts a service account token as a client assertion, validates it by TokenReview, and matches the client record by `subject` (schema: a subject or a secret hash, never both; never `default`; unique); AC's `system:auth-delegator` binding and API-server egress; projected token mounts (audience `ac-service`); GC/MC/MH token managers read the token file; their client secrets, Secrets and seeded hashes deleted | ✅ Done | Decisions made in implementation: no lockout on this path, and a secret guessed at a service-account client is treated as an unknown client (so nobody can lock a service out); a token that does not claim a registered subject is refused without asking the API server; TokenReview unavailable is 503, with `ac_client_assertions_total{outcome}` and an alert; the wire format stays JSON; subject records are still seeded by SQL in Kind (the admin API does not create them) |
 | 9 | Postgres: server TLS (1.3 only, explicit `pg_hba.conf` with no plaintext network line); AC, GC and the migration Job on `verify-full` against the CA bundle, enforced in `common::db`; sqlx and the db-migrate image's sqlx-cli with the ring rustls backend; reload sidecar; the CA bundle published before migrations | ✅ Done | The key needed no copy (see §5). Residuals in §5: sqlx's extra public roots and its once-per-pool CA read |
 | 10 | Redis: TLS only on the standard port (plaintext port closed, TLS 1.3, no client certificate requested); MC on `rediss://`, verifying against the CA bundle and refusing a `redis://` URL at startup; reload sidecar | ✅ Done | The redis crate, given a root CA, trusts only that CA. Residuals in §5: it allows TLS 1.2 client-side (the server refuses it), reads the CA once at MC start, and its handshakes are not counted in `mc_tls_*`. The local socket stays for probes and the sidecar. MC never reconnects to Redis (pre-existing; filed) |
-| 11 | OTLP, Prometheus/Grafana/Loki/Promtail, node-exporter, kube-state-metrics | ❌ Pending | |
+| 11 | OTLP, Prometheus/Grafana/Loki/Promtail, node-exporter, kube-state-metrics | ✅ Done | Every listener in §5's table is TLS 1.3 only and every client verifies it; the guard's pending list is empty and the kubelet scrape's exception is gone (it verifies the API server). Details and residuals in §5: the collector's own telemetry is re-served over TLS; Loki's gRPC and Promtail's server are not network listeners; Grafana restarts on a renewal |
 | 12 | Delete the guard's list mechanism; mark ADR-0003/0012 amendments in place | ❌ Pending | |
 
 ## Alternatives Considered

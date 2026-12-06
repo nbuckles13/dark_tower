@@ -352,6 +352,13 @@ async fn issue_for_credential(
 
     // Determine scopes (use requested scopes if provided and valid, otherwise use default)
     let scopes = if let Some(req_scopes) = requested_scopes {
+        // `scope: ""` (or only whitespace) asks for nothing. It is refused
+        // rather than answered with a token that carries no scope.
+        if req_scopes.is_empty() {
+            return Err(AcError::BadRequest(
+                "scope must name at least one scope when present",
+            ));
+        }
         // Verify requested scopes are subset of allowed scopes
         let all_valid = req_scopes.iter().all(|s| credential.scopes.contains(s));
 

@@ -40,9 +40,9 @@ impl Default for ClusterPorts {
             ac_url: "https://localhost:8082".to_string(),
             gc_url: "https://localhost:8080".to_string(),
             mc_webtransport_url: "https://localhost:4433".to_string(),
-            prometheus_url: "http://localhost:9090".to_string(),
-            grafana_url: "http://localhost:3000".to_string(),
-            loki_url: Some("http://localhost:3100".to_string()),
+            prometheus_url: "https://localhost:9090".to_string(),
+            grafana_url: "https://localhost:3000".to_string(),
+            loki_url: Some("https://localhost:3100".to_string()),
         }
     }
 }
@@ -53,9 +53,12 @@ impl ClusterPorts {
     /// Reads the following env vars as full URLs:
     /// - `ENV_TEST_AC_URL` (default: `https://localhost:8082`)
     /// - `ENV_TEST_GC_URL` (default: `https://localhost:8080`)
-    /// - `ENV_TEST_PROMETHEUS_URL` (default: `http://localhost:9090`)
-    /// - `ENV_TEST_GRAFANA_URL` (default: `http://localhost:3000`)
-    /// - `ENV_TEST_LOKI_URL` (default: `http://localhost:3100`)
+    /// - `ENV_TEST_PROMETHEUS_URL` (default: `https://localhost:9090`)
+    /// - `ENV_TEST_GRAFANA_URL` (default: `https://localhost:3000`)
+    /// - `ENV_TEST_LOKI_URL` (default: `https://localhost:3100`)
+    ///
+    /// Every one is the ADDRESS of a forwarded port and must be `https://`:
+    /// the whole cluster serves TLS only (ADR-0041).
     ///
     /// MC/MH endpoints come from GC join response, not configuration.
     pub fn from_env() -> Result<Self, ClusterError> {
@@ -65,30 +68,28 @@ impl ClusterPorts {
         // is dialled and the certificate is verified for the AC service — see
         // `internal_http_client_builder`. A plaintext scheme here is a stale
         // environment, not something to dial.
-        let ac_url = read_env_url("ENV_TEST_AC_URL", &defaults.ac_url)?;
-        if !ac_url.starts_with("https://") {
-            return Err(ClusterError::UrlParseError {
-                url: ac_url,
-                reason: "ENV_TEST_AC_URL must be https:// — AC serves TLS only (ADR-0041)"
-                    .to_string(),
-            });
-        }
-        let gc_url = read_env_url("ENV_TEST_GC_URL", &defaults.gc_url)?;
-        if !gc_url.starts_with("https://") {
-            return Err(ClusterError::UrlParseError {
-                url: gc_url,
-                reason: "ENV_TEST_GC_URL must be https:// — GC serves TLS only (ADR-0041)"
-                    .to_string(),
-            });
-        }
-        let prometheus_url = read_env_url("ENV_TEST_PROMETHEUS_URL", &defaults.prometheus_url)?;
-        let grafana_url = read_env_url("ENV_TEST_GRAFANA_URL", &defaults.grafana_url)?;
+        let ac_url = require_tls(
+            "ENV_TEST_AC_URL",
+            read_env_url("ENV_TEST_AC_URL", &defaults.ac_url)?,
+        )?;
+        let gc_url = require_tls(
+            "ENV_TEST_GC_URL",
+            read_env_url("ENV_TEST_GC_URL", &defaults.gc_url)?,
+        )?;
+        let prometheus_url = require_tls(
+            "ENV_TEST_PROMETHEUS_URL",
+            read_env_url("ENV_TEST_PROMETHEUS_URL", &defaults.prometheus_url)?,
+        )?;
+        let grafana_url = require_tls(
+            "ENV_TEST_GRAFANA_URL",
+            read_env_url("ENV_TEST_GRAFANA_URL", &defaults.grafana_url)?,
+        )?;
         let loki_url = match std::env::var("ENV_TEST_LOKI_URL") {
             Ok(url) if !url.is_empty() => {
                 let url = url.trim_end_matches('/').to_string();
                 parse_host_port(&url)?;
                 eprintln!("[env-tests] ENV_TEST_LOKI_URL = {url} (from env)");
-                Some(url)
+                Some(require_tls("ENV_TEST_LOKI_URL", url)?)
             }
             _ => {
                 eprintln!(
@@ -110,6 +111,20 @@ impl ClusterPorts {
     }
 }
 
+/// A forwarded address must be `https://`: everything in the cluster serves TLS
+/// only (ADR-0041). A plaintext scheme is a stale environment, not something
+/// to dial.
+fn require_tls(var_name: &str, url: String) -> Result<String, ClusterError> {
+    if url.starts_with("https://") {
+        Ok(url)
+    } else {
+        Err(ClusterError::UrlParseError {
+            url,
+            reason: format!("{var_name} must be https:// — the cluster serves TLS only (ADR-0041)"),
+        })
+    }
+}
+
 /// The DNS name AC's internal certificate is verified for (ADR-0041 §2). One of
 /// four copies (shell, TypeScript, Prometheus, here); `scripts/setup.test.sh`
 /// fails if they or AC's certificate disagree.
@@ -122,6 +137,28 @@ pub const GC_TLS_NAME: &str = "gc-service.dark-tower.svc.cluster.local";
 /// The DNS name MH's internal certificate is verified for. Copies and guard as
 /// [`AC_TLS_NAME`] (here the other copy is MC's `MH_GRPC_TLS_NAME`).
 pub const MH_TLS_NAME: &str = "mh-service.dark-tower.svc.cluster.local";
+
+/// The DNS name Prometheus's internal certificate is verified for. Copies and
+/// guard as [`AC_TLS_NAME`].
+pub const PROMETHEUS_TLS_NAME: &str = "prometheus.dark-tower-observability.svc.cluster.local";
+
+/// The DNS name Grafana's internal certificate is verified for. Copies and
+/// guard as [`AC_TLS_NAME`].
+pub const GRAFANA_TLS_NAME: &str = "grafana.dark-tower-observability.svc.cluster.local";
+
+/// The DNS name Loki's internal certificate is verified for. Copies and guard
+/// as [`AC_TLS_NAME`].
+pub const LOKI_TLS_NAME: &str = "loki.dark-tower-observability.svc.cluster.local";
+
+/// Where each service's forwarded port is, for pinning its TLS name to.
+#[derive(Clone, Copy)]
+struct Forwarded {
+    ac: std::net::SocketAddr,
+    gc: std::net::SocketAddr,
+    prometheus: std::net::SocketAddr,
+    grafana: std::net::SocketAddr,
+    loki: Option<std::net::SocketAddr>,
+}
 
 /// The internal CA bundle (PEM), read once from the cluster: the ConfigMap
 /// trust-manager publishes, the same one every in-cluster client mounts.
@@ -242,38 +279,39 @@ pub async fn connect_internal_grpc(
 /// every host-side client does — the URL names the AC service
 /// ([`AC_TLS_NAME`], which the certificate is verified for) and the connection
 /// goes to AC's forwarded address (`ENV_TEST_AC_URL`). Verification is never
-/// off. Plain-`http` URLs (services not yet on TLS) work through it unchanged.
+/// off. GC, Prometheus, Grafana and Loki are reached the same way, each by its
+/// own name and forwarded address. The client speaks HTTPS only.
 ///
 /// # Panics
 ///
-/// PRECONDITION: the CA bundle is unreadable, or `ENV_TEST_AC_URL` is unusable.
+/// PRECONDITION: the CA bundle is unreadable, or an `ENV_TEST_*_URL` is unusable.
 pub fn internal_http_client_builder() -> reqwest::ClientBuilder {
-    let (ac, gc) = forwarded_addresses();
-    client_builder_for(ac, gc)
+    client_builder_for(forwarded_addresses())
 }
 
 /// [`internal_http_client_builder`] for explicit forwarded addresses.
-fn client_builder_for(
-    ac: std::net::SocketAddr,
-    gc: std::net::SocketAddr,
-) -> reqwest::ClientBuilder {
+fn client_builder_for(to: Forwarded) -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder()
         .tls_built_in_root_certs(false)
-        .resolve(AC_TLS_NAME, ac)
-        .resolve(GC_TLS_NAME, gc);
+        .https_only(true)
+        .resolve(AC_TLS_NAME, to.ac)
+        .resolve(GC_TLS_NAME, to.gc)
+        .resolve(PROMETHEUS_TLS_NAME, to.prometheus)
+        .resolve(GRAFANA_TLS_NAME, to.grafana);
+    if let Some(loki) = to.loki {
+        builder = builder.resolve(LOKI_TLS_NAME, loki);
+    }
     for cert in internal_ca_certificates() {
         builder = builder.add_root_certificate(cert.clone());
     }
     builder
 }
 
-/// AC's and GC's forwarded addresses (`ENV_TEST_AC_URL`, `ENV_TEST_GC_URL`),
-/// resolved once per process: every client the suite builds is pinned to the
-/// same ones.
-fn forwarded_addresses() -> (std::net::SocketAddr, std::net::SocketAddr) {
+/// The forwarded addresses (`ENV_TEST_*_URL`), resolved once per process:
+/// every client the suite builds is pinned to the same ones.
+fn forwarded_addresses() -> Forwarded {
     use std::net::ToSocketAddrs;
-    static ADDRS: std::sync::OnceLock<(std::net::SocketAddr, std::net::SocketAddr)> =
-        std::sync::OnceLock::new();
+    static ADDRS: std::sync::OnceLock<Forwarded> = std::sync::OnceLock::new();
     *ADDRS.get_or_init(|| {
         let ports = ClusterPorts::from_env()
             .unwrap_or_else(|e| panic!("PRECONDITION: cluster URLs are unusable: {e}"));
@@ -288,10 +326,21 @@ fn forwarded_addresses() -> (std::net::SocketAddr, std::net::SocketAddr) {
                     panic!("PRECONDITION: {what} address {host}:{port} does not resolve")
                 })
         };
-        (
-            resolve("ENV_TEST_AC_URL", &ports.ac_url),
-            resolve("ENV_TEST_GC_URL", &ports.gc_url),
-        )
+        Forwarded {
+            ac: resolve("ENV_TEST_AC_URL", &ports.ac_url),
+            gc: resolve("ENV_TEST_GC_URL", &ports.gc_url),
+            prometheus: resolve("ENV_TEST_PROMETHEUS_URL", &ports.prometheus_url),
+            grafana: resolve("ENV_TEST_GRAFANA_URL", &ports.grafana_url),
+            // Loki is read by one test: an address that does not resolve
+            // must fail that test, not every client the suite builds.
+            loki: ports.loki_url.as_deref().and_then(|url| {
+                let (host, port) = parse_host_port(url).ok()?;
+                (host.as_str(), port)
+                    .to_socket_addrs()
+                    .ok()
+                    .and_then(prefer_ipv4)
+            }),
+        }
     })
 }
 
@@ -450,19 +499,25 @@ impl ClusterConnection {
         // so connecting never depends on it: validate the URL format but skip the
         // TCP probe. That test checks availability itself via is_loki_available()
         // (HTTP /ready) and FAILS without it.
-        let loki_base_url = if let Some(ref loki_url) = ports.loki_url {
-            parse_host_port(loki_url)?; // validate format only
-            Some(loki_url.clone())
-        } else {
-            None
+        let loki = match ports.loki_url {
+            Some(ref loki_url) => Some(parse_host_port(loki_url)?), // format only
+            None => None,
         };
+        // An address that does not resolve leaves Loki unpinned: the one test
+        // that reads it then fails on its own `is_loki_available()`.
+        let loki_addr = loki
+            .as_ref()
+            .and_then(|(host, port)| resolve_forwarded("Loki", host, *port).ok());
 
         // Pinned to the addresses of THESE ports, which is what the base URLs
         // below are built from.
-        let http_client = client_builder_for(
-            resolve_forwarded("AC", &ac_host, ac_port)?,
-            resolve_forwarded("GC", &gc_host, gc_port)?,
-        )
+        let http_client = client_builder_for(Forwarded {
+            ac: resolve_forwarded("AC", &ac_host, ac_port)?,
+            gc: resolve_forwarded("GC", &gc_host, gc_port)?,
+            prometheus: resolve_forwarded("Prometheus", &prom_host, prom_port)?,
+            grafana: resolve_forwarded("Grafana", &grafana_host, grafana_port)?,
+            loki: loki_addr,
+        })
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| ClusterError::HealthCheckFailed {
@@ -476,9 +531,11 @@ impl ClusterConnection {
             ac_base_url: format!("https://{AC_TLS_NAME}:{ac_port}"),
             gc_base_url: format!("https://{GC_TLS_NAME}:{gc_port}"),
             mc_webtransport_url: ports.mc_webtransport_url,
-            prometheus_base_url: ports.prometheus_url,
-            grafana_base_url: ports.grafana_url,
-            loki_base_url,
+            // The observability stack likewise: each by the name its
+            // certificate is verified for, on its forwarded port.
+            prometheus_base_url: format!("https://{PROMETHEUS_TLS_NAME}:{prom_port}"),
+            grafana_base_url: format!("https://{GRAFANA_TLS_NAME}:{grafana_port}"),
+            loki_base_url: loki.map(|(_, port)| format!("https://{LOKI_TLS_NAME}:{port}")),
             http_client,
         })
     }
@@ -657,9 +714,9 @@ mod tests {
         assert_eq!(ports.ac_url, "https://localhost:8082");
         assert_eq!(ports.gc_url, "https://localhost:8080");
         assert_eq!(ports.mc_webtransport_url, "https://localhost:4433");
-        assert_eq!(ports.prometheus_url, "http://localhost:9090");
-        assert_eq!(ports.grafana_url, "http://localhost:3000");
-        assert_eq!(ports.loki_url, Some("http://localhost:3100".to_string()));
+        assert_eq!(ports.prometheus_url, "https://localhost:9090");
+        assert_eq!(ports.grafana_url, "https://localhost:3000");
+        assert_eq!(ports.loki_url, Some("https://localhost:3100".to_string()));
     }
 
     #[test]
@@ -691,7 +748,10 @@ mod tests {
         let result = ClusterPorts::from_env();
         std::env::remove_var("ENV_TEST_AC_URL");
         let error = result.expect_err("a plaintext AC URL must be refused");
-        assert!(error.to_string().contains("AC serves TLS only"), "{error}");
+        assert!(
+            error.to_string().contains("ENV_TEST_AC_URL must be https"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -701,13 +761,16 @@ mod tests {
         std::env::set_var("ENV_TEST_GC_URL", "https://host.containers.internal:24201");
         std::env::set_var(
             "ENV_TEST_PROMETHEUS_URL",
-            "http://host.containers.internal:24300",
+            "https://host.containers.internal:24300",
         );
         std::env::set_var(
             "ENV_TEST_GRAFANA_URL",
-            "http://host.containers.internal:24301",
+            "https://host.containers.internal:24301",
         );
-        std::env::set_var("ENV_TEST_LOKI_URL", "http://host.containers.internal:24302");
+        std::env::set_var(
+            "ENV_TEST_LOKI_URL",
+            "https://host.containers.internal:24302",
+        );
 
         let ports = ClusterPorts::from_env().expect("from_env should succeed with env vars");
         assert_eq!(ports.ac_url, "https://host.containers.internal:24200");
@@ -716,12 +779,12 @@ mod tests {
         assert_eq!(ports.mc_webtransport_url, "https://localhost:4433");
         assert_eq!(
             ports.prometheus_url,
-            "http://host.containers.internal:24300"
+            "https://host.containers.internal:24300"
         );
-        assert_eq!(ports.grafana_url, "http://host.containers.internal:24301");
+        assert_eq!(ports.grafana_url, "https://host.containers.internal:24301");
         assert_eq!(
             ports.loki_url,
-            Some("http://host.containers.internal:24302".to_string())
+            Some("https://host.containers.internal:24302".to_string())
         );
 
         // Clean up
