@@ -17,6 +17,11 @@
 # (see the note at that `sed`; the only permitted divergence). A harness carrying
 # its own copy of the config would only prove something about the copy.
 #
+# THE OTLP RECEIVERS ARE TLS ONLY (ADR-0041 §5), and the committed config names
+# the certificate files where `deployment.yaml` mounts them. The harness mounts
+# a throwaway self-signed certificate for 127.0.0.1 at that same path and the
+# drivers verify it — the config is still the committed one, unedited.
+#
 # It runs in a scratch namespace and deletes it on exit; it touches nothing the
 # cluster serves.
 #
@@ -70,31 +75,45 @@ if [[ "$SCEN" == stale ]]; then
   sed -i 's/max_stale: .*/max_stale: 20s/' "$WORK/config.yaml"
 fi
 
+# A throwaway certificate for the port-forwarded address, at the path the
+# committed config reads (the `internal-tls` mount in deployment.yaml).
+TLS_MOUNT=$(awk '/- name: internal-tls$/ {f = 1; next} f && /mountPath:/ {print $2; exit}' "$DEPLOYMENT")
+[[ -n "$TLS_MOUNT" ]] || { echo "FAILED: no internal-tls mount in $DEPLOYMENT"; exit 2; }
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+  -subj "/CN=otel-acceptance" -addext "subjectAltName=IP:127.0.0.1" \
+  -addext "basicConstraints=critical,CA:FALSE" \
+  -keyout "$WORK/tls.key" -out "$WORK/tls.crt" >/dev/null 2>&1 \
+  || { echo "FAILED: could not create the scratch certificate (openssl)"; exit 2; }
+# What the drivers trust: this certificate and nothing else.
+export SSL_CERT_FILE="$WORK/tls.crt"        # python
+export NODE_EXTRA_CA_CERTS="$WORK/tls.crt"  # node
+
 echo "image:  $IMAGE"
 echo "config: $CONFIG (committed)"
 
 kubectl delete ns "$NS" --ignore-not-found --wait=true >/dev/null
 kubectl create ns "$NS" >/dev/null
 kubectl -n "$NS" create configmap col --from-file=config.yaml="$WORK/config.yaml" >/dev/null
+kubectl -n "$NS" create secret tls col-tls --cert="$WORK/tls.crt" --key="$WORK/tls.key" >/dev/null
 kubectl -n "$NS" apply -f - >/dev/null <<EOF
 apiVersion: v1
 kind: Pod
 metadata: {name: col, labels: {app: col}}
 spec:
-  securityContext: {runAsNonRoot: true, runAsUser: 10001}
+  securityContext: {runAsNonRoot: true, runAsUser: 10001, fsGroup: 10001}
   containers:
   - name: col
     image: $IMAGE
     args: ["--config=/etc/col/config.yaml"]
     securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
     readinessProbe: {httpGet: {path: /, port: 13133}, periodSeconds: 2}
-    volumeMounts: [{name: c, mountPath: /etc/col}, {name: tmp, mountPath: /tmp}]
-  volumes: [{name: c, configMap: {name: col}}, {name: tmp, emptyDir: {}}]
+    volumeMounts: [{name: c, mountPath: /etc/col}, {name: tmp, mountPath: /tmp}, {name: tls, mountPath: $TLS_MOUNT, readOnly: true}]
+  volumes: [{name: c, configMap: {name: col}}, {name: tmp, emptyDir: {}}, {name: tls, secret: {secretName: col-tls, defaultMode: 0440}}]
 EOF
 
 if ! kubectl -n "$NS" wait pod/col --for=condition=Ready --timeout=300s >/dev/null; then
   echo "COLLECTOR DID NOT BECOME READY ($IMAGE)"
-  echo "For a candidate image a MISSING PROCESSOR is the likeliest cause — run"
+  echo "The log below says why. For a candidate image a MISSING PROCESSOR is the likeliest cause — run"
   echo "  kubectl run c --rm -it --restart=Never --image=$IMAGE -- components"
   echo "and compare the listed processors against the committed config."
   kubectl -n "$NS" logs col --tail=40 || true
@@ -115,7 +134,7 @@ if [[ "$SCEN" == sdk ]]; then
     (
       cd "$REPO_ROOT/packages/sdk-core"
       cp "$HERE/sdk_writers.mjs" ./.dt-sdk-writers.tmp.mjs
-      node ./.dt-sdk-writers.tmp.mjs http://127.0.0.1:14318 http://127.0.0.1:18889 "$mode"
+      node ./.dt-sdk-writers.tmp.mjs https://127.0.0.1:14318 http://127.0.0.1:18889 "$mode"
       r=$?
       rm -f ./.dt-sdk-writers.tmp.mjs
       exit $r
@@ -123,7 +142,7 @@ if [[ "$SCEN" == sdk ]]; then
   done
 else
   python3 "$HERE/acceptance_driver.py" \
-    http://127.0.0.1:14318 http://127.0.0.1:18889 4 "$SCEN" "$IDLE" || rc=$?
+    https://127.0.0.1:14318 http://127.0.0.1:18889 4 "$SCEN" "$IDLE" || rc=$?
 fi
 
 echo "--- collector self-telemetry (:8888)"

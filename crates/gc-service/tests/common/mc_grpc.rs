@@ -38,6 +38,7 @@ pub fn mc_app_state(pool: PgPool, max_exclude_handler_ids: Option<u32>) -> Arc<A
         config.otel_collector_endpoint.clone(),
         config.telemetry_proxy_max_bytes,
         config.telemetry_proxy_rate_limit_per_minute,
+        reqwest::Client::builder(),
     )
     .expect("telemetry state");
     Arc::new(AppState {

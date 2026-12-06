@@ -3005,6 +3005,9 @@ impl Config {
             Some(common::observability::otel::OtelConfig {
                 endpoint: self.otel_endpoint.clone(),
                 sample_rate: self.otel_sample_rate,
+                // ADR-0041: the collector is verified against the internal CA.
+                ca_bundle_path: self.internal_ca_bundle_path.clone(),
+                ca_reload_interval: self.internal_tls_reload_interval,
             })
         } else {
             None
@@ -4925,7 +4928,7 @@ mod tests {
     fn test_otel_enabled_true_false() {
         let enabled = Config::from_vars(&otel_vars(&[
             ("OTEL_ENABLED", "true"),
-            ("OTLP_ENDPOINT", "http://collector:4317"),
+            ("OTLP_ENDPOINT", "https://collector:4317"),
         ]))
         .expect("Config should load");
         assert!(enabled.otel_enabled);
@@ -4939,7 +4942,7 @@ mod tests {
     fn test_otel_enabled_case_insensitive() {
         let config = Config::from_vars(&otel_vars(&[
             ("OTEL_ENABLED", "TRUE"),
-            ("OTLP_ENDPOINT", "http://collector:4317"),
+            ("OTLP_ENDPOINT", "https://collector:4317"),
         ]))
         .expect("Config should load");
         assert!(config.otel_enabled);
@@ -4959,12 +4962,12 @@ mod tests {
     fn test_otel_endpoint_maps_from_otlp_endpoint() {
         let config = Config::from_vars(&otel_vars(&[(
             "OTLP_ENDPOINT",
-            "http://otel-collector.dark-tower:4317",
+            "https://otel-collector.dark-tower:4317",
         )]))
         .expect("Config should load");
         assert_eq!(
             config.otel_endpoint,
-            "http://otel-collector.dark-tower:4317"
+            "https://otel-collector.dark-tower:4317"
         );
     }
 
@@ -5028,12 +5031,12 @@ mod tests {
     fn test_otel_config_some_when_enabled() {
         let config = Config::from_vars(&otel_vars(&[
             ("OTEL_ENABLED", "true"),
-            ("OTLP_ENDPOINT", "http://collector:4317"),
+            ("OTLP_ENDPOINT", "https://collector:4317"),
             ("OTEL_SAMPLE_RATE", "0.5"),
         ]))
         .expect("Config should load");
         let otel = config.otel_config().expect("enabled → Some(OtelConfig)");
-        assert_eq!(otel.endpoint, "http://collector:4317");
+        assert_eq!(otel.endpoint, "https://collector:4317");
         assert_eq!(otel.sample_rate, 0.5);
     }
 
@@ -5041,9 +5044,9 @@ mod tests {
     fn test_otel_config_gating_precedence_endpoint_set_but_disabled() {
         // Regression guard for the Q2 semantic change: endpoint populated but
         // OTEL_ENABLED unset → otel_config() is None (NOT presence-gated).
-        let config = Config::from_vars(&otel_vars(&[("OTLP_ENDPOINT", "http://collector:4317")]))
+        let config = Config::from_vars(&otel_vars(&[("OTLP_ENDPOINT", "https://collector:4317")]))
             .expect("Config should load");
-        assert_eq!(config.otel_endpoint, "http://collector:4317");
+        assert_eq!(config.otel_endpoint, "https://collector:4317");
         assert!(!config.otel_enabled);
         assert!(
             config.otel_config().is_none(),

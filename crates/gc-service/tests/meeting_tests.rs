@@ -172,6 +172,7 @@ impl TestMeetingServer {
             config.otel_collector_endpoint.clone(),
             config.telemetry_proxy_max_bytes,
             config.telemetry_proxy_rate_limit_per_minute,
+            reqwest::Client::builder(),
         )
         .map_err(|e| anyhow::anyhow!("Failed to build telemetry state: {}", e))?;
         let state = Arc::new(AppState {
@@ -291,6 +292,7 @@ impl TestMeetingServer {
             config.otel_collector_endpoint.clone(),
             config.telemetry_proxy_max_bytes,
             config.telemetry_proxy_rate_limit_per_minute,
+            reqwest::Client::builder(),
         )
         .map_err(|e| anyhow::anyhow!("Failed to build telemetry state: {}", e))?;
         let state = Arc::new(AppState {

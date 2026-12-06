@@ -212,6 +212,16 @@ instance identity stays deferred. Adding it later is a change to AC alone.
 - **Readiness is checked through the TLS listener** for both PostgreSQL and Redis, verifying
   the certificate against its CA, so a pod whose certificate is missing, broken or expired is
   not Ready even though its process is up.
+- **OTLP** (row 11): both collector receivers serve TLS 1.3 only and re-read their certificate
+  every five minutes. Each service's exporter is verified, for the host in `OTLP_ENDPOINT`,
+  against the internal CA bundle through `common::tls` (tonic stays without a TLS feature);
+  with a bundle configured a non-`https://` endpoint is a startup error, and outside test
+  builds a bundle is always configured. The exporter starts before anything else in a service,
+  so it loads the bundle itself: that load and its handshakes are not counted in the service's
+  `*_tls_*` metrics — a collector that does not verify appears as the service failing to start
+  with `OTLP collector unreachable`. AC gains `INTERNAL_CA_BUNDLE_PATH` for this. GC's
+  browser-telemetry forwarder uses the internal bundle's HTTPS-only client, and a non-empty
+  `OTEL_COLLECTOR_ENDPOINT` must be `https://`.
 - **The local socket stays.** It is not a network listener: it is reachable only from inside
   the pod, by `kubectl exec`, the readiness probe and the reload sidecar.
 - **What sqlx does not let a caller control** (accepted, recorded): its rustls configuration

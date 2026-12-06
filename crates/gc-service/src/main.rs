@@ -232,6 +232,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.otel_collector_endpoint.clone(),
         config.telemetry_proxy_max_bytes,
         config.telemetry_proxy_rate_limit_per_minute,
+        // ADR-0041 §5: the collector is verified against the internal CA.
+        trust.http_client_builder(&common::tls::VerifyName::Dialled)?,
     )
     .map_err(|e| {
         error!("Failed to build telemetry proxy state: {}", e);

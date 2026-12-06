@@ -162,12 +162,21 @@ pub type OtelLayer<S> =
 #[derive(Debug, Clone)]
 pub struct OtelConfig {
     /// OTLP-gRPC endpoint URL (e.g.
-    /// `http://otel-collector.default.svc.cluster.local:4317`).
+    /// `https://otel-collector.dark-tower:4317`).
     pub endpoint: String,
     /// Head-sampling ratio in `[0.0, 1.0]` for `TraceIdRatioBased` under a
     /// `ParentBased` parent rule. Out-of-range values are rejected with
     /// [`OtelInitError::ConfigInvalid`].
     pub sample_rate: f64,
+    /// The internal CA bundle the collector is verified against (ADR-0041):
+    /// the path of the mounted `internal-ca-bundle` file. The endpoint must be
+    /// `https://`, and the collector must present a certificate for the host
+    /// it names. Empty only in tests, which dial an in-process plaintext
+    /// collector; outside tests an empty path is a configuration error.
+    pub ca_bundle_path: String,
+    /// How often that bundle file is re-read: the service's
+    /// `INTERNAL_TLS_RELOAD_INTERVAL_SECONDS`.
+    pub ca_reload_interval: std::time::Duration,
 }
 
 /// Errors returned by [`init_otel`].
@@ -192,6 +201,42 @@ pub enum OtelInitError {
     /// downcasting.
     #[error("OTel SDK error")]
     Sdk(#[from] opentelemetry_otlp::ExporterBuildError),
+}
+
+/// The TLS connector for the collector dial (ADR-0041 §5): the endpoint must
+/// be `https://` and the collector is verified, for the host the endpoint
+/// names, against the internal CA bundle. `None` — a plaintext dial — is
+/// possible only in test builds, for an empty `ca_bundle_path`.
+///
+/// The bundle is loaded here, on its own, because `OTel` starts before a
+/// service has loaded anything else. It re-reads the file on the service's
+/// configured interval. It reports no events: this load, its reloads and the
+/// collector handshakes are not in the service's `*_tls_*` metrics (ADR-0041
+/// §5) — a collector that does not verify is a startup error instead.
+fn collector_connector(
+    config: &OtelConfig,
+) -> Result<Option<crate::tls::GrpcTlsConnector>, OtelInitError> {
+    if config.ca_bundle_path.is_empty() {
+        #[cfg(any(test, feature = "test-utils"))]
+        return Ok(None);
+        #[cfg(not(any(test, feature = "test-utils")))]
+        return Err(OtelInitError::ConfigInvalid {
+            reason: "no internal CA bundle path: the collector must be verified (ADR-0041)"
+                .to_owned(),
+        });
+    }
+    crate::tls::require_https("OTLP_ENDPOINT", &config.endpoint)
+        .map_err(|reason| OtelInitError::ConfigInvalid { reason })?;
+    let invalid = |e: crate::tls::TlsError| OtelInitError::ConfigInvalid {
+        reason: format!("internal CA bundle {}: {e}", config.ca_bundle_path),
+    };
+    let bundle =
+        crate::tls::TrustBundle::load(&config.ca_bundle_path, config.ca_reload_interval, None)
+            .map_err(invalid)?;
+    bundle
+        .grpc_connector(&crate::tls::VerifyName::Dialled)
+        .map(Some)
+        .map_err(invalid)
 }
 
 /// Reason string for the current-thread rejection, distinct from every other
@@ -306,14 +351,15 @@ pub async fn init_otel(
             reason: format!("endpoint {:?} is not a valid URL: {e}", config.endpoint),
         }
     })?;
-    let channel = endpoint
-        .connect_timeout(CONNECT_TIMEOUT)
-        .connect()
-        .await
-        .map_err(|source| OtelInitError::CollectorUnreachable {
-            endpoint: config.endpoint.clone(),
-            source,
-        })?;
+    let endpoint = endpoint.connect_timeout(CONNECT_TIMEOUT);
+    let connected = match collector_connector(&config)? {
+        Some(connector) => endpoint.connect_with_connector(connector).await,
+        None => endpoint.connect().await,
+    };
+    let channel = connected.map_err(|source| OtelInitError::CollectorUnreachable {
+        endpoint: config.endpoint.clone(),
+        source,
+    })?;
 
     // Retries are disabled: otlp 0.17 had none, and 0.33's default policy
     // would stretch the shutdown flush past `OTEL_SHUTDOWN_TIMEOUT`.
@@ -557,6 +603,8 @@ mod tests {
             OtelConfig {
                 endpoint: "http://127.0.0.1:1".into(),
                 sample_rate: 1.0,
+                ca_bundle_path: String::new(),
+                ca_reload_interval: crate::tls::DEFAULT_RELOAD_INTERVAL,
             },
         )
         .await;
@@ -578,6 +626,8 @@ mod tests {
             OtelConfig {
                 endpoint: "http://127.0.0.1:1".into(),
                 sample_rate: 1.5,
+                ca_bundle_path: String::new(),
+                ca_reload_interval: crate::tls::DEFAULT_RELOAD_INTERVAL,
             },
         )
         .await;
@@ -602,6 +652,8 @@ mod tests {
             OtelConfig {
                 endpoint: "::not a url::".into(),
                 sample_rate: 1.0,
+                ca_bundle_path: String::new(),
+                ca_reload_interval: crate::tls::DEFAULT_RELOAD_INTERVAL,
             },
         )
         .await;
@@ -626,6 +678,8 @@ mod tests {
             OtelConfig {
                 endpoint: "http://user:s3cret@127.0.0.1:1".into(),
                 sample_rate: 1.0,
+                ca_bundle_path: String::new(),
+                ca_reload_interval: crate::tls::DEFAULT_RELOAD_INTERVAL,
             },
         )
         .await;
@@ -650,6 +704,8 @@ mod tests {
             OtelConfig {
                 endpoint: "http://user:s3cret@host:bad".into(),
                 sample_rate: 1.0,
+                ca_bundle_path: String::new(),
+                ca_reload_interval: crate::tls::DEFAULT_RELOAD_INTERVAL,
             },
         )
         .await;
@@ -683,6 +739,8 @@ mod tests {
             OtelConfig {
                 endpoint: "http://127.0.0.1:1".into(),
                 sample_rate: 1.0,
+                ca_bundle_path: String::new(),
+                ca_reload_interval: crate::tls::DEFAULT_RELOAD_INTERVAL,
             },
         )
         .await;
@@ -1225,6 +1283,164 @@ mod tests {
         (format!("http://{addr}"), collector)
     }
 
+    // --- ADR-0041 §5: the collector is verified --------------------------
+
+    /// A collector serving TLS with a certificate for `cert_name`, and the
+    /// files of the CA that issued it. The directory keeps them alive.
+    async fn start_tls_collector(
+        cert_name: &str,
+    ) -> (
+        u16,
+        FakeCollector,
+        crate::tls::testing::TlsFiles,
+        tempfile::TempDir,
+    ) {
+        use crate::tls::testing::{TestCa, TlsFiles};
+        use opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::TraceServiceServer;
+
+        let ca = TestCa::new();
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let files = TlsFiles::write(dir.path(), &ca.server_cert(&[cert_name]), ca.ca_pem());
+        let config = files
+            .identity(None)
+            .server_config(crate::tls::ALPN_H2)
+            .unwrap_or_else(|e| panic!("server config: {e}"));
+        let listener = crate::tls::TlsListener::bind(
+            "127.0.0.1:0"
+                .parse()
+                .unwrap_or_else(|e| panic!("addr: {e}")),
+            config,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("bind TLS collector: {e}"));
+        let port = listener.local_addr().port();
+        let collector = FakeCollector::default();
+        let service = TraceServiceServer::new(collector.clone());
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(listener.into_incoming())
+                .await;
+        });
+        (port, collector, files, dir)
+    }
+
+    fn tls_config(endpoint: String, bundle: &std::path::Path) -> OtelConfig {
+        OtelConfig {
+            endpoint,
+            sample_rate: 1.0,
+            ca_bundle_path: bundle.display().to_string(),
+            ca_reload_interval: crate::tls::DEFAULT_RELOAD_INTERVAL,
+        }
+    }
+
+    /// The exporter reaches a collector whose certificate, for the host the
+    /// endpoint names, chains to the bundle — and spans arrive over it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spans_reach_a_collector_verified_against_the_bundle() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let _serial = INIT_OTEL_LOCK.lock().await;
+        let (port, collector, files, _dir) = start_tls_collector("localhost").await;
+        let otel = init_otel(
+            "global-controller",
+            "0.0.0-test",
+            "test",
+            tls_config(format!("https://localhost:{port}"), &files.bundle_path()),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("init_otel over TLS failed: {e}"));
+
+        let subscriber = tracing_subscriber::registry().with(otel.layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info_span!("over_tls").in_scope(|| {});
+        });
+        drop(otel.guard);
+
+        let spans = collector
+            .spans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            spans.iter().any(|name| name == "over_tls"),
+            "the span must reach the TLS collector, got {spans:?}"
+        );
+    }
+
+    /// With a bundle, a plaintext endpoint is a configuration error: nothing
+    /// is dialled.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plaintext_endpoint_is_refused_when_the_collector_is_verified() {
+        let (endpoint, _collector) = start_fake_collector().await;
+        let (_port, _tls, files, _dir) = start_tls_collector("localhost").await;
+        let result = init_otel(
+            "global-controller",
+            "0.0.0-test",
+            "test",
+            tls_config(endpoint, &files.bundle_path()),
+        )
+        .await;
+        match result {
+            Err(OtelInitError::ConfigInvalid { reason }) => {
+                assert!(reason.contains("OTLP_ENDPOINT"), "{reason}");
+            }
+            Err(other) => panic!("expected ConfigInvalid, got {other:?}"),
+            Ok(_) => panic!("a plaintext endpoint must be refused"),
+        }
+    }
+
+    /// A collector whose certificate is for another name, or from another CA,
+    /// is not connected to; a bundle that cannot be read stops startup.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_collector_that_does_not_verify_is_refused() {
+        // Another name.
+        let (port, _c, files, _dir) = start_tls_collector("someone-else.example").await;
+        let result = init_otel(
+            "global-controller",
+            "0.0.0-test",
+            "test",
+            tls_config(format!("https://localhost:{port}"), &files.bundle_path()),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(OtelInitError::CollectorUnreachable { .. })),
+            "a certificate for another name must be refused"
+        );
+
+        // Another CA.
+        let (port, _c, _files, _dir) = start_tls_collector("localhost").await;
+        let (_p, _c2, other_ca, _dir2) = start_tls_collector("localhost").await;
+        let result = init_otel(
+            "global-controller",
+            "0.0.0-test",
+            "test",
+            tls_config(format!("https://localhost:{port}"), &other_ca.bundle_path()),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(OtelInitError::CollectorUnreachable { .. })),
+            "a certificate from an unknown CA must be refused"
+        );
+
+        // No bundle at that path.
+        let result = init_otel(
+            "global-controller",
+            "0.0.0-test",
+            "test",
+            tls_config(
+                format!("https://localhost:{port}"),
+                std::path::Path::new("/nonexistent/ca-bundle.pem"),
+            ),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(OtelInitError::ConfigInvalid { .. })),
+            "an unreadable bundle must be a configuration error"
+        );
+    }
+
     async fn init_test_otel(endpoint: String) -> OtelInit {
         init_otel(
             "global-controller",
@@ -1233,6 +1449,8 @@ mod tests {
             OtelConfig {
                 endpoint,
                 sample_rate: 1.0,
+                ca_bundle_path: String::new(),
+                ca_reload_interval: crate::tls::DEFAULT_RELOAD_INTERVAL,
             },
         )
         .await

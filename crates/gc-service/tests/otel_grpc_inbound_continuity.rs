@@ -75,8 +75,9 @@ async fn minimal_app_state(pool: PgPool) -> Arc<AppState> {
     let config = Config::from_vars(&vars).expect("config should load");
     let (_tx, rx) = watch::channel(SecretString::from("test-token"));
     let token_receiver = TokenReceiver::from_watch_receiver(rx);
-    let telemetry = TelemetryState::from_config(String::new(), 256 * 1024, 60)
-        .expect("telemetry state should build with disabled proxy");
+    let telemetry =
+        TelemetryState::from_config(String::new(), 256 * 1024, 60, reqwest::Client::builder())
+            .expect("telemetry state should build with disabled proxy");
 
     Arc::new(AppState {
         pool,

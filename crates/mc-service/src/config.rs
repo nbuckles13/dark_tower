@@ -1408,6 +1408,9 @@ impl Config {
             Some(common::observability::otel::OtelConfig {
                 endpoint: self.otel_endpoint.clone(),
                 sample_rate: self.otel_sample_rate,
+                // ADR-0041: the collector is verified against the internal CA.
+                ca_bundle_path: self.internal_ca_bundle_path.clone(),
+                ca_reload_interval: self.internal_tls_reload_interval,
             })
         } else {
             None
@@ -2530,13 +2533,13 @@ mod tests {
         vars.insert("OTEL_ENABLED".to_string(), "true".to_string());
         vars.insert(
             "OTLP_ENDPOINT".to_string(),
-            "http://otel-collector.dark-tower:4317".to_string(),
+            "https://otel-collector.dark-tower:4317".to_string(),
         );
         let config = Config::from_vars(&vars).expect("Config should load");
         assert!(config.otel_enabled);
         assert_eq!(
             config.otel_endpoint,
-            "http://otel-collector.dark-tower:4317"
+            "https://otel-collector.dark-tower:4317"
         );
     }
 
@@ -2548,7 +2551,7 @@ mod tests {
         vars.insert("OTEL_ENABLED".to_string(), "  TRUE ".to_string());
         vars.insert(
             "OTLP_ENDPOINT".to_string(),
-            "http://collector:4317".to_string(),
+            "https://collector:4317".to_string(),
         );
         let config = Config::from_vars(&vars).expect("Config should load");
         assert!(config.otel_enabled);
@@ -2615,12 +2618,12 @@ mod tests {
         vars.insert("OTEL_ENABLED".to_string(), "true".to_string());
         vars.insert(
             "OTLP_ENDPOINT".to_string(),
-            "http://collector:4317".to_string(),
+            "https://collector:4317".to_string(),
         );
         vars.insert("OTEL_SAMPLE_RATE".to_string(), "0.5".to_string());
         let config = Config::from_vars(&vars).expect("Config should load");
         let otel = config.otel_config().expect("otel_config should be Some");
-        assert_eq!(otel.endpoint, "http://collector:4317");
+        assert_eq!(otel.endpoint, "https://collector:4317");
         assert!((otel.sample_rate - 0.5).abs() < f64::EPSILON);
     }
 
@@ -2658,7 +2661,7 @@ mod tests {
         vars.insert("OTEL_ENABLED".to_string(), "true".to_string());
         vars.insert(
             "OTLP_ENDPOINT".to_string(),
-            "http://otel-collector.dark-tower:4317".to_string(),
+            "https://otel-collector.dark-tower:4317".to_string(),
         );
         let config = Config::from_vars(&vars).expect("Config should load");
         let debug_output = format!("{config:?}");

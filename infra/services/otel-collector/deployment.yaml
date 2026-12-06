@@ -142,6 +142,11 @@ spec:
         - name: config
           mountPath: /etc/otelcol-contrib
           readOnly: true
+        # The serving certificate of the OTLP listeners (ADR-0041 §5); the
+        # paths are the ones collector.yaml states.
+        - name: internal-tls
+          mountPath: /etc/internal-tls
+          readOnly: true
         # readOnlyRootFilesystem is true; the collector needs a writable scratch
         # dir. With debug + prometheus exporters (no file_storage / persistent
         # queue — the prometheus exporter holds series in memory and is scraped,
@@ -151,6 +156,11 @@ spec:
         - name: tmp
           mountPath: /tmp
       volumes:
+      - name: internal-tls
+        secret:
+          secretName: otel-collector-internal-tls
+          # Owner and group (fsGroup 10001) only.
+          defaultMode: 0440
       - name: config
         configMap:
           name: otel-collector-config

@@ -4,13 +4,14 @@
 Emulates browsers AFTER the GC proxy filter: resource {service.name,
 service.version}, scope darktower-sdk-core, datapoint attrs
 {client_version, org_id, key_custody[, reason]}, DELTA temporality.
-Posts OTLP/HTTP-JSON to :4318 and reads the prometheus exporter on :8889.
+Posts OTLP/HTTP-JSON to :4318 — TLS only (ADR-0041 §5); the harness's
+certificate is trusted through SSL_CERT_FILE — and reads the prometheus exporter on :8889.
 
 Exit 0 only if every assertion holds. Prints a table per scenario.
 """
 import json, re, sys, time, urllib.request
 
-OTLP = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:14318"
+OTLP = sys.argv[1] if len(sys.argv) > 1 else "https://127.0.0.1:14318"
 PROM = sys.argv[2] if len(sys.argv) > 2 else "http://127.0.0.1:18889"
 CADENCE = float(sys.argv[3]) if len(sys.argv) > 3 else 4.0
 

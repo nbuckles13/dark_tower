@@ -39,6 +39,17 @@ impl Signal {
     }
 }
 
+/// The causes under `error`, outermost first, joined with `: `.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut causes = Vec::new();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        causes.push(cause.to_string());
+        source = cause.source();
+    }
+    causes.join(": ")
+}
+
 /// HTTP client that forwards re-encoded OTLP payloads to the collector.
 #[derive(Clone)]
 pub struct TelemetryForwarder {
@@ -51,17 +62,27 @@ impl TelemetryForwarder {
     /// Create a forwarder with the default timeout.
     ///
     /// `base_url` is the bare-base `otel_collector_endpoint` from config.
-    pub fn new(base_url: String) -> Result<Self, GcError> {
+    ///
+    /// `client` decides what the collector is verified against (ADR-0041 §5):
+    /// `main` passes the internal trust bundle's builder, which is HTTPS-only
+    /// and trusts the internal CA alone. Tests pass a plain builder to reach
+    /// an in-process mock.
+    pub fn new(base_url: String, client: reqwest::ClientBuilder) -> Result<Self, GcError> {
         Self::with_timeout(
             base_url,
+            client,
             Duration::from_secs(TELEMETRY_FORWARD_TIMEOUT_SECS),
         )
     }
 
     /// Create a forwarder with an explicit total timeout (tests inject a short
     /// timeout to exercise the 502-on-timeout path without a real wait).
-    pub fn with_timeout(base_url: String, timeout: Duration) -> Result<Self, GcError> {
-        let client = Client::builder()
+    pub fn with_timeout(
+        base_url: String,
+        client: reqwest::ClientBuilder,
+        timeout: Duration,
+    ) -> Result<Self, GcError> {
+        let client = client
             .timeout(timeout)
             .connect_timeout(Duration::from_secs(TELEMETRY_FORWARD_CONNECT_TIMEOUT_SECS))
             .build()
@@ -110,6 +131,10 @@ impl TelemetryForwarder {
                 warn!(
                     target: "gc.telemetry.forwarder",
                     error = %e,
+                    // reqwest's Display stops at "error sending request";
+                    // the cause (refused, timed out, a certificate that
+                    // does not verify) is in the source chain.
+                    cause = %error_chain(&e),
                     url = %url,
                     "Telemetry forward to collector failed"
                 );
@@ -144,19 +169,21 @@ mod tests {
 
     #[test]
     fn trailing_slash_is_trimmed() {
-        let f = TelemetryForwarder::new("http://collector:4318/".to_string()).unwrap();
+        let f = TelemetryForwarder::new("http://collector:4318/".to_string(), Client::builder())
+            .unwrap();
         assert_eq!(f.base_url, "http://collector:4318");
     }
 
     #[test]
     fn empty_endpoint_is_disabled() {
-        let f = TelemetryForwarder::new(String::new()).unwrap();
+        let f = TelemetryForwarder::new(String::new(), Client::builder()).unwrap();
         assert!(!f.is_enabled());
     }
 
     #[test]
     fn non_empty_endpoint_is_enabled() {
-        let f = TelemetryForwarder::new("http://collector:4318".to_string()).unwrap();
+        let f = TelemetryForwarder::new("http://collector:4318".to_string(), Client::builder())
+            .unwrap();
         assert!(f.is_enabled());
     }
 
@@ -170,7 +197,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let f = TelemetryForwarder::new(server.uri()).unwrap();
+        let f = TelemetryForwarder::new(server.uri(), Client::builder()).unwrap();
         let result = f.forward(Signal::Metrics, vec![1, 2, 3]).await;
         assert!(result.is_ok());
     }
@@ -184,7 +211,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let f = TelemetryForwarder::new(server.uri()).unwrap();
+        let f = TelemetryForwarder::new(server.uri(), Client::builder()).unwrap();
         assert!(f.forward(Signal::Traces, vec![0u8]).await.is_ok());
     }
 
@@ -196,7 +223,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let f = TelemetryForwarder::new(server.uri()).unwrap();
+        let f = TelemetryForwarder::new(server.uri(), Client::builder()).unwrap();
         let err = f.forward(Signal::Metrics, vec![1]).await.unwrap_err();
         assert!(matches!(err, GcError::BadGateway(_)));
     }
@@ -210,7 +237,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let f = TelemetryForwarder::new(server.uri()).unwrap();
+        let f = TelemetryForwarder::new(server.uri(), Client::builder()).unwrap();
         let err = f.forward(Signal::Metrics, vec![1]).await.unwrap_err();
         assert!(matches!(err, GcError::BadGateway(_)));
     }
@@ -224,7 +251,12 @@ mod tests {
             .mount(&server)
             .await;
 
-        let f = TelemetryForwarder::with_timeout(server.uri(), Duration::from_millis(100)).unwrap();
+        let f = TelemetryForwarder::with_timeout(
+            server.uri(),
+            Client::builder(),
+            Duration::from_millis(100),
+        )
+        .unwrap();
         let err = f.forward(Signal::Metrics, vec![1]).await.unwrap_err();
         assert!(matches!(err, GcError::BadGateway(_)));
     }
@@ -234,6 +266,7 @@ mod tests {
         // Nothing listening on this port.
         let f = TelemetryForwarder::with_timeout(
             "http://127.0.0.1:1".to_string(),
+            Client::builder(),
             Duration::from_millis(200),
         )
         .unwrap();

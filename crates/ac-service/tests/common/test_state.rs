@@ -61,6 +61,7 @@ pub fn make_app_state(pool: PgPool) -> Arc<AppState> {
         drain_seconds: 0,
         bootstrap_admin: None,
         token_review: ac_service::config::TokenReviewConfig::default(),
+        internal_ca_bundle_path: String::new(),
     };
     Arc::new(AppState {
         pool,

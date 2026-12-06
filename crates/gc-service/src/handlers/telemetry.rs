@@ -95,6 +95,7 @@ impl TelemetryState {
         otel_collector_endpoint: String,
         max_bytes: usize,
         rate_limit_per_minute: u32,
+        collector_client: reqwest::ClientBuilder,
     ) -> Result<Self, GcError> {
         // rate_limit_per_minute is validated > 0 at config load; guard anyway so
         // a programming error can't panic on NonZeroU32.
@@ -103,7 +104,7 @@ impl TelemetryState {
         })?;
         let quota = governor::Quota::per_minute(quota_per_min);
         let rate_limiter = Arc::new(RateLimiter::keyed(quota));
-        let forwarder = TelemetryForwarder::new(otel_collector_endpoint)?;
+        let forwarder = TelemetryForwarder::new(otel_collector_endpoint, collector_client)?;
 
         Ok(Self {
             rate_limiter,

@@ -108,8 +108,11 @@ impl TestServer {
 
         let quota = governor::Quota::per_minute(NonZeroU32::new(60).expect("nonzero"));
         let rate_limiter = Arc::new(governor::RateLimiter::keyed(quota));
-        let forwarder =
-            TelemetryForwarder::with_timeout(mock_server.uri(), Duration::from_secs(5))?;
+        let forwarder = TelemetryForwarder::with_timeout(
+            mock_server.uri(),
+            reqwest::Client::builder(),
+            Duration::from_secs(5),
+        )?;
         let telemetry = TelemetryState {
             rate_limiter,
             forwarder,

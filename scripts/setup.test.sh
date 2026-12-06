@@ -3012,6 +3012,22 @@ for key in tls-cert-file tls-key-file; do
   assert_rc "redis-${key}-in-sidecar-matches-the-conf" 0 "$([[ -n "$conf_path" ]] && grep -qE "${key} ${conf_path}( |\$)" "$redis_sts" && echo 0 || echo "1 ('${conf_path}')")"
 done
 
+# ADR-0041 §5: the OTel collector's OTLP receivers are TLS only. Both receivers name the
+# certificate files where the Deployment mounts the collector's certificate, and every
+# service names the collector with `https://` at a host that is on that certificate.
+otel_dir="${REPO_ROOT}/infra/services/otel-collector"
+otel_mount="$(awk '/- name: internal-tls$/ {f = 1; next} f && /mountPath:/ {print $2; exit}' "${otel_dir}/deployment.yaml")"
+assert_rc "otel-cert-mount-read" 0 "$([[ -n "$otel_mount" ]] && echo 0 || echo 1)"
+assert_rc "otel-receivers-serve-the-mounted-certificate" 2 "$(grep -cxF "          cert_file: ${otel_mount}/tls.crt" "${otel_dir}/collector.yaml")"
+assert_rc "otel-receivers-serve-the-mounted-key" 2 "$(grep -cxF "          key_file: ${otel_mount}/tls.key" "${otel_dir}/collector.yaml")"
+assert_rc "otel-receivers-are-tls13" 2 "$(grep -cxF '          min_version: "1.3"' "${otel_dir}/collector.yaml")"
+assert_rc "otel-mounts-its-own-certificate" 1 "$(grep -cxF '          secretName: otel-collector-internal-tls' "${otel_dir}/deployment.yaml")"
+for pair in "ac-service|OTLP_ENDPOINT|4317" "gc-service|OTLP_ENDPOINT|4317" "mc-service|OTLP_ENDPOINT|4317" "gc-service|OTEL_COLLECTOR_ENDPOINT|4318"; do
+  IFS='|' read -r svc key port <<<"$pair"
+  otel_host="$(cfg_val "$svc" "$key" | sed -nE "s#^https://([^:/]+):${port}\$#\1#p")"
+  assert_rc "otel-endpoint-is-tls-to-a-certified-name:${svc}:${key}" 0 "$([[ -n "$otel_host" ]] && grep -qxF "    - ${otel_host}" "${otel_dir}/certificate.yaml" && echo 0 || echo "1 (host='${otel_host}')")"
+done
+
 # ADR-0041 §5: every PostgreSQL client names the CA bundle by path (`sslrootcert=`) in its
 # DATABASE_URL. That path restates two facts owned elsewhere — where the workload mounts the
 # `internal-ca` volume, and the key the trust-manager Bundle writes. Guard the drift: each

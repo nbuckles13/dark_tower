@@ -123,6 +123,7 @@ impl TestAuthServer {
             // The harness substitutes the reviewer (`spawn_with_token_review`)
             // and never dials a cluster.
             token_review: ac_service::config::TokenReviewConfig::default(),
+            internal_ca_bundle_path: String::new(),
         };
 
         // Create application state

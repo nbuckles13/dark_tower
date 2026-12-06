@@ -105,6 +105,11 @@ spec:
             configMapKeyRef:
               name: ac-service-config
               key: AC_DRAIN_SECONDS
+        - name: INTERNAL_CA_BUNDLE_PATH
+          valueFrom:
+            configMapKeyRef:
+              name: ac-service-config
+              key: INTERNAL_CA_BUNDLE_PATH
         - name: AC_TOKEN_REVIEW_URL
           valueFrom:
             configMapKeyRef:
