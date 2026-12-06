@@ -205,8 +205,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?),
         // The same bound the secret path applies per client (AC_RATE_LIMIT_*),
         // applied here per source address.
-        u32::try_from(config.rate_limit_max_attempts).unwrap_or(u32::MAX),
-        Duration::from_secs(u64::try_from(config.rate_limit_window_minutes).unwrap_or(0) * 60),
+        // Config validation keeps both positive; a value that does not fit
+        // stops startup rather than quietly removing the limit.
+        u32::try_from(config.rate_limit_max_attempts)?,
+        Duration::from_secs(u64::try_from(config.rate_limit_window_minutes)? * 60),
     ));
 
     // Create application state

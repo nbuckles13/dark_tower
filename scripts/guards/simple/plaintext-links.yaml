@@ -4,22 +4,16 @@
 # invoked by validate-plaintext-links.sh beside this file. Typed `serde`
 # deserialization with `deny_unknown_fields`.
 #
-# The guard fails on an explicit plaintext scheme or TLS-off setting where
-# internal links are configured. Each entry allows EXACTLY `count` matches of
-# `rule` in `file`: more fails (new plaintext), fewer fails too (the entry is
-# stale and must be lowered or deleted), so this list can only shrink.
+# Every internal link is on TLS (ADR-0041), so the guard fails on any explicit
+# plaintext scheme or TLS-off setting where internal links are configured.
+# This list is for matches that are NOT internal Dark Tower links. Each entry
+# allows EXACTLY `count` matches of `rule` in `file`: more fails, and fewer
+# fails too (the entry is stale and must be lowered or deleted). Adding an
+# entry is a security decision; state why it is outside ADR-0041.
 #
 #   rule: plaintext-url | postgres-without-verify-full | tls-verification-off
 #
 # To see the tree's current matches:  dt-guard plaintext-links --root . --list
-#
-# `pending`: links ADR-0041 has not moved to TLS yet. The commit that moves a
-# link removes or lowers its entries here. The ADR's last row deletes this
-# whole section and the guard's support for it.
-pending: []
-
-# `permanent`: matches that are not internal Dark Tower links. Adding one is a
-# security decision; state why it is outside ADR-0041.
 permanent:
   - file: infra/kubernetes/overlays/kind/services/gc-service/configmap-cors-patch.yaml
     rule: plaintext-url

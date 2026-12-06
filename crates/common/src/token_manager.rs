@@ -374,21 +374,9 @@ impl TokenManagerConfig {
     ///
     /// # Examples
     ///
-    /// ```rust,ignore
-    /// // Local development - HTTP allowed
-    /// let config = TokenManagerConfig::from_url(
-    ///     "http://localhost:8082".to_string(),
-    ///     "service".to_string(),
-    ///     secret,
-    /// );
-    ///
-    /// // Production - HTTPS enforced
-    /// let config = TokenManagerConfig::from_url(
-    ///     "https://ac-service:8082".to_string(),
-    ///     "service".to_string(),
-    ///     secret,
-    /// );
-    /// ```
+    /// TEST ONLY. Whatever the scheme, this client authenticates with a client
+    /// secret, names no recipient scope and does NOT verify AC against the
+    /// internal CA: production code uses [`Self::new_secure`].
     ///
     /// # Errors
     ///

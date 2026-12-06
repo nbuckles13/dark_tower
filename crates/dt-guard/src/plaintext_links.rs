@@ -26,21 +26,17 @@
 //! by behaviour instead: once a listener only speaks TLS, a plaintext client of
 //! it fails, loudly, in the row that flips the listener.
 //!
-//! # The allow list, and why it shrinks
+//! # The allow list
 //!
-//! The tree starts with every link in plaintext, and ADR-0041 lands one link at
-//! a time. `scripts/guards/simple/plaintext-links.yaml` therefore carries, per
-//! file and rule, the number of occurrences still allowed:
+//! Every internal link is on TLS (ADR-0041), so nothing is allowed by default.
+//! `scripts/guards/simple/plaintext-links.yaml` lists the matches that are not
+//! internal links at all (a browser origin), per file and rule, each with its
+//! reason and its exact count: a new match in a listed file fails, and so does
+//! an entry whose match is gone. (While ADR-0041 was landing, a second section
+//! listed the links not yet moved; its last row deleted that section and the
+//! support for it.)
 //!
-//! - `pending` — links not yet on TLS. Each link's commit removes or lowers its
-//!   entries. The count must match **exactly**, in both directions: a new
-//!   plaintext URL in an allowed file fails, and so does an entry left behind
-//!   after its link moved (so the list cannot rot into a standing exemption).
-//!   The last ADR-0041 row deletes this section and [`AllowList::pending`].
-//! - `permanent` — matches that are not internal links at all (a browser
-//!   origin). Each carries its reason.
-//!
-//! Membership of both lists is security policy; this module is the machinery.
+//! Membership of the list is security policy; this module is the machinery.
 
 use crate::common::status::emit_ok;
 use anyhow::{Context, Result};
@@ -183,16 +179,19 @@ static POSTGRES_URL_RE: Lazy<Regex> =
     reason = "canonical-home static-regex initializer; pattern compiles at load-time or binary fails — ADR-0034 §6 + ADR-0002 §expect-over-allow"
 )]
 static TLS_OFF_RE: Lazy<Regex> = Lazy::new(|| {
+    // A setting is `key: value`, `key = value` or `KEY=value`, with either
+    // side optionally quoted (YAML, JSON, TOML, env files, shell).
     Regex::new(concat!(
-        r"\binsecure(_skip_verify)?:\s*true\b",
-        r"|\b(insecureSkipVerify|tlsSkipVerify):\s*true\b",
-        r"|\bsecure:\s*false\b",
+        r#"(?i:\binsecure(_skip_verify)?)["']?\s*[=:]\s*["']?true\b"#,
+        r#"|\b(insecureSkipVerify|tlsSkipVerify)["']?\s*[=:]\s*["']?true\b"#,
+        r#"|\bsecure["']?\s*[=:]\s*["']?false\b"#,
         r"|\bdanger_accept_invalid_(certs|hostnames)\b",
-        r"|\bsslmode\s*[=:]\s*(disable|allow|prefer|require|verify-ca)\b",
+        // Also `PGSSLMODE=...`.
+        r#"|(?i:sslmode)["']?\s*[=:]\s*["']?(disable|allow|prefer|require|verify-ca)\b"#,
         // `-k`, also bundled with other short flags (`-sk`, `-ksS`).
         r"|\bcurl\b.*\s(-[A-Za-z]*k[A-Za-z]*|--insecure)(\s|$)",
         // A probe (`HTTP`) or a scrape job (`http`) that names plaintext explicitly.
-        r"|\bscheme:\s*(?i:http)\b",
+        r#"|\bscheme["']?\s*[=:]\s*["']?(?i:http)\b"#,
     ))
     .expect("static pattern compiles")
 });
@@ -204,8 +203,8 @@ struct Entry {
     file: String,
     rule: Rule,
     count: usize,
-    /// Which link this is (`pending`) or why it is not an internal link
-    /// (`permanent`). Required: an entry with no stated reason is refused.
+    /// Why this is not an internal link. Required: an entry with no stated
+    /// reason is refused.
     because: String,
 }
 
@@ -213,9 +212,6 @@ struct Entry {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AllowList {
-    /// Links not yet on TLS. Deleted, with this field, by ADR-0041's last row.
-    #[serde(default)]
-    pending: Vec<Entry>,
     /// Matches that are not internal links.
     #[serde(default)]
     permanent: Vec<Entry>,
@@ -310,7 +306,7 @@ fn load_allow_list(repo_root: &Path) -> Result<AllowList> {
 fn check(found: &BTreeMap<(String, Rule), Vec<usize>>, allow: &AllowList) -> Vec<String> {
     let mut problems = Vec::new();
     let mut allowed: BTreeMap<(String, Rule), usize> = BTreeMap::new();
-    for entry in allow.pending.iter().chain(&allow.permanent) {
+    for entry in &allow.permanent {
         if entry.because.trim().is_empty() {
             problems.push(format!(
                 "{ALLOW_LIST_REL}: the entry for {} ({}) has an empty `because`",
@@ -339,7 +335,8 @@ fn check(found: &BTreeMap<(String, Rule), Vec<usize>>, allow: &AllowList) -> Vec
                 .join(",");
             problems.push(format!(
                 "{file} ({}) {} occurrence(s) at line(s) {at}, {want} allowed — an internal link must use TLS \
-                 (ADR-0041 §4); if a link here just moved to TLS, lower or delete its entry in {ALLOW_LIST_REL}",
+                 and verify its peer (ADR-0041): fix the link. {ALLOW_LIST_REL} is only for matches that are \
+                 NOT internal links (a browser origin); if this is one, state why there",
                 rule.id(),
                 lines.len()
             ));
@@ -388,8 +385,8 @@ pub fn run(repo_root: &Path, explain: bool) -> Result<()> {
     anyhow::bail!("plaintext-links: {} violation(s)", problems.len());
 }
 
-/// Print the tree's current matches as allow-list entries (maintenance aid for
-/// the commit that flips a link: `dt-guard plaintext-links --list`).
+/// Print the tree's current matches as allow-list entries, for comparing with
+/// the list (`dt-guard plaintext-links --list`).
 ///
 /// # Errors
 ///
@@ -461,6 +458,13 @@ mod tests {
             ("    scheme: http", Rule::TlsVerificationOff),
             ("      insecureSkipVerify: true", Rule::TlsVerificationOff),
             ("  sslmode: disable", Rule::TlsVerificationOff),
+            // Quoted keys and values, `=`, and env-file spellings.
+            (r#"  "tlsSkipVerify": true,"#, Rule::TlsVerificationOff),
+            (r#"    scheme: "HTTP""#, Rule::TlsVerificationOff),
+            ("PGSSLMODE=disable", Rule::TlsVerificationOff),
+            ("INSECURE_SKIP_VERIFY=true", Rule::TlsVerificationOff),
+            (r#"insecure = "true""#, Rule::TlsVerificationOff),
+            (r#"  "secure": false"#, Rule::TlsVerificationOff),
         ] {
             assert!(
                 found("f", line).contains_key(&("f".to_owned(), rule)),
@@ -475,6 +479,10 @@ mod tests {
             "    scheme: https",
             "    insecure: false",
             "secure: true",
+            r#"  "tlsSkipVerify": false,"#,
+            r#"    scheme: "HTTPS""#,
+            "PGSSLMODE=verify-full",
+            r#"if scheme == "http" {"#,
             "curl -sS --cacert ca.pem https://ac-service/health",
         ] {
             assert!(found("f", line).is_empty(), "{line}");
@@ -517,8 +525,7 @@ mod tests {
     fn a_new_plaintext_url_fails_even_in_an_allowed_file() {
         let f = found("a.env", "A=http://a\nB=http://b\n");
         let allow = AllowList {
-            pending: vec![entry("a.env", Rule::PlaintextUrl, 1)],
-            permanent: vec![],
+            permanent: vec![entry("a.env", Rule::PlaintextUrl, 1)],
         };
         let problems = check(&f, &allow);
         assert_eq!(problems.len(), 1, "{problems:?}");
@@ -536,8 +543,7 @@ mod tests {
     fn an_entry_left_behind_after_its_link_moved_fails() {
         let f = found("a.env", "A=https://a\n");
         let allow = AllowList {
-            pending: vec![entry("a.env", Rule::PlaintextUrl, 1)],
-            permanent: vec![],
+            permanent: vec![entry("a.env", Rule::PlaintextUrl, 1)],
         };
         let problems = check(&f, &allow);
         assert_eq!(problems.len(), 1, "{problems:?}");
@@ -546,8 +552,7 @@ mod tests {
         // ...and a count that is merely too high fails the same way.
         let f = found("a.env", "A=http://a\n");
         let allow = AllowList {
-            pending: vec![entry("a.env", Rule::PlaintextUrl, 2)],
-            permanent: vec![],
+            permanent: vec![entry("a.env", Rule::PlaintextUrl, 2)],
         };
         assert_eq!(check(&f, &allow).len(), 1);
     }
@@ -558,8 +563,7 @@ mod tests {
         let mut blank = entry("a.env", Rule::PlaintextUrl, 1);
         blank.because = "  ".to_owned();
         let allow = AllowList {
-            pending: vec![blank],
-            permanent: vec![entry("a.env", Rule::PlaintextUrl, 1)],
+            permanent: vec![blank, entry("a.env", Rule::PlaintextUrl, 1)],
         };
         let problems = check(&f, &allow);
         assert!(problems.iter().any(|p| p.contains("empty `because`")));
@@ -569,8 +573,13 @@ mod tests {
     #[test]
     fn an_unknown_key_in_the_allow_list_is_refused() {
         let parsed: Result<AllowList, _> = serde_norway::from_str(
-            "pending:\n  - file: a\n    rule: plaintext-url\n    count: 1\n    because: x\n    until: never\n",
+            "permanent:\n  - file: a\n    rule: plaintext-url\n    count: 1\n    because: x\n    until: never\n",
         );
+        assert!(parsed.is_err());
+
+        // The section for links not yet on TLS is gone (ADR-0041's last row):
+        // a list that still carries one is refused, not read as empty.
+        let parsed: Result<AllowList, _> = serde_norway::from_str("pending: []\npermanent: []\n");
         assert!(parsed.is_err());
     }
 }

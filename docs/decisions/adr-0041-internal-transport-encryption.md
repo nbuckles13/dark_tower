@@ -1,6 +1,6 @@
 # ADR-0041: Internal Transport Encryption — Server-Authenticated TLS on Every Internal Link
 
-**Status**: Proposed
+**Status**: Accepted (implemented; see Implementation Status)
 
 **Date**: 2026-12-02
 
@@ -160,7 +160,9 @@ Kubernetes service account token instead of `client_id` / `client_secret`:
   which is the deployment model (each region has its own AC). A cluster without an AC would
   need client records keyed by issuer as well as subject; that is not built.
 - AC's NetworkPolicy gains egress to the Kubernetes API server, and AC's ServiceAccount is
-  bound to `system:auth-delegator`.
+  bound to a ClusterRole that allows creating TokenReviews and nothing else.
+  **[Corrected 2026-12-06: this said `system:auth-delegator`, which also grants
+  SubjectAccessReviews; AC never makes one.]**
 - Clients that are not pods keep client secrets: the bootstrap admin and clients created
   through the admin API (env-tests, operators). There is no host-run mode for a service:
   `iterate.sh` was deleted (2026-12-05) rather than taught to borrow cluster credentials.
@@ -274,7 +276,9 @@ instance identity stays deferred. Adding it later is a change to AC alone.
   below `verify-full`, `insecure: true`, `secure: false`, `rejectUnauthorized`,
   `danger_accept_invalid_certs`, `curl -k` / `--insecure`). It lands early with an explicit list of the links
   still plaintext; each link's commit deletes its entry; the last commit deletes the list
-  mechanism.
+  mechanism. **[Done, 2026-12-06: that list and its support are deleted. A separate list
+  remains for matches that are not internal links at all; it has one entry, the browser
+  origin GC's CORS allows.]**
 - **Metrics** (bounded labels): TLS handshake failures by reason, certificate reload outcomes,
   and the expiry time of the certificate each process has loaded.
 - **Alerts**: a loaded certificate within 14 days of expiry (renewal should have happened 16
@@ -369,7 +373,7 @@ listener's probes and Prometheus scrape config, manifests, tests, runbooks and T
 | 9 | Postgres: server TLS (1.3 only, explicit `pg_hba.conf` with no plaintext network line); AC, GC and the migration Job on `verify-full` against the CA bundle, enforced in `common::db`; sqlx and the db-migrate image's sqlx-cli with the ring rustls backend; reload sidecar; the CA bundle published before migrations | ✅ Done | The key needed no copy (see §5). Residuals in §5: sqlx's extra public roots and its once-per-pool CA read |
 | 10 | Redis: TLS only on the standard port (plaintext port closed, TLS 1.3, no client certificate requested); MC on `rediss://`, verifying against the CA bundle and refusing a `redis://` URL at startup; reload sidecar | ✅ Done | The redis crate, given a root CA, trusts only that CA. Residuals in §5: it allows TLS 1.2 client-side (the server refuses it), reads the CA once at MC start, and its handshakes are not counted in `mc_tls_*`. The local socket stays for probes and the sidecar. MC never reconnects to Redis (pre-existing; filed) |
 | 11 | OTLP, Prometheus/Grafana/Loki/Promtail, node-exporter, kube-state-metrics | ✅ Done | Every listener in §5's table is TLS 1.3 only and every client verifies it; the guard's pending list is empty and the kubelet scrape's exception is gone (it verifies the API server). Details and residuals in §5: the collector's own telemetry is re-served over TLS; Loki's gRPC and Promtail's server are not network listeners; Grafana restarts on a renewal |
-| 12 | Delete the guard's list mechanism; mark ADR-0003/0012 amendments in place | ❌ Pending | |
+| 12 | Delete the guard's list mechanism; mark ADR-0003/0012 amendments in place | ✅ Done | `dt-guard plaintext-links` has no "not yet on TLS" list and refuses a file that carries one; what remains is the list of matches that are not internal links (one entry: a browser origin). ADR-0003 (decision, Components 4 and 5) and ADR-0012 §3 carry dated amendment notes |
 
 ## Alternatives Considered
 

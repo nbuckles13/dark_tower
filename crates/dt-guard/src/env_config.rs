@@ -361,7 +361,8 @@ const NO_POD_SPEC_KINDS: &[&str] = &[
     "ServiceAccount",
     "Role",
     "RoleBinding",
-    // A binding to a built-in ClusterRole (ADR-0041 §3: AC's TokenReview right).
+    // AC's TokenReview right (ADR-0041 §3): a ClusterRole and its binding.
+    "ClusterRole",
     "ClusterRoleBinding",
     "Ingress",
     "HorizontalPodAutoscaler",
