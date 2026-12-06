@@ -44,6 +44,9 @@ AC_TLS_NAME="ac-service.dark-tower.svc.cluster.local"
 GC_TLS_NAME="gc-service.dark-tower.svc.cluster.local"
 MC_TLS_NAME="mc-service.dark-tower.svc.cluster.local"
 MH_TLS_NAME="mh-service.dark-tower.svc.cluster.local"
+PROMETHEUS_TLS_NAME="prometheus.dark-tower-observability.svc.cluster.local"
+GRAFANA_TLS_NAME="grafana.dark-tower-observability.svc.cluster.local"
+LOKI_TLS_NAME="loki.dark-tower-observability.svc.cluster.local"
 
 # "<host>:<port>" of a forwarded address -> the service name expected there.
 declare -gA INTERNAL_TLS_EXPECT=()

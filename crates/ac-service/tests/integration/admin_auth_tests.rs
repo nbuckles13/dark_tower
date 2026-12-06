@@ -1169,6 +1169,9 @@ mod admin_clients {
             (&mc, None),
             (&mc, Some("service.write.gc service.write.mh")),
             (&gc, Some("service.write.mc internal:meeting-token")),
+            // A scope that names nothing is refused, not issued scopeless.
+            (&gc, Some("")),
+            (&gc, Some("   ")),
         ] {
             let resp = service_token(&f, &c.client_id, &c.secret, scope).await?;
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{scope:?}");

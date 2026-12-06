@@ -27,6 +27,18 @@ receivers:
           min_version: "1.3"
           reload_interval: 5m
 
+  # The collector's own telemetry, read from its loopback reader for the
+  # `metrics/self` pipeline. The text format is asked for explicitly: in it the
+  # reader spells counters without `_total`, which is how they are stored today.
+  prometheus/self:
+    config:
+      scrape_configs:
+        - job_name: otel-collector-self
+          scrape_interval: 15s
+          scrape_protocols: [PrometheusText0.0.4]
+          static_configs:
+            - targets: ['127.0.0.1:8887']
+
 processors:
   # ---------------------------------------------------------------------
   # memory_limiter — FIRST on both pipelines.
@@ -819,6 +831,12 @@ exporters:
   # recovery spike is distinguished from a real burst (see the restamp above).
   prometheus:
     endpoint: 0.0.0.0:8889
+    # TLS only (ADR-0041 §5), like every listener of this collector.
+    tls:
+      cert_file: /etc/internal-tls/tls.crt
+      key_file: /etc/internal-tls/tls.key
+      min_version: "1.3"
+      reload_interval: 5m
 
     # Names pass through VERBATIM. With suffixing on, the exporter appends unit
     # and `_total` suffixes with dedupe behaviour that has varied across
@@ -851,11 +869,31 @@ exporters:
     # window length here — one number, one home.
     metric_expiration: 10m
 
+  # The TLS listener for the collector's own telemetry (see the
+  # `metrics/self` pipeline). `translation_strategy` keeps every name exactly
+  # as the reader spells it — measured on 0.161.0: with `add_metric_suffixes:
+  # false` alone this exporter still appends `_total` to counters.
+  prometheus/self:
+    endpoint: 0.0.0.0:8888
+    translation_strategy: UnderscoreEscapingWithoutSuffixes
+    resource_to_telemetry_conversion:
+      enabled: false
+    tls:
+      cert_file: /etc/internal-tls/tls.crt
+      key_file: /etc/internal-tls/tls.key
+      min_version: "1.3"
+      reload_interval: 5m
+
 extensions:
   # Liveness/readiness surface on :13133 — the K8s probes hit this, and the
   # NetworkPolicy/Service expose only this port for health (no telemetry).
   health_check:
     endpoint: 0.0.0.0:13133
+    tls:
+      cert_file: /etc/internal-tls/tls.crt
+      key_file: /etc/internal-tls/tls.key
+      min_version: "1.3"
+      reload_interval: 5m
 
 service:
   extensions: [health_check]
@@ -894,14 +932,25 @@ service:
         - pull:
             exporter:
               prometheus:
-                host: 0.0.0.0
-                port: 8888
+                # LOOPBACK. This reader cannot serve TLS, so nothing outside
+                # the pod reaches it: see "SELF-TELEMETRY OVER TLS" below.
+                host: 127.0.0.1
+                port: 8887
 
   pipelines:
     traces:
       receivers: [otlp]
       processors: [memory_limiter]
       exporters: [debug]
+    # SELF-TELEMETRY OVER TLS (ADR-0041 §5). The telemetry reader above has no
+    # TLS setting, so it listens on loopback and this pipeline re-serves it on
+    # :8888 with the collector's certificate. `prometheus/self` (receiver)
+    # reads the loopback reader; `prometheus/self` (exporter) is what the
+    # `otel-collector-telemetry` job scrapes. No processor: these are the
+    # collector's own series, passed through as they are.
+    metrics/self:
+      receivers: [prometheus/self]
+      exporters: [prometheus/self]
     metrics:
       receivers: [otlp]
       processors: [memory_limiter, filter/client_metric_names, filter/client_metric_temporality, filter/client_mh_connection_stale_tab, transform/client_metric_labels, batch/client_metric_order, transform/client_metric_clock, delta_to_cumulative]

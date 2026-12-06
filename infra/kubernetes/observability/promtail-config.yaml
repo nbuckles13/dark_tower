@@ -95,6 +95,10 @@ spec:
           volumeMounts:
             - name: config
               mountPath: /etc/promtail
+            # The internal CA bundle (ADR-0041): Loki is verified against it.
+            - name: internal-ca
+              mountPath: /etc/internal-ca
+              readOnly: true
             - name: varlog
               mountPath: /var/log
               readOnly: true
@@ -110,6 +114,11 @@ spec:
         - name: config
           configMap:
             name: promtail-config
+        # Published by trust-manager; not kustomize-generated (it changes in
+        # place on a CA rotation).
+        - name: internal-ca
+          configMap:
+            name: internal-ca-bundle
         - name: varlog
           hostPath:
             path: /var/log

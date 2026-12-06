@@ -50,7 +50,14 @@ import {
   serviceConfigEnvPath,
   type VideoCodecProfile,
 } from './configEnv.js';
-import { acFetch, describeEnv, e2eEnv, gcFetch, type InternalFetch } from './env.js';
+import {
+  acFetch,
+  describeEnv,
+  e2eEnv,
+  gcFetch,
+  prometheusFetch,
+  type InternalFetch,
+} from './env.js';
 import { registerCohort } from './fixtures.js';
 import {
   runVp8ProbeInBrowser,
@@ -130,7 +137,7 @@ async function probe(
   label: string,
   url: string,
   remediation: string,
-  fetcher: InternalFetch = fetch,
+  fetcher: InternalFetch,
 ): Promise<string | null> {
   try {
     const response = await fetcher(url, { signal: AbortSignal.timeout(5000) });
@@ -180,7 +187,12 @@ export default async function globalSetup(): Promise<void> {
     await Promise.all([
       probe('AC health', `${e2eEnv.acUrl}/health`, clusterFix, acFetch),
       probe('GC health', `${e2eEnv.gcUrl}/health`, clusterFix, gcFetch),
-      probe('Prometheus health', `${e2eEnv.prometheusUrl}/-/healthy`, prometheusFix),
+      probe(
+        'Prometheus health',
+        `${e2eEnv.prometheusUrl}/-/healthy`,
+        prometheusFix,
+        prometheusFetch,
+      ),
     ])
   ).filter((f): f is string => f !== null);
   if (failures.length > 0) {

@@ -1,12 +1,18 @@
+# Promtail's own HTTP/gRPC server has no consumer here (nothing scrapes it,
+# no probe uses it), so it is off rather than a plaintext listener (ADR-0041).
 server:
-  http_listen_port: 9080
-  grpc_listen_port: 0
+  disable: true
 
 positions:
   filename: /tmp/positions.yaml
 
+# Loki is TLS only (ADR-0041 §5): verified, for the name in the URL, against
+# the internal CA bundle.
 clients:
-  - url: http://loki:3100/loki/api/v1/push
+  - url: https://loki.dark-tower-observability.svc.cluster.local:3100/loki/api/v1/push
+    tls_config:
+      ca_file: /etc/internal-ca/ca-bundle.pem
+      min_version: TLS13
 
 scrape_configs:
   - job_name: kubernetes-pods

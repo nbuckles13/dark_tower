@@ -12,7 +12,7 @@ Exit 0 only if every assertion holds. Prints a table per scenario.
 import json, re, sys, time, urllib.request
 
 OTLP = sys.argv[1] if len(sys.argv) > 1 else "https://127.0.0.1:14318"
-PROM = sys.argv[2] if len(sys.argv) > 2 else "http://127.0.0.1:18889"
+PROM = sys.argv[2] if len(sys.argv) > 2 else "https://127.0.0.1:18889"
 CADENCE = float(sys.argv[3]) if len(sys.argv) > 3 else 4.0
 
 DELTA = 1

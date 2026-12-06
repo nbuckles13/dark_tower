@@ -124,6 +124,9 @@ spec:
         component: monitoring
     spec:
       serviceAccountName: kube-state-metrics
+      # The certificate Secret is mounted group-readable for this group.
+      securityContext:
+        fsGroup: 65534
       containers:
         - name: kube-state-metrics
           image: registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.10.1
@@ -134,6 +137,10 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: [ALL]
+          # TLS only (ADR-0041 §5) on both listeners, certificate
+          # `kube-state-metrics-internal-tls`.
+          args:
+            - "--tls-config=/etc/web-tls/web.yml"
           ports:
             - name: http-metrics
               containerPort: 8080
@@ -143,12 +150,14 @@ spec:
             httpGet:
               path: /healthz
               port: 8080
+              scheme: HTTPS
             initialDelaySeconds: 5
             timeoutSeconds: 5
           readinessProbe:
             httpGet:
               path: /
               port: 8080
+              scheme: HTTPS
             initialDelaySeconds: 5
             timeoutSeconds: 5
           resources:
@@ -158,6 +167,21 @@ spec:
             requests:
               cpu: 100m
               memory: 128Mi
+          volumeMounts:
+            - name: web-tls
+              mountPath: /etc/web-tls
+              readOnly: true
+            - name: internal-tls
+              mountPath: /etc/internal-tls
+              readOnly: true
+      volumes:
+        - name: web-tls
+          configMap:
+            name: web-tls-config
+        - name: internal-tls
+          secret:
+            secretName: kube-state-metrics-internal-tls
+            defaultMode: 0440
 ---
 apiVersion: v1
 kind: Service

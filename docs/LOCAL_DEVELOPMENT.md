@@ -194,11 +194,27 @@ After setup completes, services are available at:
 
 | Service | URL | Credentials |
 |---------|-----|-------------|
-| **Grafana** | http://localhost:3000 | admin / admin |
-| **Prometheus** | http://localhost:9090 | - |
-| **Loki** | http://localhost:3100 | (via Grafana Explore) |
+| **Grafana** | https://localhost:3000 (TLS only; see below) | admin / admin |
+| **Prometheus** | https://localhost:9090 (TLS only; see below) | - |
+| **Loki** | https://localhost:3100 (TLS only; see below) | (via Grafana Explore) |
 | **PostgreSQL** | localhost:5432 (TLS only; see "Connecting to Database") | darktower / dev_password_change_in_production |
 | **Redis** | not forwarded (TLS only, in-cluster): `kubectl exec -n dark-tower -c redis redis-0 -- redis-cli -s /var/run/redis/redis.sock ping` | from the pod's own environment |
+
+**The observability stack serves TLS only** (ADR-0041 §5), with certificates from the
+cluster's internal CA issued for the in-cluster service names. A browser at `localhost`
+therefore warns about the certificate — accept it for local use. From a shell, verify
+properly: trust the internal CA bundle and name the service the certificate is for.
+
+```bash
+kubectl get configmap internal-ca-bundle -n dark-tower \
+  -o jsonpath='{.data.ca-bundle\.pem}' > /tmp/internal-ca.pem
+PROM=prometheus.dark-tower-observability.svc.cluster.local
+curl --cacert /tmp/internal-ca.pem --connect-to "$PROM:9090:localhost:9090" \
+  "https://$PROM:9090/api/v1/query?query=up"
+```
+
+The same works for `grafana.dark-tower-observability.svc.cluster.local` (port 3000) and
+`loki.dark-tower-observability.svc.cluster.local` (port 3100).
 
 **Grafana is pre-configured** with:
 - Prometheus datasource
@@ -223,8 +239,8 @@ CA, a certificate issued by it and (for GC, MC and MH) a Kubernetes service acco
 **Grafana (recommended):**
 ```bash
 # Open Grafana
-open http://localhost:3000  # macOS
-xdg-open http://localhost:3000  # Linux
+open https://localhost:3000  # macOS
+xdg-open https://localhost:3000  # Linux
 
 # Navigate to:
 # - Dashboards > AC Service Dashboard (metrics)
@@ -368,7 +384,7 @@ psql "host=postgres.dark-tower.svc.cluster.local hostaddr=127.0.0.1 port=5432 us
 
 ```bash
 # Access Prometheus
-open http://localhost:9090
+open https://localhost:9090
 
 # Example queries:
 # - rate(http_requests_total[5m])
@@ -379,7 +395,7 @@ open http://localhost:9090
 
 ```bash
 # Access Grafana
-open http://localhost:3000  # admin/admin
+open https://localhost:3000  # admin/admin
 
 # Pre-loaded dashboards:
 # - AC Service Dashboard: Request rates, latency, token issuance, errors
@@ -396,7 +412,7 @@ No manual configuration needed!
 
 ```bash
 # View logs in Grafana
-open http://localhost:3000
+open https://localhost:3000
 
 # Navigate to Explore > Loki
 # Example LogQL queries:

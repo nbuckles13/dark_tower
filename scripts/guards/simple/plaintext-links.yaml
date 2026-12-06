@@ -16,22 +16,7 @@
 # `pending`: links ADR-0041 has not moved to TLS yet. The commit that moves a
 # link removes or lowers its entries here. The ADR's last row deletes this
 # whole section and the guard's support for it.
-pending:
-  # --- host-side scripts ---
-  - file: infra/kind/scripts/setup.sh
-    rule: plaintext-url
-    count: 4
-    because: "print_access_info: the URLs printed for observability (row 11, four)"
-
-  # --- observability stack (row 11) ---
-  - file: infra/grafana/provisioning/datasources/datasources.yaml
-    rule: plaintext-url
-    count: 2
-    because: "Grafana datasources: Prometheus and Loki (row 11)"
-  - file: infra/kubernetes/observability/promtail.yaml
-    rule: plaintext-url
-    count: 1
-    because: "Promtail push URL to Loki (row 11)"
+pending: []
 
 # `permanent`: matches that are not internal Dark Tower links. Adding one is a
 # security decision; state why it is outside ADR-0041.
@@ -40,7 +25,3 @@ permanent:
     rule: plaintext-url
     count: 1
     because: "CORS origin of the Vite dev server as the BROWSER names it (http://localhost:5173); a browser origin, not a link between internal components"
-  - file: infra/kubernetes/observability/prometheus.yml
-    rule: tls-verification-off
-    count: 1
-    because: "the kubelet scrape job: the kubelet's serving certificate belongs to Kubernetes, not to the internal CA; the link is TLS, authenticated by service account token, and not one of ADR-0041 §5's components"

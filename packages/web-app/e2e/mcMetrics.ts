@@ -29,7 +29,7 @@
 // (`infra/kubernetes/observability/prometheus.yml`). Parsing lives in
 // `./instanceValues` (pure, node-tested).
 
-import { e2eEnv } from './env.js';
+import { e2eEnv, prometheusFetch } from './env.js';
 import {
   formatInstanceMap,
   resultsToInstanceMap,
@@ -63,7 +63,7 @@ async function promInstantByInstance(promql: string): Promise<InstanceValues> {
 /** The validated raw result rows of an instant query (fail-loud like every read here). */
 async function promInstantRows(promql: string): Promise<readonly PromResultRow[]> {
   const url = `${e2eEnv.prometheusUrl}/api/v1/query?query=${encodeURIComponent(promql)}`;
-  const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  const response = await prometheusFetch(url, { signal: AbortSignal.timeout(5000) });
   // The trailing clause is a CROSS-LANGUAGE grep key (matches the Rust
   // `instance_map_from_query` panic): `Triage Prometheus/port-forward` routes a
   // mid-suite Prometheus failure to the operator lane in both the env-test and
@@ -109,7 +109,7 @@ interface PromRulesResponse {
  */
 export async function loadedAlertClientNames(alert: string): Promise<Set<string>> {
   const url = `${e2eEnv.prometheusUrl}/api/v1/rules?type=alert`;
-  const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  const response = await prometheusFetch(url, { signal: AbortSignal.timeout(5000) });
   if (!response.ok) {
     throw new Error(`Prometheus rules query failed: ${url} responded ${response.status}`);
   }

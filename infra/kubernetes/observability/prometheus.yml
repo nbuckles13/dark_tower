@@ -80,7 +80,14 @@ rule_files:
 #     purpose (see its reciprocal note); the sync guard D1 asked for is still
 #     owed (docs/TODO.md D1).
 scrape_configs:
+  # ADR-0041 §5: every target below serves TLS and is verified against the
+  # internal CA bundle for its Service's name (targets are pod IPs or
+  # localhost, so the name is given, not derived from the address).
   - job_name: 'prometheus'
+    scheme: https
+    tls_config:
+      ca_file: /etc/internal-ca/ca-bundle.pem
+      server_name: prometheus.dark-tower-observability.svc.cluster.local
     static_configs:
       - targets: ['localhost:9090']
 
@@ -206,6 +213,10 @@ scrape_configs:
   # `docs/observability/metrics/client.md` — one home, not restated here.
   - job_name: 'otel-collector'
     scrape_interval: 10s
+    scheme: https
+    tls_config:
+      ca_file: /etc/internal-ca/ca-bundle.pem
+      server_name: otel-collector.dark-tower.svc.cluster.local
     kubernetes_sd_configs:
       - role: pod
         namespaces:
@@ -233,7 +244,24 @@ scrape_configs:
   # are observable at all — see the ConfigMap's `service.telemetry` comment. The
   # default 15s global interval is fine here; these are the collector's own
   # counters, not client data on a 10s cadence.
+  #
+  # The collector cannot serve its own telemetry over TLS, so it re-exports it
+  # through a TLS listener (collector.yaml, "SELF-TELEMETRY OVER TLS"). The
+  # series keep their names; the relabelling below removes what the re-export
+  # adds, so they are stored exactly as before: this job's `job`/`instance`
+  # and nothing else.
   - job_name: 'otel-collector-telemetry'
+    scheme: https
+    tls_config:
+      ca_file: /etc/internal-ca/ca-bundle.pem
+      server_name: otel-collector.dark-tower.svc.cluster.local
+    metric_relabel_configs:
+      # The inner scrape's own bookkeeping series.
+      - source_labels: [__name__]
+        action: drop
+        regex: 'up|scrape_.+|target_info'
+      - action: labeldrop
+        regex: 'exported_job|exported_instance|otel_scope_.+'
     kubernetes_sd_configs:
       - role: pod
         namespaces:
@@ -249,6 +277,10 @@ scrape_configs:
 
   # Scrape kube-state-metrics for cluster-level metrics
   - job_name: 'kube-state-metrics'
+    scheme: https
+    tls_config:
+      ca_file: /etc/internal-ca/ca-bundle.pem
+      server_name: kube-state-metrics.dark-tower-observability.svc.cluster.local
     kubernetes_sd_configs:
       - role: pod
         namespaces:
@@ -264,6 +296,10 @@ scrape_configs:
 
   # Scrape node-exporter for node-level metrics
   - job_name: 'node-exporter'
+    scheme: https
+    tls_config:
+      ca_file: /etc/internal-ca/ca-bundle.pem
+      server_name: node-exporter.dark-tower-observability.svc.cluster.local
     kubernetes_sd_configs:
       - role: pod
         namespaces:
@@ -277,12 +313,14 @@ scrape_configs:
         action: keep
         regex: "9100"
 
-  # Scrape kubelet for container metrics
+  # Scrape kubelet for container metrics — THROUGH THE API SERVER (the
+  # relabelling below sets the address and the node-proxy path), so the server
+  # verified here is the API server, against the cluster CA, by the name
+  # dialled. Nothing is skipped.
   - job_name: 'kubelet'
     scheme: https
     tls_config:
       ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
-      insecure_skip_verify: true
     bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
     kubernetes_sd_configs:
       - role: node

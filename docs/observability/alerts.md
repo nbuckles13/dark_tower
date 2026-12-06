@@ -2243,8 +2243,11 @@ Before deploying alerts, test:
 
 1. **PromQL Validation**: Test query returns expected results
    ```bash
-   # Test query against Prometheus
-   curl -G 'http://localhost:9090/api/v1/query' \
+   # Test query against Prometheus (TLS only: verified against the internal CA
+   # bundle for the service's name — see docs/LOCAL_DEVELOPMENT.md "Access Services")
+   PROM=prometheus.dark-tower-observability.svc.cluster.local
+   curl -G --cacert /tmp/internal-ca.pem --connect-to "$PROM:9090:localhost:9090" \
+     "https://$PROM:9090/api/v1/query" \
      --data-urlencode 'query=up{job="gc-service"} == 0'
    ```
 

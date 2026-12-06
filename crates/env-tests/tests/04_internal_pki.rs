@@ -426,3 +426,170 @@ fn the_meeting_controllers_are_connected_to_redis() {
         );
     }
 }
+
+// --- The observability stack is TLS only (ADR-0041 §5) ---------------------
+
+/// Prometheus, Grafana and Loki answer a client that verifies them for their
+/// own service names, and answer nothing useful to a plaintext client on the
+/// same port.
+#[tokio::test]
+async fn the_observability_stack_serves_tls_only() {
+    let cluster = env_tests::cluster::ClusterConnection::new()
+        .await
+        .expect("PRECONDITION: cluster reachable");
+    let ports = env_tests::cluster::ClusterPorts::from_env().expect("PRECONDITION: cluster URLs");
+    let loki_base = cluster
+        .loki_base_url
+        .clone()
+        .expect("PRECONDITION: ENV_TEST_LOKI_URL is set");
+    let loki_addr = ports.loki_url.clone().expect("PRECONDITION: Loki address");
+
+    // (what, verified URL, the forwarded address, a path that answers 200)
+    let cases = [
+        (
+            "Prometheus",
+            cluster.prometheus_base_url.clone(),
+            ports.prometheus_url.clone(),
+            "/-/ready",
+        ),
+        (
+            "Grafana",
+            cluster.grafana_base_url.clone(),
+            ports.grafana_url.clone(),
+            "/api/health",
+        ),
+        ("Loki", loki_base, loki_addr, "/ready"),
+    ];
+    // Deliberately NOT the suite's client: a plain one, to show what a client
+    // that does not speak TLS gets.
+    let plaintext = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .expect("plaintext client");
+
+    for (what, verified, address, path) in cases {
+        // Control: verified for the service's name against the internal CA.
+        let response = cluster
+            .http_client()
+            .get(format!("{verified}{path}"))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("{what}: a verified TLS request must succeed: {e}"));
+        assert!(
+            response.status().is_success(),
+            "{what}: {path} over verified TLS returned {}",
+            response.status()
+        );
+
+        // The same port without TLS. The server may answer with a refusal
+        // (Go's TLS listeners send a 400) or close the connection; it must
+        // not serve the request.
+        let plain_url = format!("http://{}{path}", address.trim_start_matches("https://"));
+        if let Ok(response) = plaintext.get(&plain_url).send().await {
+            assert!(
+                !response.status().is_success(),
+                "{what}: a plaintext request to {plain_url} was SERVED ({})",
+                response.status()
+            );
+        }
+    }
+}
+
+/// Every scrape job reaches its targets over TLS it verified: Prometheus's own
+/// account of its targets shows each job with at least one target, every
+/// target scraped at an `https://` URL, and none failing. This is where a
+/// scrape whose certificate name, CA or scheme is wrong shows up, with the
+/// error Prometheus recorded. It covers the kubelet job, which verifies the
+/// API server.
+///
+/// The Media Handler job is left out: other tests replace MH pods, so one of
+/// its targets may legitimately be down while this runs. The MH tests assert
+/// its scrape themselves.
+#[tokio::test]
+async fn every_scrape_job_reaches_its_targets_over_verified_tls() {
+    let cluster = env_tests::cluster::ClusterConnection::new()
+        .await
+        .expect("PRECONDITION: cluster reachable");
+    let url = format!(
+        "{}/api/v1/targets?state=active",
+        cluster.prometheus_base_url
+    );
+    let jobs = [
+        "prometheus",
+        "ac-service",
+        "gc-service",
+        "mc-service",
+        "otel-collector",
+        "otel-collector-telemetry",
+        "kube-state-metrics",
+        "node-exporter",
+        "kubelet",
+    ];
+
+    // (job, scrape URL, health, last error) of every active target.
+    let targets = || async {
+        let body: serde_json::Value = cluster
+            .http_client()
+            .get(&url)
+            .send()
+            .await
+            .expect("PRECONDITION: Prometheus targets query")
+            .json()
+            .await
+            .expect("Prometheus targets JSON");
+        let field = |t: &serde_json::Value, path: &[&str]| {
+            path.iter()
+                .try_fold(t, |v, key| v.get(key))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        body["data"]["activeTargets"]
+            .as_array()
+            .expect("activeTargets")
+            .iter()
+            .map(|t| {
+                (
+                    field(t, &["labels", "job"]),
+                    field(t, &["scrapeUrl"]),
+                    field(t, &["health"]),
+                    field(t, &["lastError"]),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // What is wrong, if anything: empty when every job is scraped over TLS
+    // and healthy.
+    let faults = |targets: &[(String, String, String, String)]| {
+        let mut faults = Vec::new();
+        for job in jobs {
+            let of_job: Vec<_> = targets.iter().filter(|t| t.0 == job).collect();
+            if of_job.is_empty() {
+                faults.push(format!("{job}: no target"));
+            }
+            for (_, scrape_url, health, error) in of_job {
+                if !scrape_url.starts_with("https://") {
+                    faults.push(format!("{job}: scraped in plaintext at {scrape_url}"));
+                }
+                if health != "up" {
+                    faults.push(format!("{job}: {scrape_url} is {health}: {error}"));
+                }
+            }
+        }
+        faults
+    };
+
+    // A target is `unknown` until its first scrape and a rolled pod's target
+    // lingers briefly: wait out scrape lag, then report what remains.
+    let settled = env_tests::eventual::assert_eventually(
+        env_tests::eventual::ConsistencyCategory::MetricsScrape,
+        || async { faults(&targets().await).is_empty() },
+    )
+    .await;
+    assert!(
+        settled.is_ok(),
+        "Prometheus scrape faults:\n  {}",
+        faults(&targets().await).join("\n  ")
+    );
+}

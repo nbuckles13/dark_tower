@@ -448,7 +448,7 @@ pub fn generate_port_map(
     };
 
     let mut container_urls = HashMap::new();
-    // AC and GC serve TLS only (ADR-0041). The scheme's home is the tree-side consumers
+    // Everything here serves TLS only (ADR-0041). The scheme's home is the tree-side consumers
     // (scripts/layer7.sh, infra/devloop/dev-cluster), which apply it whatever this
     // prints; `https` here keeps the map honest for anyone reading it directly.
     container_urls.insert(
@@ -461,13 +461,13 @@ pub fn generate_port_map(
     );
     container_urls.insert(
         "prometheus".to_string(),
-        format!("http://{host}:{}", ports.prometheus),
+        format!("https://{host}:{}", ports.prometheus),
     );
     container_urls.insert(
         "grafana".to_string(),
-        format!("http://{host}:{}", ports.grafana),
+        format!("https://{host}:{}", ports.grafana),
     );
-    container_urls.insert("loki".to_string(), format!("http://{host}:{}", ports.loki));
+    container_urls.insert("loki".to_string(), format!("https://{host}:{}", ports.loki));
 
     let mut host_urls = HashMap::new();
     host_urls.insert(
@@ -480,15 +480,15 @@ pub fn generate_port_map(
     );
     host_urls.insert(
         "prometheus".to_string(),
-        format!("http://localhost:{}", ports.prometheus),
+        format!("https://localhost:{}", ports.prometheus),
     );
     host_urls.insert(
         "grafana".to_string(),
-        format!("http://localhost:{}", ports.grafana),
+        format!("https://localhost:{}", ports.grafana),
     );
     host_urls.insert(
         "loki".to_string(),
-        format!("http://localhost:{}", ports.loki),
+        format!("https://localhost:{}", ports.loki),
     );
 
     PortMap {

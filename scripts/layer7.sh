@@ -1267,9 +1267,23 @@ __env_test_export_urls() {
     internal_tls_expect "$gc" "$GC_TLS_NAME" || return 1
     export ENV_TEST_GC_URL="$gc"
   fi
-  [[ -n "$prom" ]] && export ENV_TEST_PROMETHEUS_URL="$prom"
-  [[ -n "$graf" ]] && export ENV_TEST_GRAFANA_URL="$graf"
-  [[ -n "$loki" ]] && export ENV_TEST_LOKI_URL="$loki"
+  # The observability stack serves TLS only too (ADR-0041 §5): same rule, each
+  # verified for its own service name.
+  if [[ -n "$prom" ]]; then
+    prom="https://${prom#*://}"
+    internal_tls_expect "$prom" "$PROMETHEUS_TLS_NAME" || return 1
+    export ENV_TEST_PROMETHEUS_URL="$prom"
+  fi
+  if [[ -n "$graf" ]]; then
+    graf="https://${graf#*://}"
+    internal_tls_expect "$graf" "$GRAFANA_TLS_NAME" || return 1
+    export ENV_TEST_GRAFANA_URL="$graf"
+  fi
+  if [[ -n "$loki" ]]; then
+    loki="https://${loki#*://}"
+    internal_tls_expect "$loki" "$LOKI_TLS_NAME" || return 1
+    export ENV_TEST_LOKI_URL="$loki"
+  fi
   return 0
 }
 
@@ -1418,6 +1432,14 @@ __layer7_main() {
   #     ENV_TEST_*_URL the suite will use (no gate-vs-suite URL drift). Bounded by DEVLOOP_HEALTH_BUDGET.
   t_step=$(layer_now)
   local obs_budget="${DEVLOOP_HEALTH_BUDGET:-300}"
+  # Prometheus and Loki serve TLS only (ADR-0041 §5), so this is the first place the
+  # internal CA bundle is needed. Without it nothing can be verified — say THAT, rather
+  # than letting the probes time out and blame Prometheus.
+  if ! internal_ca_bundle_pem; then
+    precondition_fail internal-ca-bundle-unreadable \
+      "${INTERNAL_TLS_FAULT} — no internal certificate can be verified, so neither the observability stack nor AC can be asked anything" \
+      "check the bundle: kubectl get configmap -n ${INTERNAL_CA_NAMESPACE} ${INTERNAL_CA_CONFIGMAP}, and the platform: kubectl get bundle,clusterissuer; then 'dev-cluster provision' + 'dev-cluster deploy'"
+  fi
   if [[ -n "${ENV_TEST_PROMETHEUS_URL:-}" ]]; then
     __wait_http_ready "${ENV_TEST_PROMETHEUS_URL}/-/ready" "$obs_budget" \
       || precondition_fail observability-prometheus-not-ready \

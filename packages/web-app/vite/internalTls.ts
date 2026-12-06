@@ -23,6 +23,9 @@ export const AC_TLS_NAME = 'ac-service.dark-tower.svc.cluster.local';
 /** The DNS name GC's internal certificate is verified for. */
 export const GC_TLS_NAME = 'gc-service.dark-tower.svc.cluster.local';
 
+/** The DNS name Prometheus's internal certificate is verified for. */
+export const PROMETHEUS_TLS_NAME = 'prometheus.dark-tower-observability.svc.cluster.local';
+
 /** The environment variable naming the internal CA bundle file. */
 export const CA_BUNDLE_ENV = 'DT_INTERNAL_CA_BUNDLE';
 
