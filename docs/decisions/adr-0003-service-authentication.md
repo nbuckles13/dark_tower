@@ -33,6 +33,8 @@ Dark Tower is a distributed system with multiple services that need to communica
 
 **We adopt a dual-layer security model: mTLS for transport + JWT for authorization.**
 
+**[Amended by ADR-0041, 2026-12-06: the transport layer is server-authenticated TLS, not mTLS. Every internal listener presents a certificate from the internal CA and every client verifies it for the expected service; the CALLER is authenticated by its service token, as below, not by a client certificate. The JWT layer is unchanged except that a service token now names one recipient (ADR-0041 §4). Wherever this ADR says "mTLS", read it so.]**
+
 ### Component 1: Auth Controller
 
 **New subsystem**: Auth Controller issues and validates all authentication tokens.
@@ -190,6 +192,8 @@ travel is deliberately toward **one** client authentication path, not two.
 
 ### Component 4: Federation
 
+**[Amended by ADR-0041 §2, 2026-12-06: services do not pin AC's certificate. They fetch JWKS over TLS and verify AC against the internal CA bundle, for AC's service name. The "certificate pinning" lines below are superseded.]**
+
 **Federation Model**: Multiple clusters, cross-cluster token validation
 
 **Federation Config** (distributed to all services):
@@ -242,6 +246,8 @@ let jwks_client = reqwest::Client::builder()
 ```
 
 ### Component 5: mTLS for Transport Security
+
+**[Amended by ADR-0041 §2, 2026-12-06: superseded as written. Internal gRPC — and every other internal link — is server-authenticated TLS 1.3: the server presents a certificate from the internal CA, the client verifies it for the expected service class, and no client certificate is requested. In the flow below, step 1 is a TLS handshake in which MC verifies MH's certificate, and step 3 does not exist; the caller is authenticated by the service token in steps 4 and 5. ADR-0041 "Alternatives" records why mTLS was not chosen.]**
 
 **gRPC Service-to-Service**:
 - All internal gRPC uses mTLS

@@ -53,6 +53,8 @@ We will implement a Kubernetes-native infrastructure with the following key deci
 
 ### 3. Service Mesh / mTLS: Linkerd 2.x
 
+**[Superseded by ADR-0041, 2026-12-06: there is no service mesh. Linkerd was never deployed and cannot mesh `hostNetwork` pods or UDP/QUIC. Internal transport is TLS terminated by each service and component itself, with certificates from a cert-manager internal CA (ADR-0041 §1–§5). Every later mention of "Linkerd mTLS" in this ADR is superseded the same way.]**
+
 **Choice**: Linkerd (not Istio or manual cert-manager)
 
 **Rationale**:
