@@ -159,8 +159,12 @@ kubectl get pods -n dark-tower -l app=ac-service -o json | jq '.items[].status.c
 > migrated. Dev-cluster failures: `docs/runbooks/devloop-validation.md` §6.7 (`REASON=migration-failed`).
 
 ```bash
-# Connect to database
-export DATABASE_URL="postgresql://ac_user:<password>@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full"
+# Connect to database. PostgreSQL is TLS only (ADR-0041): from a machine outside the
+# cluster, fetch the CA bundle and reach the server through a port-forward, dialling the
+# forwarded address (hostaddr) while verifying the service's name (the URL's host).
+kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\.pem}' > /tmp/dt-ca.pem
+kubectl port-forward -n dark-tower svc/postgres 5432:5432 >/dev/null &
+export DATABASE_URL="postgresql://ac_user:<password>@postgres.dark-tower.svc.cluster.local:5432/dark_tower?hostaddr=127.0.0.1&sslmode=verify-full&sslrootcert=/tmp/dt-ca.pem"
 
 # Check current migration status
 sqlx migrate info
@@ -424,8 +428,12 @@ kubectl get pods -n dark-tower -l app=ac-service -o jsonpath='{.items[*].spec.co
 **CRITICAL:** Only rollback database if new migration is incompatible with previous code.
 
 ```bash
-# Connect to database
-export DATABASE_URL="postgresql://ac_user:<password>@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full"
+# Connect to database. PostgreSQL is TLS only (ADR-0041): from a machine outside the
+# cluster, fetch the CA bundle and reach the server through a port-forward, dialling the
+# forwarded address (hostaddr) while verifying the service's name (the URL's host).
+kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\.pem}' > /tmp/dt-ca.pem
+kubectl port-forward -n dark-tower svc/postgres 5432:5432 >/dev/null &
+export DATABASE_URL="postgresql://ac_user:<password>@postgres.dark-tower.svc.cluster.local:5432/dark_tower?hostaddr=127.0.0.1&sslmode=verify-full&sslrootcert=/tmp/dt-ca.pem"
 
 # Identify migration to rollback
 sqlx migrate info
@@ -480,7 +488,7 @@ psql $DATABASE_URL
 
 | Variable | Required | Description | Default | Example |
 |----------|----------|-------------|---------|---------|
-| `DATABASE_URL` | **Yes** | PostgreSQL connection string with TLS | None | `postgresql://ac_user:password@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full` |
+| `DATABASE_URL` | **Yes** | PostgreSQL connection string with TLS | None | `postgresql://ac_user:password@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full&sslrootcert=/etc/internal-ca/ca-bundle.pem` |
 | `AC_MASTER_KEY` | **Yes** | Base64-encoded 32-byte AES-256-GCM master key for signing key encryption | None | `base64(random_32_bytes)` |
 | `AC_HASH_SECRET` | **Yes** (secret, `ac-service-secrets`; since 2026-11-15) | Base64, at least 32 bytes: the HMAC key for correlation hashes in logs (ADR-0011). MUST differ from `AC_MASTER_KEY`. Before 2026-11-15 an unset key silently became 32 zero bytes. | None | `base64(random_32_bytes)` |
 | `BIND_ADDRESS` | **Yes** (no code default since 2026-11-15) | TCP bind address for HTTP server | — (config.env `0.0.0.0:8082`) | `0.0.0.0:8082` |
@@ -540,7 +548,7 @@ AC_MASTER_KEY=$(openssl rand -base64 32)
 AC_HASH_SECRET=$(openssl rand -base64 32)
 
 # Create DATABASE_URL (adjust credentials and host)
-DATABASE_URL="postgresql://ac_user:REPLACE_PASSWORD@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full"
+DATABASE_URL="postgresql://ac_user:REPLACE_PASSWORD@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full&sslrootcert=/etc/internal-ca/ca-bundle.pem"
 
 # Create secret
 kubectl create secret generic ac-service-secrets \
@@ -741,9 +749,11 @@ resources:
 - **max_lifetime**: 1800 seconds (30 minutes)
 - **statement_timeout**: 5 seconds (fail fast on hung queries)
 
-**PostgreSQL TLS requirements** (ADR-0012):
-- Production **MUST** use `sslmode=verify-full`
-- Local development may use `sslmode=disable` (warning logged)
+**PostgreSQL TLS requirements** (ADR-0041 §5):
+- `DATABASE_URL` **must** set `sslmode=verify-full`, with `sslrootcert` pointing at the mounted internal CA bundle (`/etc/internal-ca/ca-bundle.pem`). AC refuses to start otherwise; there is no weaker mode and no development exception.
+- The host in the URL must be a name on PostgreSQL's certificate (`postgres.dark-tower.svc.cluster.local` and its shorter forms).
+- The in-cluster PostgreSQL accepts TLS 1.3 only and has no plaintext listener.
+- AC reads the CA bundle when it builds its pool: after a CA rotation, restart AC.
 
 ---
 
@@ -761,11 +771,11 @@ resources:
 - `DATABASE_URL` incorrect or missing in Secret
 - Database not accessible (network policy, DNS, credentials)
 - Database not accepting connections (max_connections reached)
-- TLS configuration mismatch (`sslmode` incorrect)
+- TLS: the URL lacks `sslmode=verify-full` (refused at startup), `sslrootcert` does not point at the mounted CA bundle, or the host in the URL is not a name on PostgreSQL's certificate
 
 **Redacted "invalid database configuration" checklist** (the error detail is withheld because sqlx can embed password characters in it; check the decoded `DATABASE_URL`):
 - the port is numeric;
-- `sslmode`, if set, is one of `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`;
+- `sslmode` is spelled `verify-full` (any other value, or none, is a different error: the service refuses to start with "DATABASE_URL must set sslmode=verify-full");
 - reserved characters (`@ : / ? # % [ ]`) in the user and password are percent-encoded;
 - the user **and** password contain no characters SASLprep rejects (control characters, private-use or other code points prohibited by RFC 4013; printable ASCII is always accepted). This is the case the redaction exists for.
 
@@ -899,66 +909,37 @@ kubectl get secret ac-service-secrets -n dark-tower -o jsonpath='{.data.AC_MASTE
 ### Issue 4: Certificate Issues (TLS)
 
 **Symptoms:**
-- Database connection fails with TLS error
-- Logs show: `certificate verify failed`
-- Pods connect in development but not production
+- AC exits at startup with `DATABASE_URL must set sslmode=verify-full ...`
+- Database connection fails with a TLS error (`certificate verify failed`, `invalid peer certificate`, a name mismatch)
 
-**Causes:**
-- `sslmode=verify-full` requires CA certificate
-- PostgreSQL certificate not trusted
-- Certificate expired or hostname mismatch
+**How it is meant to work** (ADR-0041 §5): PostgreSQL serves the certificate in Secret `postgres-internal-tls`, issued by cert-manager from ClusterIssuer `internal-ca`. AC verifies it against the bundle trust-manager publishes (ConfigMap `internal-ca-bundle`, mounted at `/etc/internal-ca`). PostgreSQL accepts TLS 1.3 only, and `pg_hba.conf` has no plaintext line.
 
 **Resolution:**
 
 ```bash
-# Check DATABASE_URL sslmode
+# 1. The URL: sslmode=verify-full, sslrootcert=/etc/internal-ca/ca-bundle.pem, and a host
+#    that is on the certificate (prints the URL with its password: mind your terminal)
 kubectl get secret ac-service-secrets -n dark-tower -o jsonpath='{.data.DATABASE_URL}' | base64 -d
 
-# Verify PostgreSQL certificate
-kubectl exec -n dark-tower postgres-0 -- cat /var/lib/postgresql/server.crt
+# 2. PostgreSQL's certificate: issued, current, and for the name the URL uses
+kubectl get certificate postgres-internal-tls -n dark-tower
+kubectl get secret postgres-internal-tls -n dark-tower -o jsonpath='{.data.tls\.crt}' | base64 -d \
+  | openssl x509 -noout -dates -ext subjectAltName
 
-# Check certificate expiration
-openssl s_client -connect postgres.dark-tower.svc.cluster.local:5432 -starttls postgres | openssl x509 -noout -dates
+# 3. The bundle AC verifies against exists in its namespace
+kubectl get configmap internal-ca-bundle -n dark-tower
+
+# 4. What the server is actually doing, from inside its own pod (local socket)
+kubectl exec -n dark-tower -c postgres postgres-0 -- sh -c \
+  'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT a.client_addr, s.ssl, s.version FROM pg_stat_activity a JOIN pg_stat_ssl s USING (pid) WHERE a.client_addr IS NOT NULL"'
 ```
 
 **Fix:**
-
-**Option A:** Add CA certificate to DATABASE_URL
-
-```bash
-# Copy CA cert to Secret
-kubectl create secret generic postgres-ca \
-  --from-file=ca.crt=/path/to/ca.crt \
-  --namespace dark-tower
-
-# Update DATABASE_URL to reference mounted cert
-DATABASE_URL="postgresql://user:pass@host:5432/db?sslmode=verify-full&sslrootcert=/etc/postgres-ca/ca.crt"
-
-# Mount Secret in StatefulSet
-# Add to statefulset.yaml:
-#   volumeMounts:
-#   - name: postgres-ca
-#     mountPath: /etc/postgres-ca
-#     readOnly: true
-#   volumes:
-#   - name: postgres-ca
-#     secret:
-#       secretName: postgres-ca
-```
-
-**Option B:** Use `sslmode=require` (less secure, not recommended for production)
-
-```bash
-DATABASE_URL="postgresql://user:pass@host:5432/db?sslmode=require"
-```
-
-**Option C:** Use CloudNativePG certificate (if using CloudNativePG operator)
-
-```bash
-# CloudNativePG creates TLS secrets automatically
-# Reference in DATABASE_URL:
-DATABASE_URL="postgresql://user:pass@postgres-rw.dark-tower.svc.cluster.local:5432/db?sslmode=verify-full&sslrootcert=/controller/certificates/server-ca.crt"
-```
+- *URL without `verify-full`, or a wrong `sslrootcert`*: correct the Secret (`provision.sh` builds it) and restart AC.
+- *Certificate not Ready*: `kubectl describe certificate postgres-internal-tls -n dark-tower`; cert-manager's own logs say why.
+- *Certificate renewed but still the old one served*: the `tls-reload` sidecar in `postgres-0` asks PostgreSQL to reload when the file changes; `kubectl logs postgres-0 -n dark-tower -c tls-reload` shows whether it did. A manual reload: `kubectl exec -n dark-tower -c postgres postgres-0 -- sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT pg_reload_conf()"'`.
+- *CA rotated*: restart AC and GC (they read the bundle when the pool is built).
+- *A managed database in production* brings its own certificate: add its CA to the bundle and name its host in the URL. `sslmode=verify-full` stays.
 
 ### Issue 5: Signing Key Initialization Failures
 

@@ -531,11 +531,37 @@ preload_debug_image() {
     log_info "Pre-loaded: ${ref}"
 }
 
+# Publish the internal CA bundle (ADR-0041 §1) BEFORE anything that verifies an
+# internal server against it. The environment root applies the same Bundle
+# later, but the migration Job runs before the root and mounts the bundle
+# ConfigMap to verify PostgreSQL; without this it would wait for a ConfigMap
+# nothing has asked trust-manager to write yet.
+publish_internal_ca_bundle() {
+    log_step "Publishing the internal CA bundle..."
+    ${KUBECTL} apply -k "${PROJECT_ROOT}/infra/kubernetes/overlays/kind/internal-pki/" || return 1
+    if ! ${KUBECTL} wait --for=condition=Synced bundle/internal-ca-bundle --timeout=120s; then
+        ${KUBECTL} describe bundle/internal-ca-bundle 2>&1 | tail -n 20 >&2 || true
+        deploy_failed pki-not-ready "-/bundle/internal-ca-bundle"
+        return 1
+    fi
+    log_info "Internal CA bundle published."
+}
+
 # Deploy PostgreSQL
 deploy_postgres() {
     log_step "Deploying PostgreSQL..."
 
     ${KUBECTL} apply -k "${PROJECT_ROOT}/infra/kubernetes/overlays/kind/services/postgres/"
+
+    # PostgreSQL serves TLS only (ADR-0041 §5) and mounts this certificate: the
+    # pod cannot start until cert-manager has issued it. Waited for by name so a
+    # certificate that is never issued is reported as that, not as a rollout
+    # that timed out.
+    if ! ${KUBECTL} wait --for=condition=Ready certificate/postgres-internal-tls -n dark-tower --timeout=120s; then
+        ${KUBECTL} describe certificate/postgres-internal-tls -n dark-tower 2>&1 | tail -n 20 >&2 || true
+        deploy_failed pki-not-ready "dark-tower/certificate/postgres-internal-tls"
+        return 1
+    fi
 
     log_info "Waiting for the PostgreSQL rollout..."
     await_statefulset_rollout postgres
@@ -2290,6 +2316,7 @@ main() {
     # apply below is a no-op on them): the migration Job needs PostgreSQL (and
     # its NetworkPolicy admitting the Job), and R-54 fail-hard OTel init needs
     # the collector Ready before any service rolls.
+    step publish_internal_ca_bundle
     step deploy_postgres
     step deploy_redis
     # Migrations BEFORE the seeds (they need the tables) and before the root

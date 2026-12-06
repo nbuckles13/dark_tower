@@ -139,7 +139,13 @@ tonic-prost-build = "0.14"
 tonic-prost = "0.14"
 
 # Database clients
-sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "uuid", "chrono", "migrate"] }
+# `tls-rustls-ring-webpki` (ADR-0041 §5): every PostgreSQL connection is TLS with
+# the server verified. ring, never aws-lc (ADR-0027; `dt-guard resolved-features`).
+# sqlx builds its own rustls config: it adds the public web roots beside the
+# `sslrootcert` CA and allows TLS 1.2, neither of which it lets a caller turn
+# off. The server name is still verified against a cluster-internal DNS name no
+# public CA can issue for, and the server itself refuses anything below TLS 1.3.
+sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "uuid", "chrono", "migrate", "tls-rustls-ring-webpki"] }
 redis = { version = "1.8", features = ["tokio-comp", "connection-manager"] }
 
 # Observability

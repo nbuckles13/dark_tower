@@ -36,9 +36,10 @@ WORKDIR /build
 # before the compile so `cargo install` (run from this directory) honours it.
 COPY .cargo/ .cargo/
 
-# `postgres` only: the in-cluster Postgres is plaintext, and no TLS backend
-# means no libssl dependency in the distroless runtime.
-RUN cargo install sqlx-cli --locked --no-default-features --features postgres \
+# `rustls` (ADR-0041 §5): the in-cluster Postgres is TLS only and the Job
+# verifies it (sslmode=verify-full). sqlx-cli's `rustls` feature is the ring
+# backend: no aws-lc, and no libssl dependency in the distroless runtime.
+RUN cargo install sqlx-cli --locked --no-default-features --features postgres,rustls \
         --version "=${SQLX_CLI_VERSION}" --root /out
 
 # ========================================

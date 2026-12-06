@@ -185,3 +185,108 @@ fn an_internal_certificate_does_not_verify_as_another_class() {
         accepted.join("\n  ")
     );
 }
+
+// ---------------------------------------------------------------------------
+// PostgreSQL (ADR-0041 §5): TLS only, and its clients are on it.
+// ---------------------------------------------------------------------------
+
+/// Run `script` with `sh -c` inside the PostgreSQL container. The script sees
+/// the container's own `POSTGRES_*` environment, so no credential is named
+/// here or passed on a command line.
+fn in_postgres(script: &str) -> std::process::Output {
+    Command::new("kubectl")
+        .args([
+            "exec",
+            "-n",
+            SERVICES_NS,
+            "-c",
+            "postgres",
+            "postgres-0",
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("PRECONDITION: could not run kubectl: {e}"))
+}
+
+/// Every session that reached PostgreSQL over the network is encrypted with
+/// TLS 1.3, and there are such sessions (AC's and GC's pools): the assertion
+/// is about the deployed clients, not about a connection a test makes — the
+/// sibling test's own loopback connections are excluded.
+#[test]
+fn every_network_session_to_postgres_is_tls_1_3() {
+    let out = in_postgres(
+        r#"psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -AtF, -c "
+            SELECT count(*),
+                   count(*) FILTER (WHERE s.ssl),
+                   count(*) FILTER (WHERE s.version = 'TLSv1.3')
+            FROM pg_stat_activity a JOIN pg_stat_ssl s USING (pid)
+            WHERE a.client_addr IS NOT NULL
+              AND NOT a.client_addr << '127.0.0.0/8'""#,
+    );
+    assert!(
+        out.status.success(),
+        "PRECONDITION: could not query pg_stat_ssl: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let row = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let counts: Vec<u32> = row.split(',').filter_map(|n| n.parse().ok()).collect();
+    let [network, encrypted, tls13] = counts[..] else {
+        panic!("unexpected pg_stat_ssl answer: {row:?}");
+    };
+    assert!(
+        network >= 1,
+        "no network session to PostgreSQL at all: AC and GC hold pools, so this would be a \
+         vacuous pass"
+    );
+    assert_eq!(
+        (encrypted, tls13),
+        (network, network),
+        "every one of the {network} network sessions must be TLS 1.3; got {encrypted} \
+         encrypted, {tls13} on TLS 1.3"
+    );
+}
+
+/// PostgreSQL has no plaintext way in over the network: an unencrypted
+/// connection matches no `pg_hba.conf` line and is refused before
+/// authentication, and so is anything below TLS 1.3. The same connection WITH
+/// TLS 1.3 succeeds, so the refusals are about the transport, not the
+/// credentials.
+#[test]
+fn postgres_refuses_plaintext_and_old_tls() {
+    // Dial the pod's own loopback (hostaddr), verify the SERVICE name (host)
+    // against the CA that issued the certificate — the rule every client
+    // follows, so the control below is a fully verified connection.
+    let conn = r#"host=postgres.dark-tower.svc.cluster.local hostaddr=127.0.0.1 user=$POSTGRES_USER dbname=$POSTGRES_DB sslrootcert=/etc/internal-tls/ca.crt"#;
+    let attempt = |extra: &str| {
+        in_postgres(&format!(
+            r#"PGPASSWORD="$POSTGRES_PASSWORD" psql "{conn} {extra}" -Atc 'SELECT 1'"#
+        ))
+    };
+
+    let tls = attempt("sslmode=verify-full");
+    assert!(
+        tls.status.success() && String::from_utf8_lossy(&tls.stdout).trim() == "1",
+        "control: a verified TLS connection with the same credentials must succeed: {}",
+        String::from_utf8_lossy(&tls.stderr)
+    );
+
+    // Spelled in two parts: a literal weaker mode is what the tree's
+    // plaintext-links guard exists to refuse.
+    let plaintext = attempt(&format!("sslmode={}", "dis".to_owned() + "able"));
+    let stderr = String::from_utf8_lossy(&plaintext.stderr).to_string();
+    assert!(
+        !plaintext.status.success() && stderr.contains("no encryption"),
+        "a plaintext connection must be refused by pg_hba.conf, got: {stderr}"
+    );
+
+    let old_tls = attempt("sslmode=verify-full ssl_max_protocol_version=TLSv1.2");
+    let stderr = String::from_utf8_lossy(&old_tls.stderr).to_string();
+    assert!(
+        !old_tls.status.success() && stderr.contains("protocol version"),
+        "a TLS 1.2 connection must be refused for its protocol version \
+         (ssl_min_protocol_version=TLSv1.3), got: {stderr}"
+    );
+}

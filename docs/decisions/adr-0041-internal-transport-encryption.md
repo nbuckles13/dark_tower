@@ -188,7 +188,7 @@ instance identity stays deferred. Adding it later is a change to AC alone.
 
 | Component | Server side | Clients |
 |---|---|---|
-| Postgres | `ssl=on`; `pg_hba.conf` has only `hostssl` lines; password auth unchanged; the key is copied to a 0600 file owned by the postgres user (Postgres refuses the group-readable file a Secret mount with `fsGroup` produces) | `sslmode=verify-full` with the CA bundle (AC, GC, db-migrate, sqlx-cli) |
+| Postgres | `ssl=on`, TLS 1.3 only; `pg_hba.conf` (an explicit `hba_file`) has no network line but `hostssl`; password auth unchanged; the key is the mounted Secret file as is | `sslmode=verify-full` with the CA bundle (AC, GC, db-migrate, sqlx-cli) |
 | Redis | `port 0`, `tls-port`; password unchanged | `rediss://` with the CA bundle (MC) |
 | OTel collector | TLS on both OTLP receivers | services and GC's forwarder verify `otel-collector` |
 | Prometheus, Grafana, Loki | TLS on their HTTP listeners | each other, Promtail, and scrapes verify the target's service name |
@@ -197,6 +197,20 @@ instance identity stays deferred. Adding it later is a change to AC alone.
 - Most of these re-read certificate files on change. Postgres and Redis do not; each gets a
   small reload sidecar that applies a renewed certificate (`pg_reload_conf`, `CONFIG SET`).
 - The db-migrate image's sqlx-cli is rebuilt with a rustls TLS backend; it has none today.
+- **[Corrected in implementation, 2026-12-06]** PostgreSQL does not need the key copied. With the
+  pod's `fsGroup` the kubelet presents the Secret's key as root-owned and group-readable (0440,
+  group `postgres`), and PostgreSQL accepts a root-owned key that is group-readable. The reload
+  sidecar therefore only asks the server to reload (`pg_reload_conf()` over the local socket)
+  when the certificate file changes.
+- **The local socket stays.** It is not a network listener: it is reachable only from inside
+  the pod, by `kubectl exec`, the readiness probe and the reload sidecar.
+- **What sqlx does not let a caller control** (accepted, recorded): its rustls configuration
+  adds the public web roots beside the `sslrootcert` CA and allows TLS 1.2, and it reads the
+  CA bundle once, when the pool is built. So the client side alone would accept a
+  publicly-issued certificate for the name it dials — no public CA can issue for a
+  `.svc.cluster.local` name, and the server refuses anything below TLS 1.3 — and AC and GC
+  need a restart to pick up a rotated CA. `common::db::connect_pool` refuses any `sslmode`
+  but `verify-full`; there is no development exception.
 - A managed datastore in production brings its own certificate; its CA is added to that
   client's bundle by config.
 
@@ -309,7 +323,7 @@ listener's probes and Prometheus scrape config, manifests, tests, runbooks and T
 | 6 | MC and MH health/metrics listeners (8081, 8083) on TLS with the class certificate; kubelet probes `scheme: HTTPS`; Prometheus scrapes verify the service name at the pod IP; MC and MH runbook commands are the working TLS form | ✅ Done | No env-test or browser test reads these ports directly (they go through Prometheus), so no client code changed. With this row every TCP listener of the four services is TLS |
 | 7 | One token per recipient (§3): GC, MC and MH each run one token manager per service they call, requesting that recipient's scope alone; AC refuses to issue a `service.write.*` scope together with any other | ✅ Done | Caller-side scope names live once in `common::jwt` (`SCOPE_CALL_*`); each recipient's required scope is pinned to them by a test |
 | 8 | Service account authentication (§3): ServiceAccounts for AC, GC, MC, MH; AC accepts a service account token as a client assertion, validates it by TokenReview, and matches the client record by `subject` (schema: a subject or a secret hash, never both; never `default`; unique); AC's `system:auth-delegator` binding and API-server egress; projected token mounts (audience `ac-service`); GC/MC/MH token managers read the token file; their client secrets, Secrets and seeded hashes deleted | ✅ Done | Decisions made in implementation: no lockout on this path, and a secret guessed at a service-account client is treated as an unknown client (so nobody can lock a service out); a token that does not claim a registered subject is refused without asking the API server; TokenReview unavailable is 503, with `ac_client_assertions_total{outcome}` and an alert; the wire format stays JSON; subject records are still seeded by SQL in Kind (the admin API does not create them) |
-| 9 | Postgres: server TLS and key permissions; clients on `verify-full`; db-migrate image with a TLS backend; reload sidecar | ❌ Pending | |
+| 9 | Postgres: server TLS (1.3 only, explicit `pg_hba.conf` with no plaintext network line); AC, GC and the migration Job on `verify-full` against the CA bundle, enforced in `common::db`; sqlx and the db-migrate image's sqlx-cli with the ring rustls backend; reload sidecar; the CA bundle published before migrations | ✅ Done | The key needed no copy (see §5). Residuals in §5: sqlx's extra public roots and its once-per-pool CA read |
 | 10 | Redis | ❌ Pending | |
 | 11 | OTLP, Prometheus/Grafana/Loki/Promtail, node-exporter, kube-state-metrics | ❌ Pending | |
 | 12 | Delete the guard's list mechanism; mark ADR-0003/0012 amendments in place | ❌ Pending | |

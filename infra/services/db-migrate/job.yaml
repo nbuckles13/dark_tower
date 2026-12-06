@@ -61,10 +61,15 @@ spec:
                 secretKeyRef:
                   name: postgres-secret
                   key: POSTGRES_DB
-            # No sslmode: the in-cluster Postgres is plaintext and the image has
-            # no TLS backend; sqlx's default `prefer` connects without TLS.
+            # ADR-0041 §5: TLS with the server verified against the internal CA
+            # bundle (the `internal-ca` volume below). The in-cluster Postgres
+            # refuses anything else.
             - name: DATABASE_URL
-              value: postgres://postgres.dark-tower.svc.cluster.local:5432
+              value: postgres://postgres.dark-tower.svc.cluster.local:5432?sslmode=verify-full&sslrootcert=/etc/internal-ca/ca-bundle.pem
+          volumeMounts:
+            - name: internal-ca
+              mountPath: /etc/internal-ca
+              readOnly: true
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -78,3 +83,10 @@ spec:
             limits:
               cpu: 500m
               memory: 128Mi
+      volumes:
+        # The internal CA bundle (ADR-0041 §1), published by trust-manager:
+        # what the Job verifies PostgreSQL against. deploy.sh applies the
+        # Bundle and waits for it before it starts this Job.
+        - name: internal-ca
+          configMap:
+            name: internal-ca-bundle

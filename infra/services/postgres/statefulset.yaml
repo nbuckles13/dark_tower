@@ -31,6 +31,22 @@ spec:
       containers:
         - name: postgres
           image: postgres:16-alpine
+          # ADR-0041 §5: TLS only, TLS 1.3 only, with the certificate cert-manager
+          # issues (certificate.yaml). Given as server arguments so they hold on
+          # an existing data volume too: nothing here depends on the
+          # initdb-generated postgresql.conf or pg_hba.conf. The image entrypoint
+          # runs `postgres` with these when the first argument starts with `-`.
+          args:
+            - -c
+            - ssl=on
+            - -c
+            - ssl_cert_file=/etc/internal-tls/tls.crt
+            - -c
+            - ssl_key_file=/etc/internal-tls/tls.key
+            - -c
+            - ssl_min_protocol_version=TLSv1.3
+            - -c
+            - hba_file=/etc/postgres/pg_hba.conf
           ports:
             - containerPort: 5432
           securityContext:
@@ -44,6 +60,14 @@ spec:
           volumeMounts:
             - name: postgres-data
               mountPath: /var/lib/postgresql/data
+            - name: internal-tls
+              mountPath: /etc/internal-tls
+              readOnly: true
+            - name: postgres-config
+              mountPath: /etc/postgres
+              readOnly: true
+            - name: socket
+              mountPath: /var/run/postgresql
           readinessProbe:
             exec:
               command:
@@ -54,7 +78,82 @@ spec:
                 - dark_tower
             initialDelaySeconds: 5
             periodSeconds: 5
+        # PostgreSQL reads its certificate at start and on a configuration
+        # reload, not when the files change. cert-manager renews the certificate
+        # in place (the Secret volume is updated), so this sidecar notices the
+        # change and asks the server to reload over the local socket. Without it
+        # a renewed certificate would be served only after the next restart, and
+        # the old one would expire first.
+        - name: tls-reload
+          image: postgres:16-alpine
+          command:
+            - sh
+            - -c
+            - |
+              # Reload when the certificate file changes — and ALSO once at
+              # start and once an hour regardless. A reload is cheap, and the
+              # unconditional ones cover the cases a change-detector alone
+              # misses: this container restarting between a renewal and its
+              # reload (its baseline would then already be the new file), and a
+              # reload the server did not act on.
+              reload() {
+                psql -h /var/run/postgresql -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+                  -v ON_ERROR_STOP=1 -qAtc 'SELECT pg_reload_conf()' >/dev/null
+              }
+              seen=""
+              ticks=0
+              while :; do
+                now="$(sha256sum /etc/internal-tls/tls.crt)" || now="$seen"
+                if [ "$now" != "$seen" ] || [ "$ticks" -ge 120 ]; then
+                  if reload; then
+                    [ "$now" = "$seen" ] || echo "certificate (re)loaded by PostgreSQL"
+                    seen="$now"
+                    ticks=0
+                  else
+                    echo "PostgreSQL reload FAILED; retrying in 30s" >&2
+                  fi
+                fi
+                sleep 30
+                ticks=$((ticks + 1))
+              done
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_USER
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_DB
+          volumeMounts:
+            - name: internal-tls
+              mountPath: /etc/internal-tls
+              readOnly: true
+            - name: socket
+              mountPath: /var/run/postgresql
       volumes:
         - name: postgres-data
           persistentVolumeClaim:
             claimName: postgres-pvc
+        # PostgreSQL's server certificate (ADR-0041 §1), issued and renewed by
+        # cert-manager (certificate.yaml). With the pod's fsGroup the kubelet
+        # presents the key as root-owned and group-readable (0440, group 70),
+        # which is what PostgreSQL accepts for a key it does not own.
+        - name: internal-tls
+          secret:
+            secretName: postgres-internal-tls
+            defaultMode: 0440
+        - name: postgres-config
+          configMap:
+            name: postgres-config
+        # The local socket directory, shared with the reload sidecar.
+        - name: socket
+          emptyDir: {}

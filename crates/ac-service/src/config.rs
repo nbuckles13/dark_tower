@@ -690,11 +690,6 @@ impl Config {
             audience: required("AC_CLIENT_ASSERTION_AUDIENCE")?,
         };
 
-        // ADR-0012: Validate TLS configuration for PostgreSQL
-        // Production deployments should use sslmode=verify-full
-        // Allow non-TLS for local development but warn
-        Self::validate_tls_config(&database_url);
-
         Ok(Config {
             database_url,
             bind_address,
@@ -780,30 +775,6 @@ impl Config {
             })
         } else {
             None
-        }
-    }
-
-    /// Validates TLS configuration in DATABASE_URL
-    /// Warns if sslmode is not set to verify-full (ADR-0012 requirement)
-    fn validate_tls_config(database_url: &str) {
-        // Skip validation in test mode to avoid tracing initialization issues
-        if cfg!(test) {
-            return;
-        }
-
-        let has_sslmode = database_url.contains("sslmode=");
-        let has_verify_full = database_url.contains("sslmode=verify-full");
-
-        if !has_sslmode {
-            warn!(
-                "DATABASE_URL does not specify sslmode. ADR-0012 requires sslmode=verify-full for production. \
-                 This is acceptable for local development, but production deployments MUST use TLS."
-            );
-        } else if !has_verify_full {
-            warn!(
-                "DATABASE_URL uses sslmode other than verify-full. ADR-0012 requires sslmode=verify-full \
-                 for production deployments to ensure proper certificate validation."
-            );
         }
     }
 
