@@ -70,8 +70,9 @@ spec:
             command:
             - sh
             - -c
+            # Over the local socket (the network listener is TLS only, ADR-0041).
             # Uses REDISCLI_AUTH env var for auth (avoids password in process list)
-            - redis-cli ping | grep -q PONG
+            - redis-cli -s /var/run/redis/redis.sock ping | grep -q PONG
           initialDelaySeconds: 10
           periodSeconds: 10
           timeoutSeconds: 5
@@ -82,8 +83,12 @@ spec:
             command:
             - sh
             - -c
+            # Through the TLS listener, verifying the certificate against the CA
+            # that issued it: the only way in for a client. A pod whose
+            # certificate is missing, broken or expired is NOT ready, even
+            # though the process is up (liveness, above, uses the local socket).
             # Uses REDISCLI_AUTH env var for auth (avoids password in process list)
-            - redis-cli ping | grep -q PONG
+            - redis-cli --tls --cacert /etc/internal-tls/ca.crt -h 127.0.0.1 ping | grep -q PONG
           initialDelaySeconds: 5
           periodSeconds: 5
           timeoutSeconds: 3
@@ -96,7 +101,82 @@ spec:
           mountPath: /data
         - name: tmp
           mountPath: /tmp
+        - name: internal-tls
+          mountPath: /etc/internal-tls
+          readOnly: true
+        - name: socket
+          mountPath: /var/run/redis
+      # Redis reads its certificate at start and when told to, not when the
+      # files change. cert-manager renews the certificate in place (the Secret
+      # volume is updated), so this sidecar notices the change and has Redis
+      # load it. Without it a renewed certificate would be served only after
+      # the next restart, and the old one would expire first.
+      - name: tls-reload
+        image: redis:7.2-alpine
+        imagePullPolicy: IfNotPresent
+        command:
+        - sh
+        - -c
+        - |
+          # Load when the certificate file changes — and ALSO once at start and
+          # once an hour regardless. Setting the two paths again makes Redis
+          # re-read the files. The unconditional loads cover what a
+          # change-detector alone misses: this container restarting between a
+          # renewal and its load, and a load Redis did not act on.
+          reload() {
+            redis-cli -s /var/run/redis/redis.sock CONFIG SET \
+              tls-cert-file /etc/internal-tls/tls.crt \
+              tls-key-file /etc/internal-tls/tls.key | grep -qx OK
+          }
+          seen=""
+          ticks=0
+          while :; do
+            if ! now="$(sha256sum /etc/internal-tls/tls.crt)"; then
+              echo "cannot read /etc/internal-tls/tls.crt; loading anyway" >&2
+              now="unreadable"
+            fi
+            if [ "$now" != "$seen" ] || [ "$ticks" -ge 120 ]; then
+              if reload; then
+                [ "$now" = "$seen" ] || echo "certificate (re)loaded by Redis"
+                seen="$now"
+                ticks=0
+              else
+                echo "Redis certificate load FAILED; retrying in 30s" >&2
+              fi
+            fi
+            sleep 30
+            ticks=$((ticks + 1))
+          done
+        env:
+        - name: REDISCLI_AUTH
+          valueFrom:
+            secretKeyRef:
+              name: redis-secrets
+              key: REDIS_PASSWORD
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 999
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: internal-tls
+          mountPath: /etc/internal-tls
+          readOnly: true
+        - name: socket
+          mountPath: /var/run/redis
       volumes:
+      # Redis's server certificate (ADR-0041 §1), issued and renewed by
+      # cert-manager (certificate.yaml).
+      - name: internal-tls
+        secret:
+          secretName: redis-internal-tls
+          defaultMode: 0440
+      # The local socket directory, shared with the reload sidecar.
+      - name: socket
+        emptyDir: {}
       - name: config
         configMap:
           name: redis-config

@@ -197,8 +197,8 @@ After setup completes, services are available at:
 | **Grafana** | http://localhost:3000 | admin / admin |
 | **Prometheus** | http://localhost:9090 | - |
 | **Loki** | http://localhost:3100 | (via Grafana Explore) |
-| **PostgreSQL** | localhost:5432 | darktower / dev_password_change_in_production |
-| **Redis** | localhost:6379 | dev_password_change_in_production |
+| **PostgreSQL** | localhost:5432 (TLS only; see "Connecting to Database") | darktower / dev_password_change_in_production |
+| **Redis** | not forwarded (TLS only, in-cluster): `kubectl exec -n dark-tower -c redis redis-0 -- redis-cli -s /var/run/redis/redis.sock ping` | from the pod's own environment |
 
 **Grafana is pre-configured** with:
 - Prometheus datasource

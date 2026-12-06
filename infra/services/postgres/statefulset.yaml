@@ -68,14 +68,22 @@ spec:
               readOnly: true
             - name: socket
               mountPath: /var/run/postgresql
+          # Through the TLS listener, as a client connects: the certificate is
+          # verified for the service's name against the CA that issued it. A pod
+          # whose certificate is missing, broken or expired is NOT ready, even
+          # though the server process is up.
           readinessProbe:
             exec:
               command:
-                - pg_isready
-                - -U
-                - darktower
-                - -d
-                - dark_tower
+                - sh
+                - -c
+                - >-
+                  PGPASSWORD="$POSTGRES_PASSWORD" psql
+                  "host=postgres.dark-tower.svc.cluster.local hostaddr=127.0.0.1
+                  user=$POSTGRES_USER dbname=$POSTGRES_DB sslmode=verify-full
+                  sslrootcert=/etc/internal-tls/ca.crt connect_timeout=3"
+                  -qAtc 'SELECT 1' | grep -qx 1
+            timeoutSeconds: 5
             initialDelaySeconds: 5
             periodSeconds: 5
         # PostgreSQL reads its certificate at start and on a configuration
@@ -103,7 +111,10 @@ spec:
               seen=""
               ticks=0
               while :; do
-                now="$(sha256sum /etc/internal-tls/tls.crt)" || now="$seen"
+                if ! now="$(sha256sum /etc/internal-tls/tls.crt)"; then
+                  echo "cannot read /etc/internal-tls/tls.crt; reloading anyway" >&2
+                  now="unreadable"
+                fi
                 if [ "$now" != "$seen" ] || [ "$ticks" -ge 120 ]; then
                   if reload; then
                     [ "$now" = "$seen" ] || echo "certificate (re)loaded by PostgreSQL"

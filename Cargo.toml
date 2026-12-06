@@ -146,7 +146,15 @@ tonic-prost = "0.14"
 # off. The server name is still verified against a cluster-internal DNS name no
 # public CA can issue for, and the server itself refuses anything below TLS 1.3.
 sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "uuid", "chrono", "migrate", "tls-rustls-ring-webpki"] }
-redis = { version = "1.8", features = ["tokio-comp", "connection-manager"] }
+# `tokio-rustls-comp` (ADR-0041 §5): MC's connection to Redis is TLS with the
+# server verified. The crate builds its own rustls config with the process's
+# crypto provider — ring, the only one this workspace compiles (ADR-0027;
+# `dt-guard resolved-features`) — and, given a root CA, trusts that CA and
+# nothing else. It allows TLS 1.2 client-side; the server refuses it. It also
+# loads the system trust store on every connect before discarding it for the
+# given CA, and fails the connect if that load errors (a bad SSL_CERT_FILE /
+# SSL_CERT_DIR): MC's distroless image has a readable store and sets neither.
+redis = { version = "1.8", features = ["tokio-comp", "connection-manager", "tokio-rustls-comp"] }
 
 # Observability
 tracing = "0.1"

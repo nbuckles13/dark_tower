@@ -1252,8 +1252,19 @@ sum by(error_type) (increase(mc_session_join_failures_total[5m]))
 
 # Step 3: If redis errors — check Redis health
 kubectl get pods -n dark-tower -l app=redis
-kubectl exec -it deployment/redis -n dark-tower -- redis-cli ping
+# Redis serves TLS only (ADR-0041). From inside its pod, over the local socket:
+kubectl exec -n dark-tower -c redis redis-0 -- redis-cli -s /var/run/redis/redis.sock ping
 # Expected: PONG
+# Is MC connected? A network client (addr=<ip>:<port>) is a TLS client: there is no plaintext port.
+kubectl exec -n dark-tower -c redis redis-0 -- redis-cli -s /var/run/redis/redis.sock CLIENT LIST
+# The TLS listener itself, its certificate chain verified against the internal CA:
+kubectl exec -n dark-tower -c redis redis-0 -- redis-cli --tls --cacert /etc/internal-tls/ca.crt \
+  --sni redis.dark-tower.svc.cluster.local -h 127.0.0.1 ping
+# MC logs "Failed to connect to Redis" with a certificate error: the host in REDIS_URL is not a
+# name on Redis's certificate, the CA bundle is missing or stale (MC reads it once, at start),
+# or the certificate was renewed and not loaded (kubectl logs redis-0 -c tls-reload).
+# NOTE: MC does not reconnect to Redis. After Redis restarts, restart the MCs
+# (docs/TODO.md, "MC holds one Redis connection and never reconnects").
 
 # Step 4: If capacity exceeded — SHED LOAD or ADD AN INSTANCE. MC has no
 #         horizontal-scale option; read the block below before acting.

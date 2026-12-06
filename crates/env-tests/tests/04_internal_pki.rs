@@ -82,6 +82,29 @@ fn kubectl_field(kind: &str, name: &str, ns: &str, jsonpath: &str) -> String {
 }
 
 /// A verifier that trusts exactly the bundle published in `ns`.
+/// One jsonpath over every object of `kind` matching `selector`.
+fn kubectl_field_all(kind: &str, selector: &str, ns: &str, jsonpath: &str) -> String {
+    let output = Command::new("kubectl")
+        .args([
+            "get",
+            kind,
+            "-n",
+            ns,
+            "-l",
+            selector,
+            "-o",
+            &format!("jsonpath={jsonpath}"),
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("PRECONDITION: could not run kubectl: {e}"));
+    assert!(
+        output.status.success(),
+        "PRECONDITION: kubectl get {kind} -l {selector} -n {ns} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
 fn bundle_verifier(ns: &str) -> Arc<WebPkiServerVerifier> {
     let pem = kubectl_field(
         "configmap",
@@ -289,4 +312,117 @@ fn postgres_refuses_plaintext_and_old_tls() {
         "a TLS 1.2 connection must be refused for its protocol version \
          (ssl_min_protocol_version=TLSv1.3), got: {stderr}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Redis (ADR-0041 §5): TLS only, and MC is on it.
+// ---------------------------------------------------------------------------
+
+/// Run `script` with `sh -c` inside the Redis container. `redis-cli` there
+/// authenticates from the container's own `REDISCLI_AUTH`, so no credential is
+/// named here.
+fn in_redis(script: &str) -> std::process::Output {
+    Command::new("kubectl")
+        .args([
+            "exec",
+            "-n",
+            SERVICES_NS,
+            "-c",
+            "redis",
+            "redis-0",
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("PRECONDITION: could not run kubectl: {e}"))
+}
+
+/// Redis has no plaintext way in over the network, and a client that verifies
+/// its certificate for the service's name gets through.
+#[test]
+fn redis_serves_tls_only() {
+    // Control: a TLS connection to the pod's own loopback whose certificate
+    // chain is verified against the CA that issued it. (redis-cli sends the
+    // service name as SNI; that the certificate NAMES the service is asserted
+    // by `every_internal_certificate_verifies_against_the_bundle_for_its_own_name`.)
+    let tls = in_redis(
+        "redis-cli --tls --cacert /etc/internal-tls/ca.crt \
+         --sni redis.dark-tower.svc.cluster.local -h 127.0.0.1 ping",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&tls.stdout).trim(),
+        "PONG",
+        "control: a verified TLS connection must succeed: {}",
+        String::from_utf8_lossy(&tls.stderr)
+    );
+
+    // The same port without TLS: nothing answers a plaintext client.
+    let plaintext = in_redis("timeout 5 redis-cli -h 127.0.0.1 ping");
+    assert!(
+        !String::from_utf8_lossy(&plaintext.stdout).contains("PONG"),
+        "a plaintext connection must not be answered: {}",
+        String::from_utf8_lossy(&plaintext.stdout)
+    );
+
+    // What the server is configured to accept, read over its local socket
+    // (redis-cli cannot be told to offer only TLS 1.2, so the protocol floor
+    // is asserted as configuration, not by a refused handshake).
+    let config = in_redis(
+        "for k in port tls-port tls-protocols tls-auth-clients; do \
+           redis-cli -s /var/run/redis/redis.sock CONFIG GET $k | tr '\\n' ' '; echo; done",
+    );
+    let config = String::from_utf8_lossy(&config.stdout).to_string();
+    for want in [
+        "port 0",
+        "tls-port 6379",
+        "tls-protocols TLSv1.3",
+        "tls-auth-clients no",
+    ] {
+        assert!(
+            config.lines().any(|line| line.trim() == want),
+            "Redis must be configured `{want}`; got:\n{config}"
+        );
+    }
+}
+
+/// The Meeting Controllers are connected. There is no plaintext port, so a
+/// network client that is connected at all is connected over TLS — which makes
+/// this the check that MC's `rediss://` connection (verified against the
+/// internal CA) actually works in the deployed cluster.
+#[test]
+fn the_meeting_controllers_are_connected_to_redis() {
+    let out = in_redis("redis-cli -s /var/run/redis/redis.sock CLIENT LIST");
+    assert!(
+        out.status.success(),
+        "PRECONDITION: could not list Redis clients: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let clients = String::from_utf8_lossy(&out.stdout).to_string();
+
+    // The MC pods' own addresses, so a connection made by another test (or
+    // anything else) cannot stand in for a Meeting Controller.
+    let mc_ips = kubectl_field_all(
+        "pods",
+        "app=mc-service",
+        SERVICES_NS,
+        "{.items[*].status.podIP}",
+    );
+    let mc_ips: Vec<&str> = mc_ips.split_whitespace().collect();
+    assert!(
+        mc_ips.len() >= 2,
+        "PRECONDITION: expected two Meeting Controller pods, found {mc_ips:?}"
+    );
+    for ip in &mc_ips {
+        let connected = clients.lines().any(|line| {
+            line.split_whitespace()
+                .find_map(|field| field.strip_prefix("addr="))
+                .is_some_and(|addr| addr.rsplit_once(':').is_some_and(|(host, _)| host == *ip))
+        });
+        assert!(
+            connected,
+            "the Meeting Controller at {ip} holds no connection to Redis:\n{clients}"
+        );
+    }
 }

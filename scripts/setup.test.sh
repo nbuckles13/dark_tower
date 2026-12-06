@@ -2992,6 +2992,26 @@ for wl in gc-service/deployment.yaml mc-service/mc-0-deployment.yaml mc-service/
 done
 assert_rc "seeded-subjects-are-three" 3 "$(grep -c "'system:serviceaccount:dark-tower:" "${REPO_ROOT}/infra/kind/scripts/deploy.sh")"
 
+# ADR-0041 §5: Redis is TLS only. MC's two Deployments name it with `rediss://`, at a host
+# that is on Redis's certificate; the server has no plaintext port.
+for wl in mc-0-deployment.yaml mc-1-deployment.yaml; do
+  redis_host="$(sed -nE 's#^ +value: "rediss://:\$\(REDIS_PASSWORD\)@([^:"]+):6379"$#\1#p' "${REPO_ROOT}/infra/services/mc-service/${wl}")"
+  assert_rc "redis-url-is-tls-to-a-certified-name:${wl}" 0 "$([[ -n "$redis_host" ]] && grep -qxF "    - ${redis_host}" "${REPO_ROOT}/infra/services/redis/certificate.yaml" && echo 0 || echo "1 (host='${redis_host}')")"
+done
+assert_rc "redis-has-no-plaintext-port" 0 "$(grep -qx 'port 0' "${REPO_ROOT}/infra/services/redis/redis.conf" && grep -qx 'tls-port 6379' "${REPO_ROOT}/infra/services/redis/redis.conf" && echo 0 || echo 1)"
+
+# Redis's local socket and certificate paths are stated in redis.conf and used by the probes
+# and the reload sidecar in the StatefulSet: every use must be the path the server was given.
+redis_conf="${REPO_ROOT}/infra/services/redis/redis.conf"; redis_sts="${REPO_ROOT}/infra/services/redis/statefulset.yaml"
+redis_sock="$(sed -nE 's/^unixsocket (.+)$/\1/p' "$redis_conf")"
+assert_rc "redis-socket-path-read" 0 "$([[ -n "$redis_sock" ]] && echo 0 || echo 1)"
+assert_rc "redis-socket-uses-match-the-conf" 1 "$(grep -oE 'redis-cli -s [^ ]+' "$redis_sts" | awk '{print $3}' | sort -u | grep -c .)"
+assert_rc "redis-socket-use-is-the-conf-path" 0 "$([[ "$(grep -oE 'redis-cli -s [^ ]+' "$redis_sts" | awk '{print $3}' | sort -u)" == "$redis_sock" ]] && echo 0 || echo 1)"
+for key in tls-cert-file tls-key-file; do
+  conf_path="$(sed -nE "s/^${key} (.+)\$/\1/p" "$redis_conf")"
+  assert_rc "redis-${key}-in-sidecar-matches-the-conf" 0 "$([[ -n "$conf_path" ]] && grep -qE "${key} ${conf_path}( |\$)" "$redis_sts" && echo 0 || echo "1 ('${conf_path}')")"
+done
+
 # ADR-0041 §5: every PostgreSQL client names the CA bundle by path (`sslrootcert=`) in its
 # DATABASE_URL. That path restates two facts owned elsewhere — where the workload mounts the
 # `internal-ca` volume, and the key the trust-manager Bundle writes. Guard the drift: each

@@ -36,14 +36,6 @@ pending:
     rule: plaintext-url
     count: 1
     because: "OTLP (row 11)"
-  - file: infra/services/mc-service/mc-0-deployment.yaml
-    rule: plaintext-url
-    count: 1
-    because: "Redis (row 10)"
-  - file: infra/services/mc-service/mc-1-deployment.yaml
-    rule: plaintext-url
-    count: 1
-    because: "Redis (row 10)"
 
 
   # --- observability stack (row 11) ---

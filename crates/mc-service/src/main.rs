@@ -227,14 +227,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize health state
     let health_state = Arc::new(HealthState::new());
 
+    // ADR-0041: internal links are TLS-only. A plaintext URL stops startup, and
+    // every client of an internal server is built from the CA bundle.
+    config
+        .require_tls_internal_urls()
+        .map_err(|e| McError::Config(e.to_string()))?;
+
     // Initialize Redis connection (Phase 6b)
     info!("Connecting to Redis...");
-    let redis_client = FencedRedisClient::new(config.redis_url.expose_secret())
-        .await
-        .map_err(|e| {
-            error!(error = %e, "Failed to connect to Redis");
-            e
-        })?;
+    let redis_client = FencedRedisClient::new(
+        config.redis_url.expose_secret(),
+        &config.internal_ca_bundle_path,
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to connect to Redis");
+        e
+    })?;
     let redis_client = Arc::new(redis_client);
     info!("Redis connection established");
 
@@ -245,11 +254,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Spawning TokenManager for AC authentication..."
     );
 
-    // ADR-0041: internal links are TLS-only. A plaintext URL stops startup, and
-    // every client of an internal server is built from the CA bundle.
-    config
-        .require_tls_internal_urls()
-        .map_err(|e| McError::Config(e.to_string()))?;
     let on_tls_event: common::tls::TlsEventCallback =
         Arc::new(mc_service::observability::metrics::record_tls_event);
     let trust = common::tls::TrustBundle::load(

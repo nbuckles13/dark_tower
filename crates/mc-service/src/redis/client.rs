@@ -17,7 +17,7 @@
 //! # Usage
 //!
 //! ```rust,ignore
-//! let client = FencedRedisClient::new("redis://localhost:6379").await?;
+//! let client = FencedRedisClient::new("rediss://redis.dark-tower:6379", "/etc/internal-ca/ca-bundle.pem").await?;
 //!
 //! // Store MH assignment with fencing
 //! let handlers = &[MhEndpointInfo {
@@ -96,25 +96,54 @@ pub struct FencedRedisClient {
     increment_gen_script: Script,
 }
 
+/// How long establishing the Redis connection may take (TCP, TLS, AUTH).
+/// The same bound MC's gRPC dials use.
+const REDIS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl FencedRedisClient {
-    /// Create a new fenced Redis client.
+    /// Create a new fenced Redis client over TLS (ADR-0041 §5).
     ///
     /// # Arguments
     ///
-    /// * `redis_url` - Redis connection URL (e.g., `redis://localhost:6379`)
+    /// * `redis_url` - Redis connection URL. Must be `rediss://`: there is no
+    ///   plaintext connection to Redis.
+    /// * `ca_bundle_path` - The internal CA bundle the server's certificate
+    ///   is verified against, for the host named in the URL. Read once, here:
+    ///   a rotated CA needs an MC restart.
     ///
     /// # Errors
     ///
-    /// Returns `McError::Redis` if connection fails.
+    /// Returns `McError::Redis` if the bundle cannot be read, the URL is not
+    /// `rediss://`, or the connection or its verification fails.
     ///
     /// # Note
     ///
     /// The returned client is cheaply cloneable. The underlying `MultiplexedConnection`
     /// is designed for concurrent use without locking.
-    pub async fn new(redis_url: &str) -> Result<Self, McError> {
-        let client = Client::open(redis_url).map_err(|e| {
+    pub async fn new(redis_url: &str, ca_bundle_path: &str) -> Result<Self, McError> {
+        let ca_bundle = std::fs::read(ca_bundle_path).map_err(|e| {
+            error!(
+                target: "mc.redis.client",
+                error = %e,
+                path = %ca_bundle_path,
+                "Failed to read the internal CA bundle for Redis"
+            );
+            McError::Redis(format!(
+                "Failed to read the internal CA bundle {ca_bundle_path}: {e}"
+            ))
+        })?;
+        // Given a root CA the redis crate trusts it and nothing else (no web
+        // or system roots), and it refuses a URL that is not `rediss://`.
+        let client = Client::build_with_tls(
+            redis_url,
+            redis::TlsCertificates {
+                client_tls: None,
+                root_cert: Some(ca_bundle),
+            },
+        )
+        .map_err(|e| {
             // Note: Do NOT log redis_url as it may contain credentials
-            // (e.g., redis://:password@host:port)
+            // (e.g., rediss://:password@host:port)
             error!(
                 target: "mc.redis.client",
                 error = %e,
@@ -122,9 +151,34 @@ impl FencedRedisClient {
             );
             McError::Redis(format!("Failed to open Redis client: {e}"))
         })?;
+        Self::connect(client).await
+    }
 
+    /// TEST SEAM: a client over a PLAINTEXT connection, for tests that drive
+    /// the client against an in-process fake Redis. Nothing deployed can call
+    /// this: it exists only under `cfg(test)` and the `test-seams` feature,
+    /// which a release build refuses to compile.
+    ///
+    /// # Errors
+    ///
+    /// Returns `McError::Redis` if the URL is invalid or the connection fails.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn new_plaintext_for_tests(redis_url: &str) -> Result<Self, McError> {
+        let client = Client::open(redis_url)
+            .map_err(|e| McError::Redis(format!("Failed to open Redis client: {e}")))?;
+        Self::connect(client).await
+    }
+
+    async fn connect(client: Client) -> Result<Self, McError> {
+        // The crate's default connect timeout is 1 s, which has to cover DNS,
+        // TCP, a full TLS 1.3 handshake (the server keeps no sessions) and
+        // AUTH. On a loaded node that is not enough, and a miss is a failed
+        // startup. The response timeout keeps the crate's default.
         let connection = client
-            .get_multiplexed_async_connection()
+            .get_multiplexed_async_connection_with_config(
+                &redis::AsyncConnectionConfig::new()
+                    .set_connection_timeout(Some(REDIS_CONNECT_TIMEOUT)),
+            )
             .await
             .map_err(|e| {
                 error!(
