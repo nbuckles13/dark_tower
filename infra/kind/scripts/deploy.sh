@@ -634,6 +634,15 @@ deploy_otel_collector() {
     # ConfigMap's name, hence the pod template, hence a rollout.
     ${KUBECTL} apply -k "${PROJECT_ROOT}/infra/kubernetes/overlays/kind/services/otel-collector/"
 
+    # The OTLP listeners serve TLS only (ADR-0041 §5) and the pod mounts this
+    # certificate: as for PostgreSQL and Redis, a certificate that is never
+    # issued is reported as that rather than as a rollout that timed out.
+    if ! ${KUBECTL} wait --for=condition=Ready certificate/otel-collector-internal-tls -n dark-tower --timeout=120s; then
+        ${KUBECTL} describe certificate/otel-collector-internal-tls -n dark-tower 2>&1 | tail -n 20 >&2 || true
+        deploy_failed pki-not-ready "dark-tower/certificate/otel-collector-internal-tls"
+        return 1
+    fi
+
     # `rollout status`, NOT `wait --for=condition=Ready pod -l app=otel-collector`.
     # deployment.yaml has `replicas: 1` and no `strategy:` block, so the default
     # RollingUpdate maxUnavailable (25% of 1) rounds to 0: a config the collector

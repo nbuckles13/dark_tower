@@ -1783,6 +1783,12 @@ kubectl get networkpolicy -n dark-tower
 
 # Distinguish 502 (unreachable) from 503 (disabled): an EMPTY OTEL_COLLECTOR_ENDPOINT
 # disables the proxy and returns 503, not 502.
+
+# The collector serves TLS only (ADR-0041 §5) and GC verifies its certificate. A
+# certificate that is missing, expired or for another name is a 502 too:
+kubectl get certificate/otel-collector-internal-tls -n dark-tower
+# GC logs the cause of each failed forward in the `cause` field:
+kubectl logs -n dark-tower deployment/gc-service --tail=200 | grep 'Telemetry forward to collector failed'
 ```
 
 - Collector pod healthy but GC still 502s → **network-path** fault (DNS, netpol egress, wrong endpoint) — the angle beyond Scenario 10.

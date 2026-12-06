@@ -71,6 +71,7 @@ AC_REGISTRATION_RATE_LIMIT_WINDOW_MINUTES=60
 AC_REGISTRATION_RATE_LIMIT_MAX_ATTEMPTS=5
 OTEL_SAMPLE_RATE=1.0
 DEPLOYMENT_ENVIRONMENT=development
+INTERNAL_CA_BUNDLE_PATH=/etc/internal-ca/ca-bundle.pem  # Internal CA bundle (ADR-0041)
 ```
 Every one of these is REQUIRED (no code defaults since 2026-11-15): a missing key
 refuses boot naming it. `infra/services/ac-service/config.env` is the complete set.
@@ -79,7 +80,7 @@ refuses boot naming it. `infra/services/ac-service/config.env` is the complete s
 ```bash
 RUST_LOG=info                           # Logging level (debug, info, warn, error)
 OTEL_ENABLED=false                      # Telemetry export switch (unset = off)
-OTLP_ENDPOINT=http://otel:4317         # OpenTelemetry endpoint (read only when enabled)
+OTLP_ENDPOINT=https://otel-collector.dark-tower:4317  # Collector, TLS only, verified against INTERNAL_CA_BUNDLE_PATH (read only when enabled)
 ```
 
 ### Generating AC_MASTER_KEY

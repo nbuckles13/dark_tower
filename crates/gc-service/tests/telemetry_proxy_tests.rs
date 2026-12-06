@@ -168,7 +168,11 @@ impl TestTelemetryServer {
         let quota =
             governor::Quota::per_minute(NonZeroU32::new(opts.rate_limit_per_minute).unwrap());
         let rate_limiter = Arc::new(governor::RateLimiter::keyed(quota));
-        let forwarder = TelemetryForwarder::with_timeout(endpoint, opts.forward_timeout)?;
+        let forwarder = TelemetryForwarder::with_timeout(
+            endpoint,
+            reqwest::Client::builder(),
+            opts.forward_timeout,
+        )?;
         let telemetry = TelemetryState {
             rate_limiter,
             forwarder,
@@ -604,7 +608,11 @@ async fn telemetry_collector_timeout_returns_502(pool: PgPool) -> Result<()> {
         rate_limiter: Arc::new(governor::RateLimiter::keyed(governor::Quota::per_minute(
             NonZeroU32::new(60).unwrap(),
         ))),
-        forwarder: TelemetryForwarder::with_timeout(mock_server.uri(), Duration::from_millis(100))?,
+        forwarder: TelemetryForwarder::with_timeout(
+            mock_server.uri(),
+            reqwest::Client::builder(),
+            Duration::from_millis(100),
+        )?,
         max_bytes: 256 * 1024,
     };
     let state = Arc::new(AppState {
@@ -716,7 +724,7 @@ async fn telemetry_drops_pii_but_forwards_filtered_bytes(pool: PgPool) -> Result
         rate_limiter: Arc::new(governor::RateLimiter::keyed(governor::Quota::per_minute(
             NonZeroU32::new(60).unwrap(),
         ))),
-        forwarder: TelemetryForwarder::new(mock_server.uri())?,
+        forwarder: TelemetryForwarder::new(mock_server.uri(), reqwest::Client::builder())?,
         max_bytes: 256 * 1024,
     };
     let state = Arc::new(AppState {

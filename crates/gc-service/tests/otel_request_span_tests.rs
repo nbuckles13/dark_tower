@@ -72,6 +72,7 @@ fn app_state(pool: PgPool) -> Arc<AppState> {
         config.otel_collector_endpoint.clone(),
         config.telemetry_proxy_max_bytes,
         config.telemetry_proxy_rate_limit_per_minute,
+        reqwest::Client::builder(),
     )
     .expect("telemetry state");
     Arc::new(AppState {

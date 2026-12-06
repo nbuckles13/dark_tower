@@ -45,6 +45,7 @@ fn router() -> axum::Router {
         config.otel_collector_endpoint.clone(),
         config.telemetry_proxy_max_bytes,
         config.telemetry_proxy_rate_limit_per_minute,
+        reqwest::Client::builder(),
     )
     .expect("telemetry state");
     let state = Arc::new(AppState {

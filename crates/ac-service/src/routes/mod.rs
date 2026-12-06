@@ -395,6 +395,7 @@ mod tests {
             drain_seconds: 0,
             bootstrap_admin: None,
             token_review: crate::config::TokenReviewConfig::default(),
+            internal_ca_bundle_path: String::new(),
         };
         let state = Arc::new(auth_handler::AppState {
             pool: pool.clone(),
@@ -456,6 +457,7 @@ mod tests {
             drain_seconds: 0,
             bootstrap_admin: None,
             token_review: crate::config::TokenReviewConfig::default(),
+            internal_ca_bundle_path: String::new(),
         };
         let state = Arc::new(auth_handler::AppState {
             pool: pool.clone(),

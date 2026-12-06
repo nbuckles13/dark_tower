@@ -23,21 +23,6 @@ pending:
     count: 4
     because: "print_access_info: the URLs printed for observability (row 11, four)"
 
-  # --- service configuration ---
-  - file: infra/services/ac-service/config.env
-    rule: plaintext-url
-    count: 1
-    because: "OTLP endpoint (row 11)"
-  - file: infra/services/gc-service/config.env
-    rule: plaintext-url
-    count: 2
-    because: "OTLP endpoints (row 11, two)"
-  - file: infra/services/mc-service/config.env
-    rule: plaintext-url
-    count: 1
-    because: "OTLP (row 11)"
-
-
   # --- observability stack (row 11) ---
   - file: infra/grafana/provisioning/datasources/datasources.yaml
     rule: plaintext-url

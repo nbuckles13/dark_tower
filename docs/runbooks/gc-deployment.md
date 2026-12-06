@@ -701,7 +701,7 @@ possibly the "hit its per-tick batch cap" WARN. This is expected, not a bug.
 | `GC_MEETING_SWEEP_BATCH_SIZE` | **Yes** | Rows per meeting-release sweep batch; [1, 10000] | Reference `500` | `500` |
 | `GC_MEETING_SWEEP_MAX_BATCHES_PER_TICK` | **Yes** | Batches per meeting-release step per tick; [1, 1000]. Exiting at the cap with a full last batch logs a WARN (backlog carried over, bound at risk) | Reference `20` | `20` |
 | `GC_MEETING_LOCK_TIMEOUT_MS` | **Yes** | `lock_timeout` for the meeting-lifecycle transactions (create, member re-admission, meeting end, sweep); [1, 30000]. A timeout is a retryable 503 `RETRY_LATER` (`error_type="lock_contention"`), never an org-limit refusal | Reference `2000` | `2000` |
-| `OTEL_COLLECTOR_ENDPOINT` | **Yes** | Telemetry-proxy forward base (bare `scheme://host:port`); an explicitly EMPTY value disables the proxy (503) | Reference `http://otel-collector.dark-tower:4318` | |
+| `OTEL_COLLECTOR_ENDPOINT` | **Yes** | Telemetry-proxy forward base (bare `scheme://host:port`); an explicitly EMPTY value disables the proxy (503). Otherwise it must be `https://` (ADR-0041 §5) or GC refuses to start: the collector serves TLS only and GC verifies it against the internal CA bundle | Reference `https://otel-collector.dark-tower:4318` | |
 | `TELEMETRY_PROXY_MAX_BYTES` | **Yes** | Telemetry proxy payload cap, bytes; > 0. env-test 31 reads the deployed value | Reference `262144` | `262144` |
 | `TELEMETRY_PROXY_RATE_LIMIT_PER_MINUTE` | **Yes** | Per-user (per pod) telemetry limit; > 0. env-test 31 reads the deployed value | Reference `60` | `60` |
 | `OTEL_SAMPLE_RATE` | **Yes** | Head-sampling ratio [0.0, 1.0] (validated by `init_otel` when OTel is enabled) | Reference `1.0` | `1.0` |

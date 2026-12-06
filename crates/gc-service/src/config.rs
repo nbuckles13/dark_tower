@@ -1004,6 +1004,12 @@ impl Config {
         ] {
             common::tls::require_https(key, url).map_err(ConfigError::PlaintextInternalUrl)?;
         }
+        // Empty disables the browser-telemetry route; anything else is the
+        // collector, which is TLS only (ADR-0041 §5).
+        if !self.otel_collector_endpoint.is_empty() {
+            common::tls::require_https("OTEL_COLLECTOR_ENDPOINT", &self.otel_collector_endpoint)
+                .map_err(ConfigError::PlaintextInternalUrl)?;
+        }
         Ok(())
     }
 
@@ -1272,6 +1278,9 @@ impl Config {
             Some(common::observability::otel::OtelConfig {
                 endpoint: self.otel_endpoint.clone(),
                 sample_rate: self.otel_sample_rate,
+                // ADR-0041: the collector is verified against the internal CA.
+                ca_bundle_path: self.internal_ca_bundle_path.clone(),
+                ca_reload_interval: self.internal_tls_reload_interval,
             })
         } else {
             None
@@ -1300,7 +1309,19 @@ mod tests {
         let config = Config::from_vars(&vars).expect("config");
         config.require_tls_internal_urls().expect("https passes");
 
-        for key in ["AC_JWKS_URL", "AC_INTERNAL_URL"] {
+        // The collector endpoint: empty disables the route, https passes,
+        // plaintext is refused like any other internal URL.
+        vars.insert("OTEL_COLLECTOR_ENDPOINT".to_string(), String::new());
+        Config::from_vars(&vars)
+            .expect("config")
+            .require_tls_internal_urls()
+            .expect("an empty collector endpoint disables the route");
+        vars.insert(
+            "OTEL_COLLECTOR_ENDPOINT".to_string(),
+            "https://otel-collector.dark-tower:4318".to_string(),
+        );
+
+        for key in ["AC_JWKS_URL", "AC_INTERNAL_URL", "OTEL_COLLECTOR_ENDPOINT"] {
             let mut vars = vars.clone();
             vars.insert(
                 key.to_string(),
@@ -1397,7 +1418,7 @@ mod tests {
             ("GC_DRAIN_SECONDS".to_string(), "30".to_string()),
             (
                 "OTEL_COLLECTOR_ENDPOINT".to_string(),
-                "http://otel-collector.test:4318".to_string(),
+                "https://otel-collector.test:4318".to_string(),
             ),
             (
                 "TELEMETRY_PROXY_MAX_BYTES".to_string(),
@@ -1736,7 +1757,7 @@ mod tests {
         );
         assert_eq!(
             config.otel_collector_endpoint,
-            "http://otel-collector.test:4318"
+            "https://otel-collector.test:4318"
         );
         assert_eq!(config.telemetry_proxy_max_bytes, 262144);
         assert_eq!(config.telemetry_proxy_rate_limit_per_minute, 60);
@@ -1908,7 +1929,7 @@ mod tests {
         let mut vars = base_vars();
         vars.insert(
             "OTEL_COLLECTOR_ENDPOINT".to_string(),
-            "http://collector.internal:4318".to_string(),
+            "https://collector.internal:4318".to_string(),
         );
         vars.insert(
             "TELEMETRY_PROXY_MAX_BYTES".to_string(),
@@ -1922,7 +1943,7 @@ mod tests {
         let config = Config::from_vars(&vars).expect("Config should load successfully");
         assert_eq!(
             config.otel_collector_endpoint,
-            "http://collector.internal:4318"
+            "https://collector.internal:4318"
         );
         assert_eq!(config.telemetry_proxy_max_bytes, 524288);
         assert_eq!(config.telemetry_proxy_rate_limit_per_minute, 120);
@@ -2229,7 +2250,7 @@ mod tests {
     fn test_otel_enabled_true_false() {
         let enabled = Config::from_vars(&otel_vars(&[
             ("OTEL_ENABLED", "true"),
-            ("OTLP_ENDPOINT", "http://collector:4317"),
+            ("OTLP_ENDPOINT", "https://collector:4317"),
         ]))
         .expect("Config should load");
         assert!(enabled.otel_enabled);
@@ -2243,7 +2264,7 @@ mod tests {
     fn test_otel_enabled_case_insensitive() {
         let config = Config::from_vars(&otel_vars(&[
             ("OTEL_ENABLED", "TRUE"),
-            ("OTLP_ENDPOINT", "http://collector:4317"),
+            ("OTLP_ENDPOINT", "https://collector:4317"),
         ]))
         .expect("Config should load");
         assert!(config.otel_enabled);
@@ -2263,12 +2284,12 @@ mod tests {
     fn test_otel_endpoint_maps_from_otlp_endpoint() {
         let config = Config::from_vars(&otel_vars(&[(
             "OTLP_ENDPOINT",
-            "http://otel-collector.dark-tower:4317",
+            "https://otel-collector.dark-tower:4317",
         )]))
         .expect("Config should load");
         assert_eq!(
             config.otel_endpoint,
-            "http://otel-collector.dark-tower:4317"
+            "https://otel-collector.dark-tower:4317"
         );
     }
 
@@ -2332,12 +2353,12 @@ mod tests {
     fn test_otel_config_some_when_enabled() {
         let config = Config::from_vars(&otel_vars(&[
             ("OTEL_ENABLED", "true"),
-            ("OTLP_ENDPOINT", "http://collector:4317"),
+            ("OTLP_ENDPOINT", "https://collector:4317"),
             ("OTEL_SAMPLE_RATE", "0.5"),
         ]))
         .expect("Config should load");
         let otel = config.otel_config().expect("enabled → Some(OtelConfig)");
-        assert_eq!(otel.endpoint, "http://collector:4317");
+        assert_eq!(otel.endpoint, "https://collector:4317");
         assert_eq!(otel.sample_rate, 0.5);
     }
 
@@ -2345,9 +2366,9 @@ mod tests {
     fn test_otel_config_gating_precedence_endpoint_set_but_disabled() {
         // Regression guard: endpoint populated but OTEL_ENABLED unset →
         // otel_config() is None (NOT presence-gated).
-        let config = Config::from_vars(&otel_vars(&[("OTLP_ENDPOINT", "http://collector:4317")]))
+        let config = Config::from_vars(&otel_vars(&[("OTLP_ENDPOINT", "https://collector:4317")]))
             .expect("Config should load");
-        assert_eq!(config.otel_endpoint, "http://collector:4317");
+        assert_eq!(config.otel_endpoint, "https://collector:4317");
         assert!(!config.otel_enabled);
         assert!(
             config.otel_config().is_none(),
