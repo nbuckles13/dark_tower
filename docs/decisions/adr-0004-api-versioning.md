@@ -162,9 +162,30 @@ enum MeetingState {
 - 16-2047: Standard fields (2-byte encoding)
 - 19000-19999: Reserved by protobuf (never use)
 
+### JSON bodies
+
+**[Added 2026-12-05. The rule was decided on 2026-05-02 (browser-client-join story, R-53, Clarification Question 6, as amended by its task #51) and lived only there; this section is its home.]**
+
+**Every JSON request and response body on the Auth Controller and Global Controller HTTP APIs uses camelCase keys.** One rule, with no per-endpoint or per-field exception:
+
+- It covers public, admin and internal endpoints alike, requests and responses, including error bodies.
+- It covers the OAuth-shaped service-token endpoint: `grantType`, `clientId`, `clientSecret`, `clientAssertionType`, `clientAssertion`, `scope` in; `accessToken`, `tokenType`, `expiresIn`, `scope` out. There is no OAuth snake_case carve-out. (The endpoint already took JSON rather than RFC 6749's form encoding; no third-party OAuth client talks to it.)
+- Rust field identifiers stay snake_case; `#[serde(rename_all = "camelCase")]` produces the wire keys. No aliases: the old spelling of a renamed key is not accepted.
+- Each wire shape is pinned by a test that asserts its exact key set, so a reverted or forgotten rename fails a unit test, not a client.
+
+**Not covered**, because the names are someone else's:
+
+- Formats defined by a standard, served as that standard defines them: JWKS (`kty`, `kid`, …), JWT claims (`sub`, `exp`, `service_type`, …), OpenTelemetry payloads.
+- Values, as opposed to keys: enum values, scope strings, error codes (`INVALID_REQUEST`), metric and label names.
+- Protocol Buffers messages (gRPC, WebTransport signaling), which follow the protobuf style guide.
+
+**Why camelCase**: the browser SDK consumes these bodies directly with no translation layer, and serde derives the mapping, so there is no hand-written shim to maintain on either side.
+
+**Status (2026-12-06)**: every AC JSON body follows the rule — the user-facing endpoints, the service-token request and response, the admin API, the internal meeting-token and guest-token endpoints (whose request and response types GC shares through `common::meeting_token`), the key-rotation response and the error body (`requiredScope`, `providedScopes`, `retryAfterSeconds`). GC's bodies have followed it since R-53. What AC writes to its audit log (`auth_events.metadata`) is stored data, not an API body, and keeps its snake_case keys.
+
 ### Error Responses
 
-**Version mismatch errors**:
+**Version mismatch errors** (the snake_case keys in the two examples below predate the "JSON bodies" rule above; an implementation uses camelCase):
 ```json
 {
   "error": {

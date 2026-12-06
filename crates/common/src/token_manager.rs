@@ -792,9 +792,9 @@ async fn acquire_token(
                         TokenError::Configuration(format!("service account token read: {e}"))
                     })??;
             serde_json::json!({
-                "grant_type": "client_credentials",
-                "client_assertion_type": CLIENT_ASSERTION_TYPE_JWT_BEARER,
-                "client_assertion": assertion.expose_secret(),
+                "grantType": "client_credentials",
+                "clientAssertionType": CLIENT_ASSERTION_TYPE_JWT_BEARER,
+                "clientAssertion": assertion.expose_secret(),
             })
         }
         #[cfg(any(test, feature = "test-utils"))]
@@ -802,9 +802,9 @@ async fn acquire_token(
             client_id,
             client_secret,
         } => serde_json::json!({
-            "grant_type": "client_credentials",
-            "client_id": client_id,
-            "client_secret": client_secret.expose_secret(),
+            "grantType": "client_credentials",
+            "clientId": client_id,
+            "clientSecret": client_secret.expose_secret(),
         }),
     };
     if let (Some(scope), Some(body)) = (&config.scope, json_body.as_object_mut()) {
@@ -1043,11 +1043,9 @@ mod tests {
         // TokenManager now sends JSON instead of form-urlencoded
         Mock::given(method("POST"))
             .and(path("/api/v1/auth/service/token"))
-            .and(body_string_contains(
-                "\"grant_type\":\"client_credentials\"",
-            ))
-            .and(body_string_contains("\"client_id\":\"test-client\""))
-            .and(body_string_contains("\"client_secret\":\"test-secret\""))
+            .and(body_string_contains("\"grantType\":\"client_credentials\""))
+            .and(body_string_contains("\"clientId\":\"test-client\""))
+            .and(body_string_contains("\"clientSecret\":\"test-secret\""))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "accessToken": "acquired-token",
                 "tokenType": "Bearer",
@@ -1471,13 +1469,13 @@ mod tests {
             .collect();
         assert_eq!(bodies.len(), 2, "the unreadable file sent nothing");
         for (body, token) in bodies.iter().zip(["first.sa.token", "rotated.sa.token"]) {
-            assert_eq!(body["client_assertion"], token);
+            assert_eq!(body["clientAssertion"], token);
             assert_eq!(
-                body["client_assertion_type"],
+                body["clientAssertionType"],
                 CLIENT_ASSERTION_TYPE_JWT_BEARER
             );
             assert_eq!(body["scope"], crate::jwt::SCOPE_CALL_GC);
-            assert!(body.get("client_id").is_none() && body.get("client_secret").is_none());
+            assert!(body.get("clientId").is_none() && body.get("clientSecret").is_none());
         }
     }
 

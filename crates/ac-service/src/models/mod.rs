@@ -20,6 +20,7 @@ pub use common::meeting_token::{MeetingRole, ParticipantType};
 
 /// Response for internal token endpoints.
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InternalTokenResponse {
     /// The issued JWT token
     pub token: String,
@@ -108,6 +109,7 @@ pub struct TokenResponse {
 /// - Uses custom serialization to expose the secret in API responses
 ///   (this is the ONLY time the client_secret should be visible to the user)
 #[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RegisterServiceResponse {
     pub client_id: String,
     #[serde(deserialize_with = "deserialize_secret_string")]
@@ -138,9 +140,9 @@ impl Serialize for RegisterServiceResponse {
     {
         use serde::ser::SerializeStruct;
         let mut state = serializer.serialize_struct("RegisterServiceResponse", 4)?;
-        state.serialize_field("client_id", &self.client_id)?;
-        state.serialize_field("client_secret", self.client_secret.expose_secret())?;
-        state.serialize_field("service_type", &self.service_type)?;
+        state.serialize_field("clientId", &self.client_id)?;
+        state.serialize_field("clientSecret", self.client_secret.expose_secret())?;
+        state.serialize_field("serviceType", &self.service_type)?;
         state.serialize_field("scopes", &self.scopes)?;
         state.end()
     }
@@ -474,7 +476,7 @@ mod tests {
 
         let json = serde_json::to_string(&response).expect("Should serialize");
         assert!(json.contains("\"token\":"));
-        assert!(json.contains("\"expires_in\":900"));
+        assert!(json.contains("\"expiresIn\":900"));
     }
 
     /// WIRE-SHAPE LOCK — service-token `TokenResponse` (serialize side).
@@ -534,14 +536,14 @@ mod tests {
     #[test]
     fn test_meeting_token_request_full() {
         let json = r#"{
-            "subject_user_id": "550e8400-e29b-41d4-a716-446655440001",
-            "meeting_id": "550e8400-e29b-41d4-a716-446655440002",
-            "meeting_org_id": "550e8400-e29b-41d4-a716-446655440003",
-            "home_org_id": "550e8400-e29b-41d4-a716-446655440004",
-            "participant_type": "external",
+            "subjectUserId": "550e8400-e29b-41d4-a716-446655440001",
+            "meetingId": "550e8400-e29b-41d4-a716-446655440002",
+            "meetingOrgId": "550e8400-e29b-41d4-a716-446655440003",
+            "homeOrgId": "550e8400-e29b-41d4-a716-446655440004",
+            "participantType": "external",
             "role": "host",
             "capabilities": ["video", "audio", "screen_share"],
-            "ttl_seconds": 600
+            "ttlSeconds": 600
         }"#;
 
         let req: MeetingTokenRequest = serde_json::from_str(json).expect("Should deserialize");
@@ -554,12 +556,12 @@ mod tests {
     #[test]
     fn test_guest_token_request_full() {
         let json = r#"{
-            "guest_id": "550e8400-e29b-41d4-a716-446655440001",
-            "display_name": "Test Guest",
-            "meeting_id": "550e8400-e29b-41d4-a716-446655440002",
-            "meeting_org_id": "550e8400-e29b-41d4-a716-446655440003",
-            "waiting_room": false,
-            "ttl_seconds": 300
+            "guestId": "550e8400-e29b-41d4-a716-446655440001",
+            "displayName": "Test Guest",
+            "meetingId": "550e8400-e29b-41d4-a716-446655440002",
+            "meetingOrgId": "550e8400-e29b-41d4-a716-446655440003",
+            "waitingRoom": false,
+            "ttlSeconds": 300
         }"#;
 
         let req: GuestTokenRequest = serde_json::from_str(json).expect("Should deserialize");

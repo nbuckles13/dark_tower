@@ -129,9 +129,9 @@ async fn assert_with(
     request(
         f,
         json!({
-            "grant_type": "client_credentials",
-            "client_assertion_type": ASSERTION_TYPE,
-            "client_assertion": token,
+            "grantType": "client_credentials",
+            "clientAssertionType": ASSERTION_TYPE,
+            "clientAssertion": token,
             "scope": scope,
         }),
     )
@@ -365,14 +365,14 @@ async fn an_assertion_never_mixes_with_a_secret(pool: PgPool) -> Result<(), anyh
     let token = sa_token(MC_SUBJECT, "pod-a");
     f.cluster.vouch(&token, MC_SUBJECT);
     for body in [
-        json!({"grant_type": "client_credentials", "client_assertion_type": ASSERTION_TYPE,
-               "client_assertion": token, "client_id": "meeting-controller"}),
-        json!({"grant_type": "client_credentials", "client_assertion_type": ASSERTION_TYPE,
-               "client_assertion": token, "client_secret": "x"}),
-        json!({"grant_type": "client_credentials", "client_assertion_type": "urn:other",
-               "client_assertion": token}),
-        json!({"grant_type": "client_credentials", "client_assertion": token}),
-        json!({"grant_type": "client_credentials", "client_assertion_type": ASSERTION_TYPE}),
+        json!({"grantType": "client_credentials", "clientAssertionType": ASSERTION_TYPE,
+               "clientAssertion": token, "clientId": "meeting-controller"}),
+        json!({"grantType": "client_credentials", "clientAssertionType": ASSERTION_TYPE,
+               "clientAssertion": token, "clientSecret": "x"}),
+        json!({"grantType": "client_credentials", "clientAssertionType": "urn:other",
+               "clientAssertion": token}),
+        json!({"grantType": "client_credentials", "clientAssertion": token}),
+        json!({"grantType": "client_credentials", "clientAssertionType": ASSERTION_TYPE}),
     ] {
         let resp = request(&f, body.clone()).await?;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{body}");
@@ -388,8 +388,8 @@ async fn an_assertion_never_mixes_with_a_secret(pool: PgPool) -> Result<(), anyh
                 "authorization",
                 format!("{scheme} bWVldGluZy1jb250cm9sbGVyOng="),
             )
-            .json(&json!({"grant_type": "client_credentials",
-                "client_assertion_type": ASSERTION_TYPE, "client_assertion": token}))
+            .json(&json!({"grantType": "client_credentials",
+                "clientAssertionType": ASSERTION_TYPE, "clientAssertion": token}))
             .send()
             .await?;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{scheme}");
@@ -409,8 +409,8 @@ async fn a_secret_cannot_reach_or_lock_a_service_account_client(
     let guess = |client_id: &'static str| {
         request(
             &f,
-            json!({"grant_type": "client_credentials", "client_id": client_id,
-                   "client_secret": "guess", "scope": "service.write.mh"}),
+            json!({"grantType": "client_credentials", "clientId": client_id,
+                   "clientSecret": "guess", "scope": "service.write.mh"}),
         )
     };
     let unknown: Value = guess("no-such-client").await?.json().await?;

@@ -988,7 +988,7 @@ ac $AC/ready
 # helper at the top of this runbook). One recipient per token (ADR-0041): GC holds one for MCs and one for AC — repeat with scope internal:meeting-token.
 SA_TOKEN=$(kubectl create token gc-service -n dark-tower --audience ac-service)
 ac -i -X POST $AC/api/v1/auth/service/token -H 'Content-Type: application/json' \
-  -d "{\"grant_type\":\"client_credentials\",\"client_assertion_type\":\"urn:ietf:params:oauth:client-assertion-type:jwt-bearer\",\"client_assertion\":\"$SA_TOKEN\",\"scope\":\"service.write.mc\"}"
+  -d "{\"grantType\":\"client_credentials\",\"clientAssertionType\":\"urn:ietf:params:oauth:client-assertion-type:jwt-bearer\",\"clientAssertion\":\"$SA_TOKEN\",\"scope\":\"service.write.mc\"}"
 # 200: the path works end to end. 401: see ac-service-incident-response.md
 # "Service account authentication". 503: AC cannot reach the cluster's TokenReview API.
 

@@ -173,7 +173,7 @@ ac_issue_token() {
         return 1
     fi
     ac_call 200 POST "${base}" /api/v1/auth/service/token "" \
-        "{\"grant_type\":\"client_credentials\",\"client_id\":${id_json},\"client_secret\":${secret_json}}" || return 1
+        "{\"grantType\":\"client_credentials\",\"clientId\":${id_json},\"clientSecret\":${secret_json}}" || return 1
     AC_ACCESS_TOKEN="$(printf '%s' "${AC_HTTP_BODY}" | jq -r '.accessToken | strings' 2>/dev/null)" || AC_ACCESS_TOKEN=""
     AC_HTTP_BODY=""
     if ! __ac_token_shape_ok "${AC_ACCESS_TOKEN}"; then
@@ -214,9 +214,9 @@ ac_create_ephemeral_client() {
     local base="$1" token="$2" type_json triple rest narrowed ephemeral id_only
     AC_CLIENT_UUID="" AC_CLIENT_ID="" AC_CLIENT_SECRET=""
     type_json="$(__ac_json_string "$3")" || { AC_FAULT="POST /api/v1/admin/clients: bad service type; not sent"; return 1; }
-    ac_call 200 POST "${base}" /api/v1/admin/clients "${token}" "{\"service_type\":${type_json},\"ephemeral\":true}" || return 1
+    ac_call 200 POST "${base}" /api/v1/admin/clients "${token}" "{\"serviceType\":${type_json},\"ephemeral\":true}" || return 1
     # Three lines out of jq (id, client_id, client_secret), or a jq failure.
-    triple="$(printf '%s' "${AC_HTTP_BODY}" | jq -r '[.id, .client_id, .client_secret]
+    triple="$(printf '%s' "${AC_HTTP_BODY}" | jq -r '[.id, .clientId, .clientSecret]
         | if all(.[]; type == "string" and length > 0 and (test("[\\r\\n]") | not)) then .[] else error("incomplete") end' 2>/dev/null)" || triple=""
     ephemeral="$(printf '%s' "${AC_HTTP_BODY}" | jq -r 'if .ephemeral == true then "yes" else "no" end' 2>/dev/null)" || ephemeral="no"
     # The id on its own, so a 200 whose OTHER fields are unusable can still be revoked.
@@ -228,7 +228,7 @@ ac_create_ephemeral_client() {
     AC_CLIENT_SECRET="${rest#*$'\n'}"
     if [[ "${triple}" != *$'\n'*$'\n'* || "${AC_CLIENT_SECRET}" == *$'\n'* ]] || ! __ac_uuid_ok "${AC_CLIENT_UUID}"; then
         AC_CLIENT_UUID="" AC_CLIENT_ID="" AC_CLIENT_SECRET=""
-        AC_FAULT="POST /api/v1/admin/clients: HTTP 200 from ${base} without id, client_id and client_secret"
+        AC_FAULT="POST /api/v1/admin/clients: HTTP 200 from ${base} without id, clientId and clientSecret"
         # No usable id: nothing can be revoked. With one, AC DID create a client
         # (active, default scopes): fall through to the revoke below.
         __ac_uuid_ok "${id_only}" || return 1

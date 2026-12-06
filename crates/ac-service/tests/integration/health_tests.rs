@@ -81,7 +81,7 @@ async fn test_ready_endpoint_returns_ok_when_healthy(pool: PgPool) -> Result<(),
         "Database should be 'healthy'"
     );
     assert_eq!(
-        body["signing_key"].as_str(),
+        body["signingKey"].as_str(),
         Some("available"),
         "Signing key should be 'available'"
     );
@@ -127,7 +127,7 @@ async fn test_ready_returns_503_when_no_signing_key(pool: PgPool) -> Result<(), 
         "Database should still be 'healthy'"
     );
     assert_eq!(
-        body["signing_key"].as_str(),
+        body["signingKey"].as_str(),
         Some("unavailable"),
         "Signing key should be 'unavailable'"
     );
@@ -201,7 +201,7 @@ async fn test_ready_returns_structured_json(pool: PgPool) -> Result<(), anyhow::
     assert!(body["status"].is_string(), "status must be a string");
     assert!(body["database"].is_string(), "database must be a string");
     assert!(
-        body["signing_key"].is_string(),
+        body["signingKey"].is_string(),
         "signing_key must be a string"
     );
 

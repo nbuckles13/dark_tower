@@ -142,11 +142,11 @@ async fn test_rotate_keys_with_valid_scope_succeeds(pool: PgPool) -> Result<(), 
         "Response should indicate successful rotation"
     );
     assert!(
-        body["new_key_id"].is_string(),
+        body["newKeyId"].is_string(),
         "Response should include new_key_id"
     );
     assert!(
-        body["old_key_id"].is_string(),
+        body["oldKeyId"].is_string(),
         "Response should include old_key_id"
     );
 
@@ -445,11 +445,11 @@ async fn test_force_rotate_after_1_hour_succeeds(pool: PgPool) -> Result<(), any
         "Response should indicate successful rotation"
     );
     assert!(
-        body["new_key_id"].is_string(),
+        body["newKeyId"].is_string(),
         "Response should include new_key_id"
     );
     assert!(
-        body["old_key_id"].is_string(),
+        body["oldKeyId"].is_string(),
         "Response should include old_key_id"
     );
 

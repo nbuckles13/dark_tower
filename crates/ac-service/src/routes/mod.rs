@@ -181,6 +181,7 @@ async fn health_check() -> &'static str {
 
 /// Readiness response structure
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ReadinessResponse {
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -287,6 +288,7 @@ mod tests {
 
     /// Test-only version of ReadinessResponse with owned strings for deserialization
     #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct ReadinessResponseOwned {
         status: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -501,7 +503,7 @@ mod tests {
         let json = serde_json::to_string(&healthy).unwrap();
         assert!(json.contains("\"status\":\"ready\""));
         assert!(json.contains("\"database\":\"healthy\""));
-        assert!(json.contains("\"signing_key\":\"available\""));
+        assert!(json.contains("\"signingKey\":\"available\""));
         // Error field should be omitted (skip_serializing_if)
         assert!(!json.contains("\"error\""));
 
@@ -517,7 +519,7 @@ mod tests {
         assert!(json.contains("\"status\":\"not_ready\""));
         assert!(json.contains("\"database\":\"unhealthy\""));
         // signing_key is None, should be omitted
-        assert!(!json.contains("\"signing_key\""));
+        assert!(!json.contains("\"signingKey\""));
         assert!(json.contains("\"error\":\"Service dependencies unavailable\""));
     }
 

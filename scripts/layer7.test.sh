@@ -253,7 +253,7 @@ answer() { printf '%s\n%s' "\$2" "\$1"; exit 0; }
 case "\$method \$path" in
   "POST /api/v1/auth/service/token")
     [[ "\${FAKE_AC_TOKEN_CODE:-200}" == 200 ]] || answer "\${FAKE_AC_TOKEN_CODE}" '{"error":"x"}'
-    [[ "\$body" == '{"grant_type":"client_credentials","client_id":"${FIXTURE_ADMIN_ID}","client_secret":"${FIXTURE_ADMIN_SECRET}"}' ]] || answer 401 '{"error":"invalid_client"}'
+    [[ "\$body" == '{"grantType":"client_credentials","clientId":"${FIXTURE_ADMIN_ID}","clientSecret":"${FIXTURE_ADMIN_SECRET}"}' ]] || answer 401 '{"error":"invalid_client"}'
     answer 200 '{"accessToken":"${FIXTURE_ADMIN_TOKEN}","tokenType":"Bearer","expiresIn":900}' ;;
   "POST /api/v1/admin/clients/revoke-ephemeral")
     [[ "\$cfg" == 'header = "Authorization: Bearer ${FIXTURE_ADMIN_TOKEN}"' ]] || answer 401 '{"error":"unauthorized"}'
@@ -1566,7 +1566,7 @@ assert_marker "ephemeral-zero-browser-suite-ran" "$MARKERS" 'ran.browser-suite'
 assert_marker "ephemeral-zero-after-org-probe" "$MARKERS" 'ran.org-probe'
 # Secret discipline: the admin secret reached AC on STDIN (positive control) and neither it nor
 # the issued token is in any argv, stdout, stderr or DEVLOOP_TMP file.
-assert_status "ephemeral-secret-sent-on-stdin" "\"client_secret\":\"${FIXTURE_ADMIN_SECRET}\"" "$(cat "$AC_BODIES" 2>/dev/null)"
+assert_status "ephemeral-secret-sent-on-stdin" "\"clientSecret\":\"${FIXTURE_ADMIN_SECRET}\"" "$(cat "$AC_BODIES" 2>/dev/null)"
 assert_absent "ephemeral-secret-not-in-argv" "$FIXTURE_ADMIN_SECRET" "$(cat "$AC_ARGV" 2>/dev/null)"
 assert_absent "ephemeral-token-not-in-argv" "$FIXTURE_ADMIN_TOKEN" "$(cat "$AC_ARGV" 2>/dev/null)"
 assert_absent "ephemeral-token-never-echoed" "$FIXTURE_ADMIN_TOKEN" "$(cat "$OUT" "$ERR")"

@@ -23,6 +23,7 @@ use uuid::Uuid;
 use super::auth_handler::AppState;
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RegisterServiceRequest {
     pub service_type: String,
     pub region: Option<String>,
@@ -90,6 +91,7 @@ pub async fn handle_register_service(
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RotateKeysResponse {
     pub rotated: bool,
     pub new_key_id: String,
@@ -401,6 +403,7 @@ pub async fn handle_rotate_keys(
 
 /// Client list item response (excludes client_secret_hash)
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ClientListItem {
     pub id: Uuid,
     pub client_id: String,
@@ -413,6 +416,7 @@ pub struct ClientListItem {
 
 /// Client detail response (excludes client_secret_hash)
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ClientDetailResponse {
     pub id: Uuid,
     pub client_id: String,
@@ -427,6 +431,7 @@ pub struct ClientDetailResponse {
 
 /// Create client request
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateClientRequest {
     pub service_type: String,
     pub region: Option<String>,
@@ -485,9 +490,9 @@ impl Serialize for CreateClientResponse {
         use serde::ser::SerializeStruct;
         let mut state = serializer.serialize_struct("CreateClientResponse", 6)?;
         state.serialize_field("id", &self.id)?;
-        state.serialize_field("client_id", &self.client_id)?;
-        state.serialize_field("client_secret", self.client_secret.expose_secret())?;
-        state.serialize_field("service_type", &self.service_type)?;
+        state.serialize_field("clientId", &self.client_id)?;
+        state.serialize_field("clientSecret", self.client_secret.expose_secret())?;
+        state.serialize_field("serviceType", &self.service_type)?;
         state.serialize_field("scopes", &self.scopes)?;
         state.serialize_field("ephemeral", &self.ephemeral)?;
         state.end()
@@ -531,8 +536,8 @@ impl Serialize for RotateSecretResponse {
     {
         use serde::ser::SerializeStruct;
         let mut state = serializer.serialize_struct("RotateSecretResponse", 2)?;
-        state.serialize_field("client_id", &self.client_id)?;
-        state.serialize_field("client_secret", self.client_secret.expose_secret())?;
+        state.serialize_field("clientId", &self.client_id)?;
+        state.serialize_field("clientSecret", self.client_secret.expose_secret())?;
         state.end()
     }
 }
@@ -1024,7 +1029,7 @@ mod tests {
 
     #[test]
     fn test_register_service_request_deserialization() {
-        let json = r#"{"service_type": "global-controller", "region": "us-west-2"}"#;
+        let json = r#"{"serviceType": "global-controller", "region": "us-west-2"}"#;
         let req: RegisterServiceRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.service_type, "global-controller");
         assert_eq!(req.region, Some("us-west-2".to_string()));
@@ -1032,7 +1037,7 @@ mod tests {
 
     #[test]
     fn test_register_service_request_without_region() {
-        let json = r#"{"service_type": "meeting-controller"}"#;
+        let json = r#"{"serviceType": "meeting-controller"}"#;
         let req: RegisterServiceRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.service_type, "meeting-controller");
         assert_eq!(req.region, None);
@@ -1043,7 +1048,7 @@ mod tests {
         let valid_types = ["global-controller", "meeting-controller", "media-handler"];
 
         for service_type in valid_types {
-            let json = format!(r#"{{"service_type": "{}"}}"#, service_type);
+            let json = format!(r#"{{"serviceType": "{}"}}"#, service_type);
             let req: RegisterServiceRequest = serde_json::from_str(&json).unwrap();
             assert_eq!(req.service_type, service_type);
         }
@@ -1052,7 +1057,7 @@ mod tests {
     #[test]
     fn test_invalid_service_type_format() {
         // Note: This tests deserialization, not handler validation
-        let json = r#"{"service_type": "invalid-service"}"#;
+        let json = r#"{"serviceType": "invalid-service"}"#;
         let req: RegisterServiceRequest = serde_json::from_str(json).unwrap();
         // Deserialization succeeds (it's just a string)
         assert_eq!(req.service_type, "invalid-service");

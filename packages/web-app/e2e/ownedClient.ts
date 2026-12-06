@@ -10,7 +10,7 @@
 // The same three AC requests as the Rust helper, in the same order:
 //   1. a token for AC's bootstrap admin credential
 //      (`POST /api/v1/auth/service/token`, client_credentials, no scope);
-//   2. the create (`POST /api/v1/admin/clients {service_type, ephemeral: true}`):
+//   2. the create (`POST /api/v1/admin/clients {serviceType, ephemeral: true}`):
 //      AC creates the client with its type's DEFAULT scopes and shows the secret
 //      once. ALWAYS ephemeral — AC's marker for a client made for a bounded job —
 //      and AC must answer that it stored the flag;
@@ -112,9 +112,9 @@ async function clientCredentialsToken(
   clientSecret: string,
 ): Promise<{ ok: true; token: string } | { ok: false; status: number; body: string }> {
   const response = await postJson(deps, 'POST', '/api/v1/auth/service/token', {
-    grant_type: 'client_credentials',
-    client_id: clientId,
-    client_secret: clientSecret,
+    grantType: 'client_credentials',
+    clientId,
+    clientSecret,
   });
   if (!response.ok) {
     const body = await response.text().catch(() => '');
@@ -177,7 +177,7 @@ export async function createOwnedClient(
     deps,
     'POST',
     '/api/v1/admin/clients',
-    { service_type: serviceType, ephemeral: true },
+    { serviceType, ephemeral: true },
     adminToken.token,
   );
   if (!createdResponse.ok) {
@@ -204,9 +204,9 @@ export async function createOwnedClient(
   // never left active.
   let registered: string[];
   try {
-    clientId = stringField(created, 'client_id', what);
-    clientSecret = stringField(created, 'client_secret', what);
-    createdType = stringField(created, 'service_type', what);
+    clientId = stringField(created, 'clientId', what);
+    clientSecret = stringField(created, 'clientSecret', what);
+    createdType = stringField(created, 'serviceType', what);
     if ((created as { ephemeral?: unknown }).ephemeral !== true) {
       throw new Error(
         `AC should mark the ${serviceType} client ephemeral (the create asked for ` +
