@@ -290,32 +290,29 @@ from the config silently.
 
 > **The deployed-cadence gap D1 documented here is CLOSED on the deployed path** (story 2 task 10):
 > the authoritative config now sets a per-job `scrape_interval` on the four service jobs. The drift
-> numbers that used to appear below are gone with it — cite the keys. What remains of D1 is the
-> MECHANISM (two configs, no sync guard), below.
+> numbers that used to appear below are gone with it — cite the keys. The rest of D1 (a second,
+> local-compose config with no sync guard) closed when that config was deleted with the compose
+> stack (ADR-0041).
 
 ### Which config is authoritative
 
-There are **two live Prometheus configurations**, and they do not agree:
-
-| File | Applies to | Authority |
-|---|---|---|
-| `infra/kubernetes/observability/prometheus.yml` (turned into the `prometheus-config` ConfigMap by `configMapGenerator`; `prometheus-config.yaml` beside it is the Deployment/RBAC only) | The **deployed** Kind cluster (via `infra/kind/scripts/setup.sh` → `infra/kubernetes/overlays/kind/observability/`, a labels-only passthrough; Layer 7 re-applies it when the diff touches it) | **AUTHORITATIVE** — this is what runs, and what any triage actually gets |
-| `infra/docker/prometheus/prometheus.yml` | The local compose stack (`docker-compose.yml`) only | Local-only. Not deployed. |
-
-Naming which one wins is load-bearing: "cite the config key" is meaningless while two keys per
-cadence disagree.
+There is **one Prometheus configuration**:
+`infra/kubernetes/observability/prometheus.yml`, turned into the `prometheus-config` ConfigMap
+by `configMapGenerator` (`prometheus-config.yaml` beside it is the Deployment/RBAC only) and
+applied through `infra/kubernetes/overlays/kind/observability/`. "Cite the config key" means a
+key in that file.
 
 ### Media-path cadences
 
-| Signal | Config key (authoritative file) | Deployed value | Compose file |
-|---|---|---|---|
-| MH scrape | `scrape_configs[job_name=mh-service].scrape_interval` | **Read the key** (per-job) | Same intent; its own per-job key |
-| MC scrape | `scrape_configs[job_name=mc-service].scrape_interval` | **Read the key** (per-job) — the SAME as MH, not the coarser value the compose file carries. No test waits on a moving MC series any more (the `mh_notifications` group is gone); MC keeps MH's value because the four service jobs are one cadence to their consumers — see the SERVICE-JOB CADENCE comment in the deployed config | **Deliberately diverges** (coarser); reciprocal `ANCHOR (DRY):` notes in both files |
-| GC scrape | `scrape_configs[job_name=gc-service].scrape_interval` | **Read the key** (per-job) | **Deliberately diverges** (coarser), same note |
-| AC scrape | `scrape_configs[job_name=ac-service].scrape_interval` | **Read the key** (per-job) | Not scraped by compose |
-| Infra jobs (`prometheus`, `kube-state-metrics`, `node-exporter`, `kubelet`) | `global.scrape_interval` (no per-job key) | Read the key | — |
-| Client SDK OTel export | `DEFAULT_METRIC_EXPORT_INTERVAL_MS` (`packages/sdk-core/src/config/clientConfig.ts`), overridable per session via `TelemetryConfig.metricExportIntervalMs`; read by `PeriodicExportingMetricReader` in `packages/sdk-core/src/telemetry/telemetryConfig.ts` — **read the key, not this cell**; the collector's scrape is the `otel-collector` job's own per-job `scrape_interval`, matched to it | As configured (was the OTel JS default of 60 s before the SDK media pipeline landed) | As configured. **Note the blast radius: the SDK has ONE `MeterProvider` (ADR-0028 R-19/R-24), so this cadence applies to EVERY `dt_client_*` metric, not only the media path.** Do not scope it by adding a second provider. |
-| MH latency histogram sample ratio | `MH_MEDIA_LATENCY_SAMPLE_RATIO` (`infra/services/mh-service/config.env`; REQUIRED, no code default) | Published as `mh_media_latency_sample_ratio`, read from the same field the sampler draws against — **read the gauge, not this table**: a number written here would be the parallel constant the rule below forbids | As deployed |
+| Signal | Config key (authoritative file) | Deployed value |
+|---|---|---|
+| MH scrape | `scrape_configs[job_name=mh-service].scrape_interval` | **Read the key** (per-job) |
+| MC scrape | `scrape_configs[job_name=mc-service].scrape_interval` | **Read the key** (per-job) — the SAME as MH. No test waits on a moving MC series any more (the `mh_notifications` group is gone); MC keeps MH's value because the four service jobs are one cadence to their consumers — see the SERVICE-JOB CADENCE comment in the deployed config |
+| GC scrape | `scrape_configs[job_name=gc-service].scrape_interval` | **Read the key** (per-job) |
+| AC scrape | `scrape_configs[job_name=ac-service].scrape_interval` | **Read the key** (per-job) |
+| Infra jobs (`prometheus`, `kube-state-metrics`, `node-exporter`, `kubelet`) | `global.scrape_interval` (no per-job key) | Read the key |
+| Client SDK OTel export | `DEFAULT_METRIC_EXPORT_INTERVAL_MS` (`packages/sdk-core/src/config/clientConfig.ts`), overridable per session via `TelemetryConfig.metricExportIntervalMs`; read by `PeriodicExportingMetricReader` in `packages/sdk-core/src/telemetry/telemetryConfig.ts` — **read the key, not this cell**; the collector's scrape is the `otel-collector` job's own per-job `scrape_interval`, matched to it | As configured (was the OTel JS default of 60 s before the SDK media pipeline landed) |
+| MH latency histogram sample ratio | `MH_MEDIA_LATENCY_SAMPLE_RATIO` (`infra/services/mh-service/config.env`; REQUIRED, no code default) | Published as `mh_media_latency_sample_ratio`, read from the same field the sampler draws against — **read the gauge, not this table**: a number written here would be the parallel constant the rule below forbids |
 
 **Why the service jobs are per-job, not the global.** Moving `global.scrape_interval` would also
 change the infra jobs' cadence AND silently halve their effective `scrape_timeout` (a job with no

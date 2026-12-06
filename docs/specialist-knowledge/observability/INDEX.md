@@ -46,7 +46,7 @@
 - Per-service alert-rule authorship (owning specialist; supersedes ADR-0011 §Documentation Ownership row) -> ADR-0031 §Ownership split
 
 ## Observability Infrastructure
-- Prometheus server config, extracted to one file both Docker and K8s load -> `infra/kubernetes/observability/prometheus.yml`, `infra/docker/prometheus/prometheus.yml`, `infra/docker/prometheus/kustomization.yaml`, `infra/kubernetes/observability/prometheus-config.yaml`, `loki-config.yaml`, `kustomization.yaml`
+- Prometheus server config (one file; the compose copy is deleted) -> `infra/kubernetes/observability/prometheus.yml`, `infra/docker/prometheus/kustomization.yaml`, `infra/kubernetes/observability/prometheus-config.yaml`, `loki-config.yaml`, `kustomization.yaml`
 - MC/MH probes + scrape config (per-instance workloads) -> `infra/services/mc-service/mc-0-deployment.yaml`, `mc-1-deployment.yaml`, the ONE MH template `infra/services/mh-service/deployment.yaml` (instances `mh-s<k>` by `infra/kind/scripts/mh.sh`; Kind-only `shareProcessNamespace` patch `infra/kubernetes/overlays/kind/services/mh-service/share-process-namespace-patch.yaml`)
 - Kind NodePorts + cluster lifecycle -> `infra/kind/kind-config.yaml`, `infra/kind/kind-config.yaml.tmpl`, `infra/kind/scripts/setup.sh`, `teardown.sh`
 - Devloop helper (port map, status, audit log) -> `crates/devloop-helper/src/commands.rs:write_port_map_shell()`, `cmd_status()`, `parse_pod_health()`, `crates/devloop-helper/src/logging.rs:AuditLog`, `infra/devloop/dev-cluster`, `infra/devloop/devloop.sh`

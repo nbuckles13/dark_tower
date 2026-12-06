@@ -9,11 +9,10 @@ Alerts are organized by:
 - **Service**: Per-service alert groups (AC, GC, MC, MH)
 - **Component**: Infrastructure, application logic, database, etc.
 
-All alert rules are stored in `infra/docker/prometheus/rules/` and loaded by both Prometheus
-deployments — the docker-compose one (`infra/docker/prometheus/prometheus.yml`) and the in-cluster
-one (`infra/kubernetes/observability/prometheus.yml`, mounted via `configMapGenerator`;
-`prometheus-config.yaml` alongside it holds only the RBAC, Deployment and Service) — via a
-`rule_files` glob of `rules/[a-z]*-alerts.yaml`, byte-identical in both. The character class excludes `_template-service-alerts.yaml`, whose
+All alert rules are stored in `infra/docker/prometheus/rules/` and loaded by the cluster's
+Prometheus (`infra/kubernetes/observability/prometheus.yml`, mounted via `configMapGenerator`;
+`prometheus-config.yaml` alongside it holds only the RBAC, Deployment and Service) via a
+`rule_files` glob of `rules/[a-z]*-alerts.yaml`. The character class excludes `_template-service-alerts.yaml`, whose
 placeholder PromQL would fail rule-file parsing at startup; the operative property is **"does not
 begin with a lowercase letter"**, not "begins with `_`".
 

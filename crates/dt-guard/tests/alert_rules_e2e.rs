@@ -25,13 +25,12 @@ use std::path::Path;
 const ALERT_REL: &str = "infra/docker/prometheus/rules/mc-alerts.yaml";
 const RUNBOOK_OK: &str = "docs/runbooks/my.md";
 
-/// A valid Prometheus rule-loading apparatus: both configs point a
+/// A valid Prometheus rule-loading apparatus: the config points a
 /// `rules/*-alerts.yaml` glob at the mounted dir, and the kustomization
 /// `configMapGenerator` declares `mc-alerts.yaml`. Silences `rule_file_loading`.
 fn write_loading_apparatus(root: &Path) {
     let prom = "global:\n  scrape_interval: 15s\nrule_files:\n  - \"rules/*-alerts.yaml\"\nscrape_configs: []\n";
     common::write(root, "infra/kubernetes/observability/prometheus.yml", prom);
-    common::write(root, "infra/docker/prometheus/prometheus.yml", prom);
     common::write(
         root,
         "infra/docker/prometheus/kustomization.yaml",

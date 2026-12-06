@@ -131,10 +131,8 @@ spec:
             - name: config
               mountPath: /etc/prometheus
             # Mounted at the path `rule_files: "rules/[a-z]*-alerts.yaml"`
-            # resolves to. Prometheus resolves a relative `rule_files` glob
-            # against the CONFIG FILE's directory, so `/etc/prometheus/rules`
-            # here and `/etc/prometheus/rules` in docker-compose keep ONE glob
-            # string valid in both deployments -- nothing to drift.
+            # resolves to: Prometheus resolves a relative `rule_files` glob
+            # against the CONFIG FILE's directory.
             - name: rules
               mountPath: /etc/prometheus/rules
               readOnly: true

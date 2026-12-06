@@ -518,19 +518,7 @@ All dashboards must follow these standards (per ADR-0011):
 
 ## Dashboard Deployment
 
-### Local Development
-
-Dashboards are automatically loaded via Docker Compose:
-
-```yaml
-# docker-compose.yml
-services:
-  grafana:
-    volumes:
-      - ./infra/grafana/dashboards:/etc/grafana/provisioning/dashboards
-```
-
-### Kubernetes (Staging/Production)
+### Kubernetes (Kind, Staging, Production)
 
 Dashboards are **content-addressed ConfigMaps mounted into the Grafana pod** (ADR-0038 §2):
 

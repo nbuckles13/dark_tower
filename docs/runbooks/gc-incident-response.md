@@ -1250,7 +1250,7 @@ causes are different problems with different fixes:
    means the unbounded regime. In that case, in this order:
 
    1. **The database was reset or restored.** Highest-likelihood cause and the
-      cheapest to check. `infra/docker/postgres/init.sql` seeds the dev org with
+      cheapest to check. `infra/kind/scripts/deploy.sh` (`seed_test_data`) seeds the dev org with
       no explicit `org_id`, so it takes `DEFAULT gen_random_uuid()` — every volume
       wipe mints a *new* `org_id` while previously-issued tokens still carry the
       old one. Zero manual SQL required; the most routine dev action there is.
