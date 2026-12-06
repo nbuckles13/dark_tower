@@ -212,9 +212,21 @@ spec:
         - name: internal-tls
           mountPath: /etc/internal-tls
           readOnly: true
+        - name: internal-ca
+          mountPath: /etc/internal-ca
+          readOnly: true
       volumes:
       - name: tmp
         emptyDir: {}
+      # The internal CA bundle (ADR-0041 §1), published by trust-manager. AC is
+      # a client of exactly one internal server, PostgreSQL, and verifies it
+      # against this bundle (`sslrootcert` in DATABASE_URL). Not a
+      # kustomize-generated ConfigMap: its content changes in place when a CA
+      # is added or rotated. sqlx reads it when the pool is built, so AC needs
+      # a restart to pick up a rotated CA.
+      - name: internal-ca
+        configMap:
+          name: internal-ca-bundle
       # AC's internal server certificate (ADR-0041 §1), issued and renewed by
       # cert-manager (certificate.yaml). AC re-reads the files on renewal.
       - name: internal-tls

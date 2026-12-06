@@ -13,6 +13,18 @@ resources:
 components:
   - ../../kubernetes/components/internal-tls
 
+# Content-addressed (ADR-0038 §2): a change to pg_hba.conf changes the pod
+# template and rolls PostgreSQL. `namespace:` is load-bearing — see
+# infra/kubernetes/observability/kustomization.yaml.
+configMapGenerator:
+  - name: postgres-config
+    namespace: dark-tower
+    files:
+      - pg_hba.conf
+    options:
+      labels:
+        app: postgres
+
 labels:
   - pairs:
       managed-by: dark-tower

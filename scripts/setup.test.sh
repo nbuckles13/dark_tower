@@ -979,6 +979,8 @@ assert_status "prov-fresh-record-is-last-write" "create configmap devloop-bluepr
 assert_rc "prov-fresh-secrets-created" 0 "$([[ -s "${MARK}/secrets.calls" ]] && echo 0 || echo 1)"
 pg_pw="$(awk '/^  POSTGRES_PASSWORD:/{print $2}' "$PTREE/infra/services/postgres/secret.yaml")"
 assert_status "prov-ac-db-url-derived" "DATABASE_URL=postgresql://darktower:${pg_pw}@postgres" "$(cat "${MARK}/secrets.calls" 2>/dev/null)"
+# ADR-0041 §5: the URL asks for TLS with the server verified against the mounted CA bundle.
+assert_status "prov-ac-db-url-verify-full" "?sslmode=verify-full&sslrootcert=/etc/internal-ca/ca-bundle.pem" "$(cat "${MARK}/secrets.calls" 2>/dev/null)"
 assert_absent "prov-ac-db-url-no-literal-in-script" "dev_password_change_in_production" "$(grep -v '^[[:space:]]*#' "${REPO_ROOT}/infra/kind/scripts/provision.sh")"
 # The AC bootstrap admin Secret: created on a fresh cluster, its own Secret, the random value
 # handed to kubectl on STDIN (never argv), 64 hex characters, never printed.
@@ -1682,6 +1684,16 @@ if [[ -n "$REAL_KUBECTL" ]]; then
       FAIL=$((FAIL + 1)); FAILURES+=("[subset-${sub}-in-root] a document of overlays/kind/services/${sub} is not byte-identical in the root render — the root apply would flip it"); fi
   done
 
+  # The internal CA bundle is pre-applied too (ADR-0041: the migration Job verifies
+  # PostgreSQL against it before the root is applied). It lives beside services/, so it
+  # gets the same subset check on its own path.
+  render "${ROOT_DIR}/internal-pki" "${RWORK}/sub-internal-pki"; sub_rc=$?
+  assert_rc "subset-internal-pki-renders" 0 "$sub_rc"
+  assert_status "subset-internal-pki-nonempty-has-Bundle" "kind: Bundle" "$(cat "${RWORK}/sub-internal-pki.yaml")"
+  missing="$(comm -23 <(doc_sums "${RWORK}/sub-internal-pki") <(printf '%s\n' "$root_sums"))"
+  if [[ -z "$missing" ]]; then PASS=$((PASS + 1)); else
+    FAIL=$((FAIL + 1)); FAILURES+=("[subset-internal-pki-in-root] a document of overlays/kind/internal-pki is not byte-identical in the root render — the root apply would flip it"); fi
+
   # --- (D2) The devloop wrapper: advertise values land, and ONLY those four ConfigMaps change --
   # Every render needs resolved content-tagged refs (ADR-0038 devloop 2); the fixture ref is
   # a well-formed sha tag, set for exactly the repos the root runs.
@@ -1831,7 +1843,9 @@ if [[ -n "$REAL_KUBECTL" ]]; then
   assert_absent "job-render-no-literal-user" "$(awk '/^  POSTGRES_USER:/{print "value: "$2}' "${REPO_ROOT}/infra/services/postgres/secret.yaml")" "$job_r"
   assert_rc "job-render-has-secretkeyref" 0 "$(grep -A3 'name: PGPASSWORD' <<< "$job_r" | grep -q 'key: POSTGRES_PASSWORD' && grep -A4 'name: PGPASSWORD' <<< "$job_r" | grep -q 'name: postgres-secret' && echo 0 || echo 1)"
   assert_absent "job-render-url-has-no-userinfo" "@postgres" "$(grep -A1 'name: DATABASE_URL' <<< "$job_r")"
-  assert_absent "job-render-no-sslmode" "sslmode" "$job_r"
+  # ADR-0041 §5: the Job verifies PostgreSQL, against the CA bundle it mounts.
+  assert_status "job-render-verify-full" "?sslmode=verify-full&sslrootcert=/etc/internal-ca/ca-bundle.pem" "$(grep -A1 'name: DATABASE_URL' <<< "$job_r")"
+  assert_status "job-render-mounts-the-ca-bundle" "name: internal-ca-bundle" "$job_r"
   # A changed Job SPEC renames it too (immutable pod template): copy the tree, edit job.yaml.
   JCP="${RWORK}/jobcopy"; deploy_tree_copy "$JCP"
   sed -i 's/backoffLimit: 1/backoffLimit: 2/' "$JCP/infra/services/db-migrate/job.yaml"
@@ -2977,6 +2991,19 @@ for wl in gc-service/deployment.yaml mc-service/mc-0-deployment.yaml mc-service/
   assert_rc "service-account-is-a-seeded-subject:${wl}" 1 "$(grep -c "'system:serviceaccount:dark-tower:${sa}'" "${REPO_ROOT}/infra/kind/scripts/deploy.sh")"
 done
 assert_rc "seeded-subjects-are-three" 3 "$(grep -c "'system:serviceaccount:dark-tower:" "${REPO_ROOT}/infra/kind/scripts/deploy.sh")"
+
+# ADR-0041 §5: every PostgreSQL client names the CA bundle by path (`sslrootcert=`) in its
+# DATABASE_URL. That path restates two facts owned elsewhere — where the workload mounts the
+# `internal-ca` volume, and the key the trust-manager Bundle writes. Guard the drift: each
+# URL's path must be exactly <that workload's mountPath>/<the Bundle's key>.
+ca_key="$(awk '/configMap:/ {f = 1} f && /key:/ {print $2; exit}' "${REPO_ROOT}/infra/kubernetes/overlays/kind/internal-pki/bundle.yaml")"
+assert_rc "pg-ca-bundle-key-read" 0 "$([[ -n "$ca_key" ]] && echo 0 || echo 1)"
+for pair in "ac-service/statefulset.yaml|infra/kind/scripts/provision.sh" "gc-service/deployment.yaml|infra/services/gc-service/deployment.yaml" "db-migrate/job.yaml|infra/services/db-migrate/job.yaml"; do
+  wl="${pair%%|*}"; url_file="${pair#*|}"
+  mount="$(awk '/- name: internal-ca$/ {f = 1; next} f && /mountPath:/ {print $2; exit}' "${REPO_ROOT}/infra/services/${wl}")"
+  url_path="$(grep -v '^[[:space:]]*#' "${REPO_ROOT}/${url_file}" | sed -nE 's/.*sslmode=verify-full&sslrootcert=([^"&[:space:]]+).*/\1/p' | sort -u)"
+  assert_rc "pg-sslrootcert-is-the-mounted-bundle:${wl}" 0 "$([[ -n "$mount" && "$url_path" == "${mount}/${ca_key}" ]] && echo 0 || echo "1 (url='${url_path}' mount='${mount}' key='${ca_key}')")"
+done
 
 # service_host_url DERIVES the address (render nodePort -> kind-config host mapping): a devloop
 # cluster's config moves it to the gateway, and a config that does not publish the node port is

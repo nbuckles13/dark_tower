@@ -349,13 +349,17 @@ sqlx migrate add add_user_sessions_table
 
 #### Connecting to Database
 
-```bash
-# Using psql
-export DATABASE_URL="postgresql://darktower:dev_password_change_in_production@localhost:5432/dark_tower"
-psql $DATABASE_URL
+The in-cluster PostgreSQL serves TLS only (ADR-0041). From inside its pod, over the local socket:
 
-# Or directly
-psql -h localhost -p 5432 -U darktower -d dark_tower
+```bash
+kubectl exec -it -n dark-tower -c postgres postgres-0 -- sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+```
+
+From the host through the port-forward `setup.sh` starts, dial the forwarded address and verify the service's name (`setup.sh` prints the complete URL):
+
+```bash
+kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\.pem}' > /tmp/dt-ca.pem
+psql "host=postgres.dark-tower.svc.cluster.local hostaddr=127.0.0.1 port=5432 user=darktower dbname=dark_tower sslmode=verify-full sslrootcert=/tmp/dt-ca.pem"
 ```
 
 ## Observability

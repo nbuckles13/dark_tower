@@ -61,6 +61,14 @@ pub enum DbConnectError {
         "invalid database configuration (detail redacted: may contain credential material; check the DATABASE_URL secret)"
     )]
     InvalidConfiguration,
+    /// The URL does not ask for a verified TLS connection. Carries nothing of
+    /// the URL.
+    #[error(
+        "the database connection must use sslmode=verify-full over TCP (set it in DATABASE_URL, \
+         with sslrootcert pointing at the internal CA bundle): every PostgreSQL connection is \
+         TLS with the server verified (ADR-0041)"
+    )]
+    UnverifiedTransport,
     /// Any other connect failure (I/O, TLS, database, pool timeout).
     #[error(transparent)]
     Connect(sqlx::Error),
@@ -88,8 +96,40 @@ impl DbConnectError {
 /// # Errors
 ///
 /// [`DbConnectError::InvalidConfiguration`] if the URL or credentials are
-/// rejected, [`DbConnectError::Connect`] for any other connect failure.
+/// rejected, [`DbConnectError::UnverifiedTransport`] if the URL does not set
+/// `sslmode=verify-full`, [`DbConnectError::Connect`] for any other connect
+/// failure.
 pub async fn connect_pool(
+    database_url: &str,
+    settings: &PoolSettings,
+) -> Result<PgPool, DbConnectError> {
+    let options = PgConnectOptions::from_str(database_url).map_err(DbConnectError::from_sqlx)?;
+    // ADR-0041 §5: encrypted, and the server proved to be the one named. No
+    // weaker mode is accepted and there is no default to fall back to —
+    // sqlx's own default (`prefer`) would silently connect in plaintext to a
+    // server that allowed it.
+    //
+    // Checked on the RESOLVED options, which is what the connection will use:
+    // sqlx also reads `PGSSLMODE` and friends, so the mode may come from the
+    // environment rather than the URL. A Unix-socket host is refused too —
+    // sqlx does no TLS on a socket, whatever the mode says. Which CA the
+    // server is verified against is `sslrootcert`'s job (sqlx exposes no way
+    // to check it was given); the deployment's URLs set it, and
+    // scripts/setup.test.sh ties each one to the mounted bundle.
+    if !matches!(
+        options.get_ssl_mode(),
+        sqlx::postgres::PgSslMode::VerifyFull
+    ) || options.get_socket().is_some()
+    {
+        return Err(DbConnectError::UnverifiedTransport);
+    }
+    connect_pool_with(options, settings).await
+}
+
+/// [`connect_pool`] without the verified-TLS requirement, for this module's
+/// tests only: the test database (`docker-compose.test.yml`, CI) has no TLS.
+#[cfg(test)]
+async fn connect_pool_plaintext_for_tests(
     database_url: &str,
     settings: &PoolSettings,
 ) -> Result<PgPool, DbConnectError> {
@@ -165,6 +205,47 @@ mod tests {
         assert!(err.source().is_some());
     }
 
+    /// Every mode short of `verify-full`, and no mode at all, is refused before
+    /// anything is dialled, and the refusal carries nothing of the URL.
+    #[tokio::test]
+    async fn a_url_without_verify_full_is_refused_before_connecting() {
+        // Built from the mode names: a literal weaker-mode URL is exactly
+        // what `dt-guard plaintext-links` exists to refuse in this tree.
+        let base = "postgres://user:S3NT1NEL@127.0.0.1:1/db";
+        let mut urls = vec![base.to_string()];
+        for weaker in ["disable", "allow", "prefer", "require", "verify-ca"] {
+            urls.push(format!("{base}?sslmode={weaker}"));
+        }
+        for url in &urls {
+            let err = connect_pool(url, &PoolSettings::default())
+                .await
+                .expect_err(url);
+            assert!(matches!(err, DbConnectError::UnverifiedTransport), "{url}");
+            assert!(!format!("{err} {err:?}").contains("S3NT1NEL"));
+        }
+        // A Unix-socket host is refused whatever the mode says: sqlx does no
+        // TLS on a socket.
+        let err = connect_pool(
+            "postgres://user:S3NT1NEL@%2Fvar%2Frun%2Fpostgresql/db?sslmode=verify-full",
+            &PoolSettings::default(),
+        )
+        .await
+        .expect_err("a socket host");
+        assert!(matches!(err, DbConnectError::UnverifiedTransport));
+
+        // verify-full passes the check and fails later, at the dial.
+        let err = connect_pool(
+            "postgres://user:S3NT1NEL@127.0.0.1:1/db?sslmode=verify-full",
+            &PoolSettings {
+                acquire_timeout: std::time::Duration::from_millis(300),
+                ..PoolSettings::default()
+            },
+        )
+        .await
+        .expect_err("nothing listens there");
+        assert!(matches!(err, DbConnectError::Connect(_)));
+    }
+
     #[tokio::test]
     async fn malformed_url_is_redacted_through_the_real_parse_path() {
         let err = connect_pool(
@@ -210,7 +291,7 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn connect_pool_applies_statement_timeout_via_the_url_path(_pool: PgPool) {
-        let pool = connect_pool(&database_url(), &PoolSettings::default())
+        let pool = connect_pool_plaintext_for_tests(&database_url(), &PoolSettings::default())
             .await
             .expect("connect");
 
@@ -225,7 +306,7 @@ mod tests {
         let control = control_pool(PgConnectOptions::from_str(&url).expect("parse")).await;
         assert_eq!(session_statement_timeout(&control).await, "45s");
 
-        let pool = connect_pool(&url, &PoolSettings::default())
+        let pool = connect_pool_plaintext_for_tests(&url, &PoolSettings::default())
             .await
             .expect("connect");
         assert_eq!(session_statement_timeout(&pool).await, "5s");

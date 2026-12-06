@@ -45,23 +45,6 @@ pending:
     count: 1
     because: "Redis (row 10)"
 
-  # --- Postgres (row 9) ---
-  - file: infra/services/gc-service/deployment.yaml
-    rule: postgres-without-verify-full
-    count: 1
-    because: "GC DATABASE_URL (row 9)"
-  - file: infra/services/db-migrate/job.yaml
-    rule: postgres-without-verify-full
-    count: 1
-    because: "migration Job database URL (row 9)"
-  - file: infra/kind/scripts/provision.sh
-    rule: postgres-without-verify-full
-    count: 1
-    because: "AC DATABASE_URL Secret (row 9)"
-  - file: infra/kind/scripts/setup.sh
-    rule: postgres-without-verify-full
-    count: 1
-    because: "print_access_info: the Postgres URL printed for operators (row 9)"
 
   # --- observability stack (row 11) ---
   - file: infra/grafana/provisioning/datasources/datasources.yaml

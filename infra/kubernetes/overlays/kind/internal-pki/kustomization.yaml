@@ -3,3 +3,12 @@ kind: Kustomization
 
 resources:
   - bundle.yaml
+
+# The same label the environment root adds. deploy.sh applies this overlay on
+# its own ahead of the root (the migration Job needs the bundle), so its render
+# must be byte-identical to the root's or the two applies would flip the label
+# (scripts/setup.test.sh: subset-internal-pki-in-root).
+labels:
+  - pairs:
+      environment: kind
+    includeSelectors: false

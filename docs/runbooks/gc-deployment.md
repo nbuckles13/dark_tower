@@ -183,8 +183,12 @@ kubectl get pods -n dark-tower -l app=gc-service -o json | jq '.items[].status.c
 > migrated. Dev-cluster failures: `docs/runbooks/devloop-validation.md` §6.7 (`REASON=migration-failed`).
 
 ```bash
-# Connect to database
-export DATABASE_URL="postgresql://gc_user:<password>@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full"
+# Connect to database. PostgreSQL is TLS only (ADR-0041): from a machine outside the
+# cluster, fetch the CA bundle and reach the server through a port-forward, dialling the
+# forwarded address (hostaddr) while verifying the service's name (the URL's host).
+kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\.pem}' > /tmp/dt-ca.pem
+kubectl port-forward -n dark-tower svc/postgres 5432:5432 >/dev/null &
+export DATABASE_URL="postgresql://gc_user:<password>@postgres.dark-tower.svc.cluster.local:5432/dark_tower?hostaddr=127.0.0.1&sslmode=verify-full&sslrootcert=/tmp/dt-ca.pem"
 
 # Check current migration status
 sqlx migrate info
@@ -591,8 +595,12 @@ kubectl get pods -n dark-tower -l app=gc-service -o jsonpath='{.items[*].spec.co
 **CRITICAL:** Only rollback database if new migration is incompatible with previous code.
 
 ```bash
-# Connect to database
-export DATABASE_URL="postgresql://gc_user:<password>@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full"
+# Connect to database. PostgreSQL is TLS only (ADR-0041): from a machine outside the
+# cluster, fetch the CA bundle and reach the server through a port-forward, dialling the
+# forwarded address (hostaddr) while verifying the service's name (the URL's host).
+kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\.pem}' > /tmp/dt-ca.pem
+kubectl port-forward -n dark-tower svc/postgres 5432:5432 >/dev/null &
+export DATABASE_URL="postgresql://gc_user:<password>@postgres.dark-tower.svc.cluster.local:5432/dark_tower?hostaddr=127.0.0.1&sslmode=verify-full&sslrootcert=/tmp/dt-ca.pem"
 
 # Identify migration to rollback
 sqlx migrate info
@@ -668,7 +676,7 @@ possibly the "hit its per-tick batch cap" WARN. This is expected, not a bug.
 
 | Variable | Required | Description | Default | Example |
 |----------|----------|-------------|---------|---------|
-| `DATABASE_URL` | **Yes** | PostgreSQL connection string with TLS | None | `postgresql://gc_user:password@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full` |
+| `DATABASE_URL` | **Yes** | PostgreSQL connection string with TLS | None | `postgresql://gc_user:password@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full&sslrootcert=/etc/internal-ca/ca-bundle.pem` |
 | `AC_JWKS_URL` | **Yes** | Authentication Controller JWKS endpoint. Must be `https://` (ADR-0041): a plaintext URL stops startup. | None | `https://ac-service.dark-tower:8082/.well-known/jwks.json` |
 | `AC_INTERNAL_URL` | **Yes** | Authentication Controller base URL (service token + meeting/guest token requests). Must be `https://` (ADR-0041). | None | `https://ac-service.dark-tower:8082` |
 | `INTERNAL_CA_BUNDLE_PATH` | **Yes** | The internal CA bundle GC verifies internal servers against (ADR-0041): the mounted `internal-ca-bundle` ConfigMap. Re-read when it changes. | None | `/etc/internal-ca/ca-bundle.pem` |
@@ -835,11 +843,11 @@ resources:
 - `DATABASE_URL` incorrect or missing in Secret
 - Database not accessible (network policy, DNS, credentials)
 - Database not accepting connections (max_connections reached)
-- TLS configuration mismatch (`sslmode` incorrect)
+- TLS: the URL lacks `sslmode=verify-full` (refused at startup), `sslrootcert` does not point at the mounted CA bundle, or the host in the URL is not a name on PostgreSQL's certificate
 
 **Redacted "invalid database configuration" checklist** (the error detail is withheld because sqlx can embed password characters in it; check the decoded `DATABASE_URL`):
 - the port is numeric;
-- `sslmode`, if set, is one of `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`;
+- `sslmode` is spelled `verify-full` (any other value, or none, is a different error: the service refuses to start with "DATABASE_URL must set sslmode=verify-full");
 - reserved characters (`@ : / ? # % [ ]`) in the user and password are percent-encoded;
 - the user **and** password contain no characters SASLprep rejects (control characters, private-use or other code points prohibited by RFC 4013; printable ASCII is always accepted). This is the case the redaction exists for.
 

@@ -506,7 +506,7 @@ See guard script comments and `docs/specialist-knowledge/security/` for the stan
 ### Auth Controller
 
 ```bash
-export DATABASE_URL="postgresql://darktower:dev_password_change_in_production@localhost:5432/dark_tower"
+export DATABASE_URL="postgresql://darktower:dev_password_change_in_production@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full&sslrootcert=/etc/internal-ca/ca-bundle.pem"   # in-cluster form (ADR-0041): TLS, server verified; AC and GC refuse anything else
 export REDIS_URL="redis://:dev_password_change_in_production@localhost:6379"
 export AC_MASTER_KEY="<generated-base64-key>"  # Generate with: ./scripts/generate-master-key.sh
 export RUST_LOG="info,ac_service=debug"
@@ -569,7 +569,7 @@ Clients that are not pods — a test, an operator — are created through AC's a
 ### Global Controller
 
 ```bash
-export DATABASE_URL="postgresql://darktower:dev_password_change_in_production@localhost:5432/dark_tower"
+export DATABASE_URL="postgresql://darktower:dev_password_change_in_production@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full&sslrootcert=/etc/internal-ca/ca-bundle.pem"   # in-cluster form (ADR-0041): TLS, server verified; AC and GC refuse anything else
 export REDIS_URL="redis://:dev_password_change_in_production@localhost:6379"
 export RUST_LOG="info,global_controller=debug"
 export AC_CLIENT_ID="<from-service-registration>"
@@ -735,7 +735,7 @@ Create `.env` in project root (use `.env.example` as template):
 
 ```bash
 # Database
-DATABASE_URL=postgresql://darktower:dev_password_change_in_production@localhost:5432/dark_tower
+DATABASE_URL=postgresql://darktower:dev_password_change_in_production@postgres.dark-tower.svc.cluster.local:5432/dark_tower?sslmode=verify-full&sslrootcert=/etc/internal-ca/ca-bundle.pem
 
 # Redis
 REDIS_URL=redis://:dev_password_change_in_production@localhost:6379
@@ -875,7 +875,7 @@ docker-compose ps postgres
 docker-compose logs postgres
 
 # Verify connection string
-psql "postgresql://darktower:dev_password_change_in_production@localhost:5432/dark_tower" -c "SELECT 1"
+kubectl exec -n dark-tower -c postgres postgres-0 -- sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT 1"'   # in-pod, local socket (the server is TLS only on the network)
 ```
 
 ### Redis Connection Errors

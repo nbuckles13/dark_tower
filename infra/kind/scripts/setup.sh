@@ -482,9 +482,17 @@ print_access_info() {
     echo "    (Access via Grafana Explore)"
     echo ""
     echo "  PostgreSQL:"
-    echo "    Connection: localhost:${p_postgres}"
-    local pg_secret="${PROJECT_ROOT}/infra/services/postgres/secret.yaml"
-    echo "    DATABASE_URL: postgresql://$(pg_secret_value POSTGRES_USER "${pg_secret}"):$(pg_secret_value POSTGRES_PASSWORD "${pg_secret}")@localhost:${p_postgres}/$(pg_secret_value POSTGRES_DB "${pg_secret}")"
+    echo "    Connection: localhost:${p_postgres}  (TLS only, ADR-0041: verify it as the postgres service)"
+    # Built in variables first: the URL is one unbroken token, so the guard that
+    # requires sslmode=verify-full on every Postgres URL can see all of it.
+    local pg_secret="${PROJECT_ROOT}/infra/services/postgres/secret.yaml" pg_user pg_pass pg_db
+    pg_user="$(pg_secret_value POSTGRES_USER "${pg_secret}")"
+    pg_pass="$(pg_secret_value POSTGRES_PASSWORD "${pg_secret}")"
+    pg_db="$(pg_secret_value POSTGRES_DB "${pg_secret}")"
+    # Dial the forwarded address (hostaddr), verify the service name (host):
+    # the certificate names the service, never localhost.
+    echo "    DATABASE_URL: postgresql://${pg_user}:${pg_pass}@postgres.dark-tower.svc.cluster.local:${p_postgres}/${pg_db}?hostaddr=127.0.0.1&sslmode=verify-full&sslrootcert=/tmp/dt-ca.pem"
+    echo "    (the CA bundle: kubectl get configmap internal-ca-bundle -n dark-tower -o jsonpath='{.data.ca-bundle\\.pem}' > /tmp/dt-ca.pem)"
     echo ""
     echo "Service identities (ADR-0041):"
     echo ""

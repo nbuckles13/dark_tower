@@ -539,7 +539,10 @@ create_ac_secrets() {
         log_error "${PG_SECRET_REL}: POSTGRES_USER/PASSWORD/DB must be URL-safe ([A-Za-z0-9._~-]) to be embedded in AC's DATABASE_URL"
         return 1
     fi
-    DB_URL="postgresql://${pg_user}:${pg_pass}@postgres.dark-tower.svc.cluster.local:5432/${pg_db}"
+    # ADR-0041 §5: TLS with the server verified against the internal CA bundle
+    # AC mounts (infra/services/ac-service/statefulset.yaml, the `internal-ca`
+    # volume). AC refuses to start on a URL without sslmode=verify-full.
+    DB_URL="postgresql://${pg_user}:${pg_pass}@postgres.dark-tower.svc.cluster.local:5432/${pg_db}?sslmode=verify-full&sslrootcert=/etc/internal-ca/ca-bundle.pem"
 
     ${KUBECTL} create secret generic ac-service-secrets \
         --from-literal=DATABASE_URL="${DB_URL}" \
