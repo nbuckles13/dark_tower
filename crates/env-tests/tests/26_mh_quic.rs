@@ -105,7 +105,7 @@ use env_tests::fixtures::injection::{
 };
 use env_tests::fixtures::mc_session::{self, connect_wt, McSession};
 use env_tests::fixtures::media::{
-    assert_relayed_on_slot, bind_until_received, bind_until_received_each, drain, read_frame,
+    assert_relayed_on_slot, bind_until_received, bind_until_received_each, drain_live, read_frame,
 };
 use env_tests::fixtures::mh_close::expect_session_close;
 use env_tests::fixtures::mh_grpc::{self, ReleaseOnDrop};
@@ -804,7 +804,7 @@ async fn server_mute_s4() {
                     .unwrap_or_else(|e| panic!("{phase}: B could not send: {e}"));
                 }
                 for conn in &b_conns {
-                    drain(conn, |marker, seq, _| {
+                    drain_live(phase, conn, |marker, seq, _| {
                         assert!(
                             !(marker == MARK_A && seq > floor),
                             "{phase}: B received A's frame {seq}, sent while A was SERVER-MUTED \
@@ -814,7 +814,7 @@ async fn server_mute_s4() {
                     .await;
                 }
                 for conn in &a_conns {
-                    drain(conn, |marker, seq, _| {
+                    drain_live(phase, conn, |marker, seq, _| {
                         if marker == MARK_B && seq > floor {
                             heard_b = true;
                         }
@@ -856,7 +856,7 @@ async fn server_mute_s4() {
                 .unwrap_or_else(|e| panic!("S4 UNMUTED: A could not send: {e}"));
         }
         for conn in &b_conns {
-            drain(conn, |marker, s, slot| {
+            drain_live("S4 UNMUTED", conn, |marker, s, slot| {
                 if marker == MARK_A && s > SEQ_UNMUTED {
                     resumed = Some(slot);
                 }
@@ -1030,7 +1030,7 @@ async fn edge_churn() {
             c_conn
                 .send_datagram(env_tests::fixtures::media::audio_datagram(seq, MARK_C))
                 .unwrap_or_else(|e| panic!("{name}: C could not send: {e}"));
-            drain(b_conn, |marker, s, slot| {
+            drain_live(name, b_conn, |marker, s, slot| {
                 if s <= floor {
                     return;
                 }

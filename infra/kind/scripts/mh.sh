@@ -8,7 +8,7 @@
 #   mh.sh signal  K KILL|STOP|CONT --owner ID [--timeout S] [--json]    TEST-ONLY injector
 #
 # One script, used by humans, env-tests (crates/env-tests/src/fixtures/mh_pool.rs) and
-# deploy.sh, to provision, drain, upgrade and list MH incarnations on hostPort slots.
+# deploy.sh, to provision, drain, upgrade and list MH incarnations on address slots.
 # THE MACHINE CONTRACT is docs/debates/2026-10-28-mh-replacement-and-migration/mh-sh-contract.txt;
 # this header restates the parts a caller branches on. Self-test: infra/kind/scripts/mh.test.sh
 # (Layer 3), which pins this script's token array == the contract's §3 list in both directions.
@@ -56,11 +56,19 @@
 #     MH_WEBTRANSPORT_ADVERTISE_ADDRESS and MH_HOST_PORT. Found BY LABEL only (no name list,
 #     no count: K = the discovered set). Exactly one ConfigMap per slot value; a duplicate
 #     (e.g. a previous hash-named generation left labelled) is no-template.
+#   - Per-slot Services labelled dark-tower.io/mh-slot=<k>: exactly one per slot, type
+#     NodePort, publishNotReadyAddresses, selector EXACTLY the template's selector labels plus
+#     dark-tower.io/mh-slot=<k> (so it reaches that slot's pod and nothing else), with ONE port:
+#     UDP, nodePort = the slot's MH_HOST_PORT, targetPort = the NAME `webtransport`. It is what
+#     publishes the slot's port for whichever pod carries the slot label (starting, serving or
+#     draining). mh.sh creates and deletes none; a missing or different one is no-template.
 #   mh.sh instantiates the template as Deployment mh-s<k> (replicas 1) and sets exactly:
 #     - labels dark-tower.io/mh-slot=<k>, dark-tower.io/mh-revision=<rev>,
 #       dark-tower.io/mh-owner=<owner>, MERGED into Deployment and pod-template labels (every
 #       template label survives; the selector gains only mh-slot);
-#     - the webtransport container port's hostPort = the slot's MH_HOST_PORT;
+#     - a REQUIRED pod anti-affinity on dark-tower.io/mh-slot=<k> per node (the SLOT LOCK:
+#       the scheduler admits no second pod of a slot while one exists, and a terminating
+#       (draining) pod holds the slot until it is gone), added to any the template carries;
 #     - the MH_WEBTRANSPORT_ADVERTISE_ADDRESS configMapKeyRef name = slot k's ConfigMap;
 #     - annotation dark-tower.io/mh-replaces=<old slot>, during upgrade only.
 #   It never computes an address: addresses come only from the slot ConfigMaps.
@@ -83,7 +91,7 @@
 # --force overrides ONLY last-serving-mh and foreign-owner. It never overrides stuck-terminating
 # ("investigate, don't force") and never reaches kubectl. mh.sh NEVER deletes a pod and never
 # passes --force/--grace-period to kubectl: `delete pod --force --grace-period=0` is the one way
-# to defeat the hostPort slot lock. The only delete it issues is a foreground Deployment delete.
+# to defeat the slot lock. The only delete it issues is a foreground Deployment delete.
 #
 # LOCK: a coordination.k8s.io Lease `mh-pool` (namespace dark-tower) serialises ONLY the
 # decide-plus-create/delete step of up, drain and each upgrade step; the Ready/gone waits run
@@ -95,7 +103,7 @@
 # RESIDUAL RISK (clock skew): expiry is judged on the HOST clock. A host clock running more than
 # MH_LEASE_S ahead of the writer's (WSL/podman after suspend) can reclaim a LIVE Lease and reopen
 # the concurrent-drain window that could remove the last serving MH (up is still backstopped by
-# AlreadyExists + the hostPort; drain is not). Mitigations: every reclaim warns loudly with the
+# AlreadyExists + the slot lock; drain is not). Mitigations: every reclaim warns loudly with the
 # prior holder and age, and a renewTime more than MH_LEASE_FUTURE_SKEW_S in the future of host
 # now is treated as BUSY (never reclaimed) with a skew warning.
 #
@@ -166,6 +174,10 @@ readonly MH_ANNOTATION_REPLACES="dark-tower.io/mh-replaces"
 readonly MH_ADDRESS_KEY="MH_WEBTRANSPORT_ADVERTISE_ADDRESS"
 readonly MH_HOST_PORT_KEY="MH_HOST_PORT"
 readonly MH_WT_PORT_NAME="webtransport"
+# The slot lock's topology: one pod per slot PER NODE. The slot's Service selects cluster-wide,
+# so this is the whole lock only on a ONE-node cluster (scripts/setup.test.sh
+# [single-node-cluster] fails a kind config with a second node).
+readonly MH_SLOT_LOCK_TOPOLOGY_KEY="kubernetes.io/hostname"
 readonly MH_SCHEMA_VERSION=1
 readonly MH_DEFAULT_OWNER="manual"
 readonly MH_LEASE_S=30
@@ -478,6 +490,37 @@ load_interface() {
         mh_finish no-template "" "$(jq -r '.error' <<<"$verdict")"
     fi
     printf '%s' "$verdict" >"$MH_TMP/slots.json"
+
+    kc_must get-slot-services get services -l "$MH_LABEL_SLOT" -o json
+    verdict="$(jq -r --slurpfile slots "$MH_TMP/slots.json" --slurpfile tpl "$MH_TMP/tpl.json" --arg ls "$MH_LABEL_SLOT" --arg port "$MH_WT_PORT_NAME" \
+        "$(slot_services_jq)" "$MH_TMP/out" 2>/dev/null)" \
+        || verdict="slot Service list is not valid JSON"
+    [[ -z "$verdict" ]] || mh_finish no-template "" "$verdict"
+}
+
+# jq: the slot Service list (+ $slots) -> "" when every slot has exactly its one Service of the
+# required shape (see CLUSTER-SIDE INTERFACE), else the first fault as text.
+slot_services_jq() {
+    cat <<'JQ'
+[.items[]? | {lbl: ((.metadata.labels // {})[$ls] // ""), spec: (.spec // {})}] as $svcs
+| ($tpl[0].deployment.spec.selector.matchLabels // {}) as $tsel
+| [ ($svcs[] | select(.lbl as $l | any($slots[0][]; (.slot | tostring) == $l) | not)
+     | "stray-slot-service: a Service is labelled \($ls)=\(.lbl), which is not a slot"),
+    ($slots[0][] as $s | ($s.slot | tostring) as $k
+    | [$svcs[] | select(.lbl == $k)] as $mine
+    | if ($mine | length) == 0 then "no-slot-service: no Service labelled \($ls)=\($k) (deploy.sh produces it)"
+      elif ($mine | length) > 1 then "duplicate-slot-service: more than one Service for slot \($k)"
+      else $mine[0].spec as $sp
+        | if $sp.type != "NodePort" then "slot \($k) Service is not type NodePort"
+          elif $sp.publishNotReadyAddresses != true then "slot \($k) Service does not publishNotReadyAddresses (a draining MH would be unreachable)"
+          elif ($sp.selector // {}) != ($tsel + {($ls): $k}) then "slot \($k) Service does not select exactly the template's selector labels plus \($ls)=\($k) (it would reach no MH, or another slot's)"
+          elif (($sp.ports // []) | length) != 1 then "slot \($k) Service must have exactly one port"
+          elif $sp.ports[0].protocol != "UDP" then "slot \($k) Service port is not UDP"
+          elif $sp.ports[0].nodePort != $s.host_port then "slot \($k) Service nodePort is not the slot port \($s.host_port)"
+          elif $sp.ports[0].targetPort != $port then "slot \($k) Service does not target the container port named \($port)"
+          else empty end
+      end) ] | .[0] // ""
+JQ
 }
 
 # jq: the template ConfigMap -> {revision, baseline, deployment, cname, grace, probe_window}
@@ -726,7 +769,7 @@ create_mh() {
     jq -c --slurpfile tpl "$MH_TMP/tpl.json" --argjson k "$k" --arg owner "$owner" --arg rep "$replaces" \
         --arg ls "$MH_LABEL_SLOT" --arg lr "$MH_LABEL_REVISION" --arg lo "$MH_LABEL_OWNER" \
         --arg ar "$MH_ANNOTATION_REPLACES" --arg port "$MH_WT_PORT_NAME" --arg env "$MH_ADDRESS_KEY" --arg ns "$MH_NAMESPACE" \
-        --arg dp "$MH_DEPLOY_PREFIX" '
+        --arg dp "$MH_DEPLOY_PREFIX" --arg tk "$MH_SLOT_LOCK_TOPOLOGY_KEY" '
         $tpl[0] as $t | (.[] | select(.slot == $k)) as $s
         | ({($ls): ($k | tostring), ($lr): $t.revision, ($lo): $owner}) as $lab
         | $t.deployment
@@ -736,10 +779,11 @@ create_mh() {
         | .spec.replicas = 1
         | .spec.selector.matchLabels += {($ls): ($k | tostring)}
         | .spec.template.metadata.labels += $lab
+        | .spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution |=
+            ((. // []) + [{topologyKey: $tk, labelSelector: {matchLabels: {($ls): ($k | tostring)}}}])
         | .spec.template.spec.containers |= map(
             if any(.ports[]?; .name == $port) then
-              (.ports |= map(if .name == $port then .hostPort = $s.host_port else . end))
-              | (.env |= map(if .name == $env and .valueFrom.configMapKeyRef != null
+              (.env |= map(if .name == $env and .valueFrom.configMapKeyRef != null
                              then .valueFrom.configMapKeyRef.name = $s.cm else . end))
             else . end)
         | del(.status)' "$MH_TMP/slots.json" >"$MH_TMP/create.json"

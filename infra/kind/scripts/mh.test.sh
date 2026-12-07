@@ -141,6 +141,7 @@ def dispatch($a):
        elif .template == null then bad("Error from server (NotFound): configmaps \"mh-template\" not found")
        else ok(.template | tojson) end)
     elif $s == "get configmaps -l dark-tower.io/mh-slot -o json" then ok({items: .slotcms} | tojson)
+    elif $s == "get services -l dark-tower.io/mh-slot -o json" then ok({items: .slotsvcs} | tojson)
     elif $s == "get deployments -l dark-tower.io/mh-slot -o json" then ok({items: depview} | tojson)
     elif $s == "get pods -l dark-tower.io/mh-slot -o json" then ok({items: podview} | tojson)
     elif ($a | length) == 5 and $a[0] == "get" and $a[1] == "deployment" and $a[3:] == ["-o", "json"] then
@@ -283,7 +284,12 @@ new_case() {
                   data: {"deployment.json": ($dep | tojson), revision: $rev, baseline: "2"}},
        slotcms: [$ks[] | {apiVersion: "v1", kind: "ConfigMap",
                  metadata: {name: "mh-slot-\(.)-config-h4sh", labels: {"dark-tower.io/mh-slot": (tostring)}},
-                 data: {MH_WEBTRANSPORT_ADVERTISE_ADDRESS: "https://127.0.0.1:\(30420 + .)", MH_HOST_PORT: "\(30420 + .)"}}]}' \
+                 data: {MH_WEBTRANSPORT_ADVERTISE_ADDRESS: "https://127.0.0.1:\(30420 + .)", MH_HOST_PORT: "\(30420 + .)"}}],
+       slotsvcs: [$ks[] | {apiVersion: "v1", kind: "Service",
+                 metadata: {name: "mh-slot-\(.)", labels: {"dark-tower.io/mh-slot": (tostring)}},
+                 spec: {type: "NodePort", publishNotReadyAddresses: true,
+                        selector: {app: "mh-service", component: "media", "dark-tower.io/mh-slot": (tostring)},
+                        ports: [{name: "webtransport", protocol: "UDP", port: (30420 + .), targetPort: "webtransport", nodePort: (30420 + .)}]}}]}' \
     >"$CASE/state.json"
 }
 CASE_N=0
@@ -488,10 +494,11 @@ assert_rc "$CASE_LABEL: three pool labels on the Deployment" "1 $REV e2e-0123456
   "$(cq '.metadata.labels | "\(.["dark-tower.io/mh-slot"]) \(.["dark-tower.io/mh-revision"]) \(.["dark-tower.io/mh-owner"]) \(.app)"')"
 assert_rc "$CASE_LABEL: selector keeps the template's and gains only mh-slot" '{"app":"mh-service","component":"media","dark-tower.io/mh-slot":"1"}' \
   "$(cq -c '.spec.selector.matchLabels')"
-assert_rc "$CASE_LABEL: webtransport hostPort = the slot's MH_HOST_PORT" 30421 \
-  "$(cq '.spec.template.spec.containers[0].ports[] | select(.name == "webtransport") | .hostPort')"
-assert_rc "$CASE_LABEL: other ports get no hostPort" null \
-  "$(cq '[.spec.template.spec.containers[0].ports[] | select(.name != "webtransport") | .hostPort] | unique | .[0]')"
+assert_rc "$CASE_LABEL: no port gets a hostPort (the slot Service publishes the port)" 0 \
+  "$(cq '[.. | objects | select(has("hostPort"))] | length')"
+assert_rc "$CASE_LABEL: the slot lock is a required anti-affinity on this slot's label, per node" \
+  '[{"labelSelector":{"matchLabels":{"dark-tower.io/mh-slot":"1"}},"topologyKey":"kubernetes.io/hostname"}]' \
+  "$(cq -c -S '.spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution')"
 assert_rc "$CASE_LABEL: advertise-address ref = slot ConfigMap" "mh-slot-1-config-h4sh" \
   "$(cq '.spec.template.spec.containers[0].env[] | select(.name == "MH_WEBTRANSPORT_ADVERTISE_ADDRESS") | .valueFrom.configMapKeyRef.name')"
 assert_rc "$CASE_LABEL: other configMapKeyRefs untouched" "mh-service-config-abc" \
@@ -863,7 +870,7 @@ assert_rc "$CASE_LABEL: owner inherited + replaces annotated" "baseline 0" \
 
 new_case "upgrade second step fails -> reports the steps done"
 seed_mh 0 baseline "$OLD" serving; seed_mh 1 baseline "$OLD" serving
-state_edit '.slotcms |= map(select(.metadata.labels["dark-tower.io/mh-slot"] | IN("0","1","2")))'
+state_edit '(.slotcms, .slotsvcs) |= map(select(.metadata.labels["dark-tower.io/mh-slot"] | IN("0","1","2")))'
 knob create_err '["0"]'
 run_mh upgrade --json
 expect kubectl-failed 1
@@ -872,7 +879,7 @@ assert_status "$CASE_LABEL: DETAIL: steps done + resume" 'replaced so far=[{"old
 
 new_case "upgrade two stale, ONE free slot"
 seed_mh 0 baseline "$OLD" serving; seed_mh 1 baseline "$OLD" serving
-state_edit '.slotcms |= map(select(.metadata.labels["dark-tower.io/mh-slot"] | IN("0","1","2")))'
+state_edit '(.slotcms, .slotsvcs) |= map(select(.metadata.labels["dark-tower.io/mh-slot"] | IN("0","1","2")))'
 run_mh upgrade --json
 expect ok 0
 assert_rc "$CASE_LABEL: second reuses the first old slot" '[{"old":0,"new":2},{"old":1,"new":0}]' "$(jout -c '.replaced')"
@@ -886,7 +893,7 @@ assert_rc "$CASE_LABEL: drains only the old" "delete deployment mh-s0;" "$(upgra
 
 new_case "upgrade resume on a FULL pool"
 seed_mh 0 baseline "$OLD" serving; seed_mh 1 baseline "$REV" serving 0
-state_edit '.slotcms |= map(select(.metadata.labels["dark-tower.io/mh-slot"] | IN("0","1")))'
+state_edit '(.slotcms, .slotsvcs) |= map(select(.metadata.labels["dark-tower.io/mh-slot"] | IN("0","1")))'
 run_mh upgrade --json
 expect ok 0
 assert_rc "$CASE_LABEL: drains the old" "delete deployment mh-s0;" "$(upgrade_order)"
@@ -918,7 +925,7 @@ assert_status "$CASE_LABEL: reclaim command for the replacement" "mh.sh drain 1 
 
 new_case "upgrade no free slot -> refuse before touching"
 seed_mh 0 baseline "$OLD" serving; seed_mh 1 baseline "$OLD" serving
-state_edit '.slotcms |= map(select(.metadata.labels["dark-tower.io/mh-slot"] | IN("0","1")))'
+state_edit '(.slotcms, .slotsvcs) |= map(select(.metadata.labels["dark-tower.io/mh-slot"] | IN("0","1")))'
 run_mh upgrade --json
 expect mh-no-free-slot 3
 assert_rc "$CASE_LABEL: zero create, zero delete" "" "$(upgrade_order)"
@@ -1059,6 +1066,29 @@ state_edit '.slotcms += [.slotcms[0] | .metadata.name = "mh-slot-dup"]'
 run_mh list --json
 expect no-template 2
 assert_status "$CASE_LABEL: DETAIL" "duplicate-slot-configmap" "$DETAIL"
+# The per-slot Service is the other half of a slot's address: without exactly the right one
+# an MH would come up Available and be unreachable (or shared), so every fault is no-template.
+svc_fault() { # <label> <jq edit of .slotsvcs> <DETAIL substring>
+  new_case "no-template: $1"
+  state_edit "$2"
+  run_mh up --slot 0 --json
+  expect no-template 2
+  assert_status "$CASE_LABEL: DETAIL" "$3" "$DETAIL"
+  assert_rc "$CASE_LABEL: no create" 0 "$(count_calls 'create ')"
+}
+svc_fault "a slot without its Service" '.slotsvcs |= map(select(.metadata.labels["dark-tower.io/mh-slot"] != "3"))' "no-slot-service"
+svc_fault "duplicate slot Service" '.slotsvcs += [.slotsvcs[0] | .metadata.name = "mh-slot-dup"]' "duplicate-slot-service"
+svc_fault "slot Service not a NodePort" '.slotsvcs[0].spec.type = "ClusterIP"' "is not type NodePort"
+svc_fault "slot Service hides a draining MH" 'del(.slotsvcs[0].spec.publishNotReadyAddresses)' "does not publishNotReadyAddresses"
+svc_fault "slot Service selects another slot" '.slotsvcs[0].spec.selector["dark-tower.io/mh-slot"] = "9"' "does not select"
+svc_fault "slot Service needs a label no MH pod carries" '.slotsvcs[0].spec.selector.tier = "x"' "does not select exactly"
+svc_fault "slot Service misses a template selector label" 'del(.slotsvcs[0].spec.selector.component)' "does not select exactly"
+svc_fault "a Service labelled for a slot that does not exist" '.slotsvcs += [.slotsvcs[0] | .metadata.name = "mh-slot-9" | .metadata.labels["dark-tower.io/mh-slot"] = "9"]' "stray-slot-service"
+svc_fault "slot Service selects every MH" 'del(.slotsvcs[0].spec.selector["dark-tower.io/mh-slot"])' "does not select"
+svc_fault "slot Service has a second port" '.slotsvcs[0].spec.ports += [.slotsvcs[0].spec.ports[0]]' "exactly one port"
+svc_fault "slot Service port is TCP" '.slotsvcs[0].spec.ports[0].protocol = "TCP"' "is not UDP"
+svc_fault "slot Service nodePort is not the slot port" '.slotsvcs[0].spec.ports[0].nodePort = 30999' "nodePort is not the slot port"
+svc_fault "slot Service targets another container port" '.slotsvcs[0].spec.ports[0].targetPort = "health"' "does not target the container port"
 new_case "no-template: non-decimal slot label"
 state_edit '.slotcms[0].metadata.labels["dark-tower.io/mh-slot"] = "a"'
 run_mh list --json

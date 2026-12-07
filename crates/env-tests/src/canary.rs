@@ -24,7 +24,7 @@
 //! Every canary is deleted with a plain `kubectl delete pod --wait` and then
 //! asserted gone. Never `--force --grace-period=0`: a zero-grace force delete
 //! removes the API object while the container may still run, which is exactly
-//! the way to defeat a hostPort lock (ADR-0039 §9). Canaries instead carry
+//! the way to defeat the MH slot lock (ADR-0039 §9). Canaries instead carry
 //! [`CANARY_TERMINATION_GRACE_SECONDS`] so a graceful delete is quick even
 //! though `sh`/`sleep` as PID 1 ignores SIGTERM.
 //!

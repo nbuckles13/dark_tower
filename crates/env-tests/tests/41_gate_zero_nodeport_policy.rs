@@ -1,30 +1,34 @@
 //! Gate zero (story 4 R-27; ADR-0039 Implementation Guidance "First", §7):
-//! the real MH NetworkPolicy is enforced on the UDP hostPort / CNI-portmap
-//! DNAT path the MH slots will use.
+//! the real MH NetworkPolicy is enforced on the UDP NodePort (kube-proxy)
+//! DNAT path the MH slots use. (ADR-0039 §7 was amended on 2026-12-07 from
+//! pod hostPorts to per-slot NodePort Services; the gate moved with it.)
 //!
 //! OWN TEST BINARY, ONE test fn: nothing else runs alongside it, and it holds
-//! node hostPorts 30830/30530 while it runs.
+//! node ports 30830/30530 while it runs.
 //!
 //! # Evidence shape (security ruling)
 //!
 //! The MH policy admits UDP 4434 from ANY source (browsers), so a "disallowed
 //! source" cannot be the test. The gate proves the policy is EVALUATED on the
 //! DNAT path: a never-ready canary selected by the LIVE `networkpolicy/
-//! mh-service` (labels derived from its podSelector, never retyped) gets an
-//! allowed-port datagram and never gets a non-allowed-port one, through the
-//! same hostPorts. A crossover (phase A / phase B swap the hostPorts) makes
-//! each hostPort both deliver and drop, so the only variable is the policy.
+//! mh-service` (labels derived from its podSelector, never retyped), behind
+//! a NodePort Service shaped like a slot's, gets an allowed-port datagram and
+//! never gets a non-allowed-port one, through the same node ports. A
+//! crossover (phase A / phase B swap the node ports) makes each node port
+//! both deliver and drop, so the only variable is the policy.
 //! Attribution: `mh-service` must be the ONLY k8s NetworkPolicy selecting the
 //! canary, and no Calico-native (Global)NetworkPolicy may exist.
 //!
-//! Discriminating power was checked ONCE, by hand, at planning time (NOT
-//! re-run by this test): a pod WITHOUT the MH labels, same hostPorts and
-//! listener, received UDP 9999 — so the drop seen here is the policy's.
+//! Discriminating power was checked by hand (NOT re-run by this test), on the
+//! hostPort path at planning time and again on this NodePort path on
+//! 2026-12-07: a pod WITHOUT the MH labels, behind a NodePort Service on the
+//! same node port with the same listener, received UDP 9999 — so the drop
+//! seen here is the policy's.
 //!
 //! # Scope
 //!
-//! Datagrams go to the canary's NODE IP (`.status.hostIP`) on the hostPort:
-//! node PREROUTING -> CNI-HOSTPORT-DNAT (portmap) -> Calico policy, exactly as
+//! Datagrams go to the canary's NODE IP (`.status.hostIP`) on the node port:
+//! node PREROUTING -> kube-proxy's NodePort DNAT -> Calico policy, exactly as
 //! a host-published datagram arrives. The Kind host-publish leg (host gateway
 //! -> node) is NOT exercised here: 30830/30530 have no Kind mapping (I-2
 //! deleted the old TCP ones). The UDP slot mappings' end-to-end leg is
@@ -33,7 +37,7 @@
 //! # Verdicts
 //!
 //! `GATE0 <token>` (see `env_tests::fixtures::gate_zero::GateZeroError`):
-//! precondition / node-unreachable / control-failed / hostport-delivery-failed
+//! precondition / node-unreachable / control-failed / nodeport-delivery-failed
 //! / bracket-failed / policy-not-enforced / cleanup-failed. Silence on an arm
 //! before its control passes is a FAIL, never a pass.
 //!
@@ -41,17 +45,19 @@
 
 #![cfg(feature = "resilience")]
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use env_tests::canary::{canary_name, graceful_delete_command, short_nonce, CanaryPod};
 use env_tests::fixtures::gate_zero::{
-    canary_manifest, declared_container_ports, derive_policy, drop_window, hostport_claims,
-    leftover_canaries, log_has, log_lines_with_payload_prefix, nodeport_claims, phases,
-    refuse_calico_policies, selecting_policies, selecting_services, slices_serving_ip, string_map,
-    Arm, GateZeroError, Mapping, Phase, PolicyEvidence, ALLOWED_ATTEMPTS, ALLOWED_RECV_WAIT,
-    CANARY_PREFIX, CONTROL_TIMEOUT, DROP_DATAGRAMS, DROP_PORT, HOST_PORTS, LOG_POLL_INTERVAL,
-    LOG_SETTLE, MH_POLICY_NAME, NODE_PROBE_TCP_PORT, NODE_PROBE_TIMEOUT, RUNNING_TIMEOUT,
+    canary_labels, canary_manifest, canary_service_manifest, declared_container_ports,
+    derive_policy, drop_window, hostport_claims, leftover_canaries, log_has,
+    log_lines_with_payload_prefix, nodeport_claims, phases, refuse_calico_policies,
+    selecting_policies, selecting_services, slices_serving_ip, string_map, Arm, GateZeroError,
+    Mapping, Phase, PolicyEvidence, ALLOWED_ATTEMPTS, ALLOWED_RECV_WAIT, CANARY_PREFIX,
+    CONTROL_TIMEOUT, DROP_DATAGRAMS, DROP_PORT, LOG_POLL_INTERVAL, LOG_SETTLE, MH_POLICY_NAME,
+    NODE_PORTS, NODE_PROBE_TCP_PORT, NODE_PROBE_TIMEOUT, RUNNING_TIMEOUT,
 };
 use env_tests::fixtures::kube::kubectl_get_json;
 use env_tests::NAMESPACE;
@@ -87,7 +93,7 @@ fn tail(log: &str) -> String {
 }
 
 #[tokio::test]
-async fn gate_zero_mh_policy_enforced_on_udp_hostport_dnat_path() {
+async fn gate_zero_mh_policy_enforced_on_udp_nodeport_dnat_path() {
     match run_gate().await {
         Ok(summary) => println!("{summary}"),
         Err(e) => panic!("{e}"),
@@ -103,12 +109,15 @@ async fn run_gate() -> GateResult<String> {
 
     let all_policies =
         kubectl_get_json(&["networkpolicy", "-n", NAMESPACE]).map_err(precondition)?;
-    let selecting = selecting_policies(&all_policies, &ev.labels).map_err(precondition)?;
+    // What the canary carries: the policy's labels plus its own (the label
+    // its Service selects on). Every "who selects the canary" check below is
+    // made with the FULL set.
+    let labels = canary_labels(&ev.labels);
+    let selecting = selecting_policies(&all_policies, &labels).map_err(precondition)?;
     if selecting != [MH_POLICY_NAME] {
         return Err(precondition(format!(
-            "the canary labels {:?} are selected by policies {selecting:?}, not exactly \
-             [{MH_POLICY_NAME}]; a drop could not be attributed to the MH policy",
-            ev.labels
+            "the canary labels {labels:?} are selected by policies {selecting:?}, not exactly \
+             [{MH_POLICY_NAME}]; a drop could not be attributed to the MH policy"
         )));
     }
 
@@ -136,7 +145,7 @@ async fn run_gate() -> GateResult<String> {
 
     // --- Never an endpoint: no selecting Service publishes not-ready ------
     let ns_services = kubectl_get_json(&["services", "-n", NAMESPACE]).map_err(precondition)?;
-    let svc_selecting = selecting_services(&ns_services, &ev.labels);
+    let svc_selecting = selecting_services(&ns_services, &labels);
     if let Some((name, _)) = svc_selecting.iter().find(|(_, pnr)| *pnr) {
         return Err(precondition(format!(
             "Service {name} selects the canary labels and sets publishNotReadyAddresses; \
@@ -152,23 +161,23 @@ async fn run_gate() -> GateResult<String> {
     for phase in phases(ev.allowed_udp_port) {
         // Phase B starts only after phase A's canary is asserted NotFound
         // (run_phase returns only after an asserted cleanup).
-        outcomes.push(run_phase(&phase, &ev).await?);
+        outcomes.push(run_phase(&phase, &ev, &labels).await?);
     }
 
     Ok(format!(
         "GATE0 PASS policy-on-DNAT: PASS (phases A+B; networkpolicy/{MH_POLICY_NAME} labels={:?}, \
-         allowed UDP {} delivered and UDP {DROP_PORT} dropped via EACH hostPort {:?}); \
+         allowed UDP {} delivered and UDP {DROP_PORT} dropped via EACH node port {:?}); \
          publish-layer UDP leg: NOT EXERCISED here (43_mh_slot_publish_udp.rs). {}",
         ev.labels,
         ev.allowed_udp_port,
-        HOST_PORTS,
+        NODE_PORTS,
         outcomes.join("; ")
     ))
 }
 
 fn preflight() -> GateResult<()> {
     let all_pods = kubectl_get_json(&["pods", "-A"]).map_err(precondition)?;
-    let claims = hostport_claims(&all_pods, &HOST_PORTS);
+    let claims = hostport_claims(&all_pods, &NODE_PORTS);
     let ns_pods = kubectl_get_json(&["pods", "-n", NAMESPACE]).map_err(precondition)?;
     let leftovers = leftover_canaries(&ns_pods);
     if !leftovers.is_empty() {
@@ -193,24 +202,30 @@ fn preflight() -> GateResult<()> {
     }
     if !claims.is_empty() {
         return Err(precondition(format!(
-            "pods already declare hostPort {HOST_PORTS:?}: {claims:?}"
+            "pods declare {NODE_PORTS:?} as hostPort ({claims:?}); a hostPort DNAT and the \
+             canary Service's NodePort DNAT would both match, so the evidence would be ambiguous"
         )));
     }
     let all_services = kubectl_get_json(&["services", "-A"]).map_err(precondition)?;
-    let np = nodeport_claims(&all_services, &HOST_PORTS);
+    let np = nodeport_claims(&all_services, &NODE_PORTS);
     if !np.is_empty() {
         return Err(precondition(format!(
-            "Services use {HOST_PORTS:?} as nodePort ({np:?}); kube-proxy NodePort DNAT and \
-             the hostPort DNAT would both match, so the evidence would be ambiguous"
+            "Services already use {NODE_PORTS:?} as nodePort ({np:?}); the canary's Service \
+             needs both. A `{CANARY_PREFIX}-*` Service here is a prior run's leftover: \
+             `kubectl delete service <name> -n {NAMESPACE}`"
         )));
     }
     Ok(())
 }
 
-async fn run_phase(phase: &Phase, ev: &PolicyEvidence) -> GateResult<String> {
+async fn run_phase(
+    phase: &Phase,
+    ev: &PolicyEvidence,
+    labels: &BTreeMap<String, String>,
+) -> GateResult<String> {
     let ptag = format!("phase={}", phase.name);
     let name = canary_name(CANARY_PREFIX);
-    let manifest = canary_manifest(&name, NAMESPACE, &ev.labels, phase);
+    let manifest = canary_manifest(&name, NAMESPACE, labels, phase);
     let declared = declared_container_ports(&manifest);
     // No port the policy admits from a restricted source (derived live: MC ->
     // gRPC, Prometheus -> metrics). Declaring the metrics port would make the
@@ -252,16 +267,24 @@ async fn run_phase(phase: &Phase, ev: &PolicyEvidence) -> GateResult<String> {
                 .unwrap_or_else(|e| format!("(events unreadable: {e})"));
                 return Err(precondition_in(
                     &ptag,
-                    format!(
-                        "canary {name} did not start (FailedScheduling here usually means a \
-                 hostPort conflict): {e}\nevents:\n{events}"
-                    ),
+                    format!("canary {name} did not start: {e}\nevents:\n{events}"),
                 ));
             }
         };
 
-    let body = phase_body(&canary, phase, ev).await;
-    let cleanup = canary.cleanup().await;
+    // The canary's Service: created after the pod (it is owned by it), deleted
+    // and asserted gone BEFORE the pod, so phase B finds both node ports free.
+    let body = match create_canary_service(&canary, phase, labels) {
+        Ok(()) => phase_body(&canary, phase, labels).await,
+        Err(e) => Err(precondition_in(&ptag, e)),
+    };
+    let cleanup = match delete_canary_service(canary.name()) {
+        Ok(()) => canary.cleanup().await.map_err(|e| e.to_string()),
+        Err(e) => {
+            let pod = canary.cleanup().await;
+            Err(format!("{e}; canary pod cleanup: {pod:?}"))
+        }
+    };
     match (body, cleanup) {
         (Ok(o), Ok(())) => Ok(o),
         (Ok(_), Err(e)) => Err(GateZeroError::Cleanup(format!("phase={} {e}", phase.name))),
@@ -273,22 +296,103 @@ async fn run_phase(phase: &Phase, ev: &PolicyEvidence) -> GateResult<String> {
     }
 }
 
-async fn phase_body(canary: &CanaryPod, phase: &Phase, ev: &PolicyEvidence) -> GateResult<String> {
+/// `kubectl <verb> -f -` with `manifest` on stdin.
+fn kubectl_stdin(verb: &str, manifest: &serde_json::Value) -> Result<(), String> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("kubectl")
+        .args([verb, "-f", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run kubectl {verb}: {e}"))?;
+    child
+        .stdin
+        .take()
+        .ok_or("kubectl stdin unavailable")?
+        .write_all(manifest.to_string().as_bytes())
+        .map_err(|e| format!("kubectl {verb}: writing the manifest failed: {e}"))?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("kubectl {verb}: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "kubectl {verb} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// Create the canary's NodePort Service (named after, and owned by, the pod).
+fn create_canary_service(
+    canary: &CanaryPod,
+    phase: &Phase,
+    labels: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let pod = kubectl_get_json(&["pod", canary.name(), "-n", NAMESPACE])?;
+    let uid = pod["metadata"]["uid"]
+        .as_str()
+        .ok_or_else(|| format!("canary {} has no uid", canary.name()))?;
+    let svc = canary_service_manifest(canary.name(), NAMESPACE, labels, phase, uid);
+    kubectl_stdin("create", &svc)
+        .map_err(|e| format!("canary Service {} was not created: {e}", canary.name()))
+}
+
+/// Delete the canary's Service and assert it gone (it holds the node ports).
+fn delete_canary_service(name: &str) -> Result<(), String> {
+    let out = std::process::Command::new("kubectl")
+        .args([
+            "delete",
+            "service",
+            name,
+            "-n",
+            NAMESPACE,
+            "--ignore-not-found=true",
+            "--wait=true",
+            "--timeout=30s",
+        ])
+        .output()
+        .map_err(|e| format!("could not run kubectl delete service {name}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "canary Service {name} not deleted: {} — run: kubectl delete service {name} -n {NAMESPACE}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let left = kubectl_get_json(&["services", "-n", NAMESPACE])?;
+    if left["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|s| s["metadata"]["name"] == name)
+    {
+        return Err(format!(
+            "canary Service {name} still exists after its delete"
+        ));
+    }
+    Ok(())
+}
+
+async fn phase_body(
+    canary: &CanaryPod,
+    phase: &Phase,
+    labels: &BTreeMap<String, String>,
+) -> GateResult<String> {
     let ptag = format!("phase={}", phase.name);
     let pod = canary
         .pod_json()
         .await
         .map_err(|e| precondition_in(&ptag, e))?;
 
-    // Exactly the policy's labels; no owner (no ReplicaSet adopted it).
+    // Exactly the policy's labels plus the canary's own; no owner (no
+    // ReplicaSet adopted it).
     let live_labels = string_map(&pod["metadata"]["labels"]);
-    if live_labels != ev.labels {
+    if live_labels != *labels {
         return Err(precondition_in(
             &ptag,
-            format!(
-                "canary labels {live_labels:?} != policy podSelector {:?}",
-                ev.labels
-            ),
+            format!("canary labels {live_labels:?} != the labels it was created with {labels:?}"),
         ));
     }
     if pod["metadata"]["ownerReferences"]
@@ -365,7 +469,7 @@ async fn phase_body(canary: &CanaryPod, phase: &Phase, ev: &PolicyEvidence) -> G
     {
         Ok(rtt) => rtt,
         Err(detail) => {
-            return Err(GateZeroError::HostPortDelivery {
+            return Err(GateZeroError::NodePortDelivery {
                 tag: phase.tag(&phase.allowed),
                 detail: format!("node {host_ip}, pod {}: {detail}", canary.name()),
             })
@@ -376,7 +480,7 @@ async fn phase_body(canary: &CanaryPod, phase: &Phase, ev: &PolicyEvidence) -> G
     let window = drop_window(rtt);
     let per = window / DROP_DATAGRAMS;
     let drop_prefix = format!("ext-{nonce}-{}-d-", phase.name);
-    let target = SocketAddr::new(host_ip, phase.drop.host_port);
+    let target = SocketAddr::new(host_ip, phase.drop.node_port);
     for i in 0..DROP_DATAGRAMS {
         let payload = format!("{drop_prefix}{i}");
         // Fresh socket per datagram: no conntrack entry is reused.
@@ -473,22 +577,26 @@ async fn phase_body(canary: &CanaryPod, phase: &Phase, ev: &PolicyEvidence) -> G
     }
     let slices = kubectl_get_json(&["endpointslices", "-n", NAMESPACE])
         .map_err(|e| precondition_in(&ptag, e))?;
-    let serving = slices_serving_ip(&slices, &pod_ip);
+    // Its own Service publishes it (not-ready addresses, like a slot's); no
+    // OTHER Service may.
+    let serving = slices_serving_ip(&slices, &pod_ip, canary.name());
     if !serving.is_empty() {
         return Err(precondition_in(
             &ptag,
-            format!("canary IP {pod_ip} is a ready/serving endpoint in {serving:?}"),
+            format!(
+                "canary IP {pod_ip} is a ready/serving endpoint of another Service, in {serving:?}"
+            ),
         ));
     }
 
     let summary = format!(
-        "phase={} node={host_ip} pod={}: hostport {} -> {} delivered (rtt {rtt:?}, bracketed), \
-         hostport {} -> {} dropped ({DROP_DATAGRAMS} datagrams over {window:?})",
+        "phase={} node={host_ip} pod={}: nodeport {} -> {} delivered (rtt {rtt:?}, bracketed), \
+         nodeport {} -> {} dropped ({DROP_DATAGRAMS} datagrams over {window:?})",
         phase.name,
         canary.name(),
-        phase.allowed.host_port,
+        phase.allowed.node_port,
         phase.allowed.container_port,
-        phase.drop.host_port,
+        phase.drop.node_port,
         phase.drop.container_port,
     );
     eprintln!("[gate0] {summary}");
@@ -508,7 +616,7 @@ async fn allowed_arm(
     prefix: &str,
 ) -> Result<Duration, String> {
     let m: Mapping = phase.allowed;
-    let target = SocketAddr::new(host_ip, m.host_port);
+    let target = SocketAddr::new(host_ip, m.node_port);
     for i in 0..ALLOWED_ATTEMPTS {
         let payload = format!("{prefix}-{i}");
         let sock = fresh_socket().await.map_err(|e| e.to_string())?;

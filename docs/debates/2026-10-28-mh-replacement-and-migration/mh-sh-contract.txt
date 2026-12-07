@@ -29,6 +29,7 @@ O-4 MERGED CONTRACT (infrastructure + test; incorporates the GC and ops asks): i
    - list takes no lock.
    - [I-5 amendment, Lead-approved] pod_ip (the pod's .status.podIP, null when there is no pod) is additive under schema_version 1; T-1 pins MH Prometheus series by instance=<pod_ip>:8083 (the mh-service scrape job has no `pod` label). Every --json object carries "ok".
    - CLUSTER-SIDE INTERFACE (produced by deploy.sh in I-2; restated in mh.sh's header): ConfigMap `mh-template` (dark-tower) with data keys deployment.json (the rendered Deployment as JSON), revision, baseline; per-slot ConfigMaps labelled dark-tower.io/mh-slot=<k> with keys MH_WEBTRANSPORT_ADVERTISE_ADDRESS and MH_HOST_PORT, exactly one per slot value (a duplicate is no-template).
+   - [ADR-0039 §7 amendment, 2026-12-07] The slot's port is published by a per-slot NodePort Service labelled dark-tower.io/mh-slot=<k> (deploy.sh renders it; mh.sh creates and deletes none): exactly one per slot, type NodePort, publishNotReadyAddresses, selecting the slot label, ONE port: UDP, nodePort = MH_HOST_PORT, targetPort = the container port NAME `webtransport`. A missing or different one is no-template. mh.sh no longer sets a pod hostPort; the slot lock is a required pod anti-affinity on the slot label that mh.sh adds per slot.
 
 5. VERBS.
    - up [--slot k] [--owner ID] --json prints its slot's list entry plus "created": bool.
@@ -52,7 +53,7 @@ O-4 MERGED CONTRACT (infrastructure + test; incorporates the GC and ops asks): i
    - drain of an MH with a different owner gives foreign-owner unless --force.
    - Mutations (up, drain, each upgrade step) take a coordination.k8s.io Lease `mh-pool` in dark-tower: an atomic create with holder and expiry, reclaimed only after expiry. This closes the concurrent-drain race that could remove the last serving MH.
    - The Lease covers ONLY the decision plus create/delete call (seconds). The Ready/gone waits happen outside it, so BUSY is rare and short. The fixture retries BUSY within a bound.
-   - The AlreadyExists check plus the hostPort lock remain as backstops.
+   - The AlreadyExists check plus the slot lock (the pod anti-affinity; originally the hostPort) remain as backstops.
 
 7. SHARED CLUSTERS.
    - Allocation and drain are safe under concurrency.

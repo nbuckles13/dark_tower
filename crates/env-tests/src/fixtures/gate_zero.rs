@@ -1,11 +1,16 @@
 //! Gate zero (ADR-0039 Implementation Guidance "First", story 4 R-27): the
-//! PURE parts of the env-test `tests/41_gate_zero_hostport_policy.rs`.
+//! PURE parts of the env-test `tests/41_gate_zero_nodeport_policy.rs`.
 //!
-//! The gate proves the REAL MH NetworkPolicy is evaluated on the hostPort /
-//! CNI-portmap DNAT path the MH slots will use: a canary selected by the live
-//! `networkpolicy/mh-service` gets a datagram on the policy-allowed UDP port
-//! and never gets one on a non-allowed port, through the same two hostPorts
-//! (a crossover: each hostPort both delivers and drops across two phases).
+//! The gate proves the REAL MH NetworkPolicy is evaluated on the NodePort
+//! (kube-proxy) DNAT path the MH slots use: a canary selected by the live
+//! `networkpolicy/mh-service`, behind a NodePort Service of the same shape as
+//! a slot's (`publishNotReadyAddresses`, UDP, selecting one pod), gets a
+//! datagram on the policy-allowed UDP port and never gets one on a
+//! non-allowed port, through the same two node ports (a crossover: each node
+//! port both delivers and drops across two phases).
+//!
+//! (ADR-0039 §7 was amended on 2026-12-07 from pod hostPorts to per-slot
+//! NodePort Services; this gate moved with it.)
 //!
 //! Everything here is hermetic and unit-tested (Layer 4): policy derivation,
 //! selector matching, collision/endpoint checks, the canary manifest, the log
@@ -34,21 +39,36 @@ pub const CANARY_PREFIX: &str = "gate-zero-canary";
 /// on `container="mh-service"`.
 pub const CANARY_CONTAINER: &str = "gate-zero-canary";
 
-/// The two node hostPorts: the retired MH-0 health / gRPC Kind containerPorts
+/// The two node ports: the retired MH-0 health / gRPC Kind containerPorts
 /// (story 4 I-2 deleted their extraPortMappings), with nothing listening
 /// behind them and outside the MH slot range. The gate sends to them on the
 /// NODE IP directly, so no Kind mapping is on its path; the host-publish UDP
 /// leg of the real slots is `tests/43_mh_slot_publish_udp.rs`. Preflight
-/// asserts no pod declares them as hostPort and no Service uses them as a
-/// nodePort.
-pub const HOST_PORTS: [u16; 2] = [30830, 30530];
+/// asserts no pod declares them as hostPort and no Service already uses them
+/// as a nodePort.
+pub const NODE_PORTS: [u16; 2] = [30830, 30530];
+
+/// The label that makes the canary's Service select the canary and ONLY the
+/// canary (the policy's own labels are every MH pod's). Its value is constant:
+/// one canary exists at a time (the leftover preflight). No policy and no
+/// other Service selects on it; both are asserted live.
+pub const CANARY_LABEL_KEY: &str = "dark-tower.io/gate-zero-canary";
+pub const CANARY_LABEL_VALUE: &str = "true";
+
+/// The canary's labels: the live policy's `matchLabels` plus the canary's own.
+#[must_use]
+pub fn canary_labels(policy_labels: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut labels = policy_labels.clone();
+    labels.insert(CANARY_LABEL_KEY.to_string(), CANARY_LABEL_VALUE.to_string());
+    labels
+}
 
 /// The drop-arm container port: in NO MH policy ingress rule (asserted live).
 pub const DROP_PORT: u16 = 9999;
 
 /// Kind's control-plane node serves the API on 6443 inside the node; a bounded
 /// TCP connect to `<hostIP>:6443` is the runner->node reachability
-/// precondition (it does NOT prove UDP; see [`GateZeroError::HostPortDelivery`]).
+/// precondition (it does NOT prove UDP; see [`GateZeroError::NodePortDelivery`]).
 /// ASSUMES the canary's node is the single Kind control-plane node.
 pub const NODE_PROBE_TCP_PORT: u16 = 6443;
 
@@ -58,7 +78,7 @@ pub const NODE_PROBE_TCP_PORT: u16 = 6443;
 // ---------------------------------------------------------------------------
 
 /// Bound on the canary reaching Running with its container started (includes
-/// scheduling; a hostPort conflict shows here as Pending).
+/// scheduling).
 pub const RUNNING_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bound on a listener's self-send control line appearing in the canary log.
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -107,7 +127,7 @@ pub const fn worst_case_phase() -> Duration {
 
 /// The canary's `activeDeadlineSeconds`: >= 2x the worst-case phase, so it
 /// can never fire mid-arm (which would read as drop-arm silence), yet a leaked
-/// canary still terminates itself and frees the hostPorts.
+/// canary still terminates itself.
 #[must_use]
 pub const fn active_deadline_seconds() -> u64 {
     2 * worst_case_phase().as_secs() + DEADLINE_MARGIN.as_secs()
@@ -139,10 +159,10 @@ impl fmt::Display for Arm {
     }
 }
 
-/// One hostPort -> containerPort mapping in a phase.
+/// One nodePort -> containerPort mapping in a phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mapping {
-    pub host_port: u16,
+    pub node_port: u16,
     pub container_port: u16,
     pub arm: Arm,
 }
@@ -156,42 +176,42 @@ pub struct Phase {
 }
 
 impl Phase {
-    /// `phase=A hostport=.. container_port=..` for every GATE0 line.
+    /// `phase=A nodeport=.. container_port=..` for every GATE0 line.
     #[must_use]
     pub fn tag(&self, m: &Mapping) -> String {
         format!(
-            "phase={} hostport={} container_port={}",
-            self.name, m.host_port, m.container_port
+            "phase={} nodeport={} container_port={}",
+            self.name, m.node_port, m.container_port
         )
     }
 }
 
-/// The crossover: phase A maps HOST_PORTS[0]->allowed, HOST_PORTS[1]->drop;
-/// phase B swaps them. Each hostPort therefore both delivers and drops, so
+/// The crossover: phase A maps NODE_PORTS[0]->allowed, NODE_PORTS[1]->drop;
+/// phase B swaps them. Each node port therefore both delivers and drops, so
 /// the only variable between arms is the container port — i.e. the policy.
 #[must_use]
 pub fn phases(allowed_port: u16) -> [Phase; 2] {
-    let m = |host_port, container_port, arm| Mapping {
-        host_port,
+    let m = |node_port, container_port, arm| Mapping {
+        node_port,
         container_port,
         arm,
     };
     [
         Phase {
             name: 'A',
-            allowed: m(HOST_PORTS[0], allowed_port, Arm::Allowed),
-            drop: m(HOST_PORTS[1], DROP_PORT, Arm::Drop),
+            allowed: m(NODE_PORTS[0], allowed_port, Arm::Allowed),
+            drop: m(NODE_PORTS[1], DROP_PORT, Arm::Drop),
         },
         Phase {
             name: 'B',
-            allowed: m(HOST_PORTS[1], allowed_port, Arm::Allowed),
-            drop: m(HOST_PORTS[0], DROP_PORT, Arm::Drop),
+            allowed: m(NODE_PORTS[1], allowed_port, Arm::Allowed),
+            drop: m(NODE_PORTS[0], DROP_PORT, Arm::Drop),
         },
     ]
 }
 
 /// Gate-zero verdict classes. Each message starts with the greppable
-/// `GATE0 <token>`; the token alone tells a portmap/transport fault from a
+/// `GATE0 <token>`; the token alone tells a NodePort/transport fault from a
 /// policy fault from an environment fault.
 #[derive(Debug, thiserror::Error)]
 pub enum GateZeroError {
@@ -214,15 +234,15 @@ pub enum GateZeroError {
     },
     /// Allowed arm silent with controls green.
     #[error(
-        "GATE0 hostport-delivery-failed {tag}: {detail}. The listener control passed, so the \
-         datagram did not reach the pod via the hostPort/portmap DNAT. This is NOT a policy \
-         result. NOTE: the runner->node UDP leg is NOT independently controlled (only TCP \
-         reachability is probed) — the Lead must diagnose before adopting the fallback. Check \
-         that the Calico CNI chain includes `portmap`: `kubectl get configmap calico-config -n \
-         kube-system -o jsonpath='{{.data.cni_network_config}}' | grep portmap` (on the host: \
-         `docker|podman exec <node> cat /etc/cni/net.d/10-calico.conflist`)."
+        "GATE0 nodeport-delivery-failed {tag}: {detail}. The listener control passed, so the \
+         datagram did not reach the pod via the canary Service's NodePort DNAT. This is NOT a \
+         policy result. NOTE: the runner->node UDP leg is NOT independently controlled (only \
+         TCP reachability is probed). Check that the canary's Service has the canary as an \
+         endpoint (`kubectl get endpointslices -n dark-tower`), that kube-proxy is running \
+         (`kubectl get pods -n kube-system -l k8s-app=kube-proxy`), and that the node ports are \
+         inside the apiserver's --service-node-port-range (infra/kind/kind-config.yaml)."
     )]
-    HostPortDelivery { tag: String, detail: String },
+    NodePortDelivery { tag: String, detail: String },
     /// The final allowed datagram after the drop window did not echo.
     #[error(
         "GATE0 bracket-failed {tag}: {detail}. The allowed arm stopped delivering after the \
@@ -474,14 +494,16 @@ pub fn selecting_services(list: &Value, labels: &BTreeMap<String, String>) -> Ve
         .collect()
 }
 
-/// EndpointSlices (an `EndpointSliceList`) listing `ip` as ready or serving:
-/// slice names.
+/// EndpointSlices (an `EndpointSliceList`) listing `ip` as ready or serving,
+/// other than those of Service `own_service` (the canary's own, which
+/// publishes it on purpose): slice names.
 #[must_use]
-pub fn slices_serving_ip(list: &Value, ip: &str) -> Vec<String> {
+pub fn slices_serving_ip(list: &Value, ip: &str, own_service: &str) -> Vec<String> {
     list["items"]
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|s| s["metadata"]["labels"]["kubernetes.io/service-name"] != own_service)
         .filter(|s| {
             s["endpoints"].as_array().into_iter().flatten().any(|e| {
                 let has_ip = e["addresses"]
@@ -653,10 +675,12 @@ pub fn refuse_calico_policies(kind: &str, list: &Value) -> Result<(), String> {
     ))
 }
 
-/// The canary Pod for one phase. Labels = EXACTLY `labels` (the live policy's
-/// matchLabels; no `dark-tower.io/mh-slot`, so no MH pool ReplicaSet — whose
-/// selector adds that label — adopts it). A readiness probe that cannot pass keeps
-/// it out of every Service's ready endpoints. Only the two UDP ports.
+/// The canary Pod for one phase. Labels = EXACTLY `labels`
+/// ([`canary_labels`]: the live policy's matchLabels plus the canary's own; no
+/// `dark-tower.io/mh-slot`, so no MH pool ReplicaSet — whose selector adds
+/// that label — adopts it and no slot Service selects it). A readiness probe
+/// that cannot pass keeps it out of every OTHER Service's ready endpoints.
+/// Only the two UDP ports, and no hostPort.
 #[must_use]
 pub fn canary_manifest(
     name: &str,
@@ -670,7 +694,6 @@ pub fn canary_manifest(
         .map(|m| {
             json!({
                 "containerPort": m.container_port,
-                "hostPort": m.host_port,
                 "protocol": "UDP",
             })
         })
@@ -691,6 +714,55 @@ pub fn canary_manifest(
         }),
         active_deadline_seconds(),
     )
+}
+
+/// The canary's NodePort Service for one phase: the shape of an MH slot's
+/// Service (`infra/kind/scripts/deploy.sh:render_env_overlay`) — NodePort,
+/// UDP, `publishNotReadyAddresses` (the canary is never Ready), selecting one
+/// pod — with the phase's two mappings as its ports. Owned by the canary pod
+/// (`owner_uid`), so a canary that is deleted without the test's own cleanup
+/// takes its Service, and the two node ports, with it.
+#[must_use]
+pub fn canary_service_manifest(
+    name: &str,
+    namespace: &str,
+    labels: &BTreeMap<String, String>,
+    phase: &Phase,
+    owner_uid: &str,
+) -> Value {
+    let ports: Vec<Value> = [phase.allowed, phase.drop]
+        .iter()
+        .map(|m| {
+            json!({
+                "name": m.arm.to_string(),
+                "protocol": "UDP",
+                "port": m.container_port,
+                "targetPort": m.container_port,
+                "nodePort": m.node_port,
+            })
+        })
+        .collect();
+    json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": { CANARY_LABEL_KEY: CANARY_LABEL_VALUE },
+            "ownerReferences": [{
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "name": name,
+                "uid": owner_uid,
+            }],
+        },
+        "spec": {
+            "type": "NodePort",
+            "publishNotReadyAddresses": true,
+            "selector": labels,
+            "ports": ports,
+        },
+    })
 }
 
 /// Every containerPort a manifest declares.
@@ -844,23 +916,33 @@ mod tests {
     fn not_ready_endpoints_are_not_serving() {
         let list = json!({"items": [{"metadata": {"name": "s1"}, "endpoints": [
             {"addresses": ["1.2.3.4"], "conditions": {"ready": false, "serving": false}}]}]});
-        assert!(slices_serving_ip(&list, "1.2.3.4").is_empty());
+        assert!(slices_serving_ip(&list, "1.2.3.4", "own").is_empty());
         let list = json!({"items": [{"metadata": {"name": "s1"}, "endpoints": [
             {"addresses": ["1.2.3.4"], "conditions": {"ready": false, "serving": true}}]}]});
-        assert_eq!(slices_serving_ip(&list, "1.2.3.4"), vec!["s1"]);
+        assert_eq!(slices_serving_ip(&list, "1.2.3.4", "own"), vec!["s1"]);
+        // The canary's own Service publishes it on purpose; any other slice counts.
+        let list = json!({"items": [
+            {"metadata": {"name": "own-abc", "labels": {"kubernetes.io/service-name": "own"}}, "endpoints": [
+                {"addresses": ["1.2.3.4"], "conditions": {"ready": true, "serving": true}}]},
+            {"metadata": {"name": "other-abc", "labels": {"kubernetes.io/service-name": "other"}}, "endpoints": [
+                {"addresses": ["1.2.3.4"], "conditions": {"ready": true, "serving": true}}]}]});
+        assert_eq!(
+            slices_serving_ip(&list, "1.2.3.4", "own"),
+            vec!["other-abc"]
+        );
     }
 
     #[test]
     fn collisions_are_found() {
         let pods = json!({"items": [{"metadata": {"namespace": "n", "name": "p"},
             "spec": {"containers": [{"ports": [{"containerPort": 1, "hostPort": 30530}]}]}}]});
-        assert_eq!(hostport_claims(&pods, &HOST_PORTS), vec!["n/p"]);
+        assert_eq!(hostport_claims(&pods, &NODE_PORTS), vec!["n/p"]);
         let svcs = json!({"items": [{"metadata": {"namespace": "n", "name": "s"},
             "spec": {"ports": [{"nodePort": 30830}]}}]});
-        assert_eq!(nodeport_claims(&svcs, &HOST_PORTS), vec!["n/s"]);
+        assert_eq!(nodeport_claims(&svcs, &NODE_PORTS), vec!["n/s"]);
         let none = json!({"items": [{"metadata": {"namespace": "n", "name": "s"},
             "spec": {"ports": [{"nodePort": 31999}]}}]});
-        assert!(nodeport_claims(&none, &HOST_PORTS).is_empty());
+        assert!(nodeport_claims(&none, &NODE_PORTS).is_empty());
     }
 
     #[test]
@@ -893,11 +975,11 @@ mod tests {
     }
 
     #[test]
-    fn the_crossover_uses_each_host_port_for_both_arms() {
+    fn the_crossover_uses_each_node_port_for_both_arms() {
         let [a, b] = phases(4434);
-        assert_eq!(a.allowed.host_port, b.drop.host_port);
-        assert_eq!(a.drop.host_port, b.allowed.host_port);
-        assert_ne!(a.allowed.host_port, a.drop.host_port);
+        assert_eq!(a.allowed.node_port, b.drop.node_port);
+        assert_eq!(a.drop.node_port, b.allowed.node_port);
+        assert_ne!(a.allowed.node_port, a.drop.node_port);
         for p in [&a, &b] {
             assert_eq!(p.allowed.container_port, 4434);
             assert_eq!(p.drop.container_port, DROP_PORT);
@@ -921,6 +1003,43 @@ mod tests {
         assert_eq!(m["metadata"]["labels"], json!({"app": "mh-service"}));
         assert_eq!(m["spec"]["containers"][0]["name"], CANARY_CONTAINER);
         assert!(m["metadata"].get("annotations").is_none());
+        // No hostPort: a UDP hostPort is exactly what the slots stopped using.
+        assert!(!m.to_string().contains("hostPort"));
+    }
+
+    #[test]
+    fn the_canary_service_has_a_slot_services_shape_and_selects_only_the_canary() {
+        let policy: BTreeMap<String, String> =
+            [("app".to_string(), "mh-service".to_string())].into();
+        let labels = canary_labels(&policy);
+        assert_eq!(labels.len(), policy.len() + 1);
+        assert_eq!(labels[CANARY_LABEL_KEY], CANARY_LABEL_VALUE);
+        let [a, b] = phases(4434);
+        let s = canary_service_manifest("gate-zero-canary-x", "ns", &labels, &a, "uid-1");
+        assert_eq!(s["spec"]["type"], "NodePort");
+        assert_eq!(s["spec"]["publishNotReadyAddresses"], true);
+        assert_eq!(s["spec"]["selector"], json!(labels));
+        assert_eq!(
+            s["spec"]["ports"],
+            json!([
+                {"name": "allowed", "protocol": "UDP", "port": 4434, "targetPort": 4434, "nodePort": NODE_PORTS[0]},
+                {"name": "drop", "protocol": "UDP", "port": DROP_PORT, "targetPort": DROP_PORT, "nodePort": NODE_PORTS[1]},
+            ])
+        );
+        assert_eq!(s["metadata"]["ownerReferences"][0]["uid"], "uid-1");
+        assert_eq!(
+            s["metadata"]["ownerReferences"][0]["name"],
+            "gate-zero-canary-x"
+        );
+        // A Service that needs the canary's label never selects an MH pod.
+        let mh_pod = policy.clone();
+        let list = json!({"items": [s]});
+        assert!(selecting_services(&list, &mh_pod).is_empty());
+        assert_eq!(selecting_services(&list, &labels).len(), 1);
+        // Phase B swaps the node ports.
+        let s = canary_service_manifest("n", "ns", &labels, &b, "u");
+        assert_eq!(s["spec"]["ports"][0]["nodePort"], NODE_PORTS[1]);
+        assert_eq!(s["spec"]["ports"][1]["nodePort"], NODE_PORTS[0]);
     }
 
     #[test]
@@ -954,7 +1073,7 @@ mod tests {
 
     #[test]
     fn verdict_tokens_are_distinct_and_greppable() {
-        let t = "phase=A hostport=30830 container_port=4434".to_string();
+        let t = "phase=A nodeport=30830 container_port=4434".to_string();
         let msgs = [
             GateZeroError::Precondition("x".into()).to_string(),
             GateZeroError::NodeUnreachable("x".into()).to_string(),
@@ -964,7 +1083,7 @@ mod tests {
                 detail: "x".into(),
             }
             .to_string(),
-            GateZeroError::HostPortDelivery {
+            GateZeroError::NodePortDelivery {
                 tag: t.clone(),
                 detail: "x".into(),
             }

@@ -513,7 +513,7 @@ fi
 # per-instance ConfigMap generator sources (infra/services/mc-service/mc-N-config.env),
 # the SSoT for those values; for MH read LIVE from the pool
 # (`infra/kind/scripts/mh.sh list --json`: MH has no fixed instances, every MH
-# owns a hostPort slot and its address comes from that slot's ConfigMap). Two
+# owns an address slot and its address comes from that slot's ConfigMap). Two
 # failure modes this catches that the AC/GC TCP probes above cannot: nothing
 # published on the MC/MH WT port, and an IPv4/IPv6 loopback family mismatch.
 #

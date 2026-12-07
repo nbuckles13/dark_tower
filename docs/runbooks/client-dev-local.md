@@ -76,7 +76,7 @@ wrong on the other.
 │  ┌────────────────────────── WSL2 ──────────────────────────────────────┐  │
 │  │                                                                       │  │
 │  │  Vite dev server  :5173  ──proxy──►  AC :8443  ·  GC :8444 (TCP)     │  │
-│  │  podman rootlessport ──► Kind node ──► NodePorts/hostPorts ──► pods  │  │
+│  │  podman rootlessport ──► Kind node ──► NodePorts ────────────► pods  │  │
 │  │  kubectl · cargo · pnpm · env-tests · tcpdump · ss                   │  │
 │  │                                                                       │  │
 │  │  reads: /etc/hosts   (a DIFFERENT file from the one Chrome reads)     │  │

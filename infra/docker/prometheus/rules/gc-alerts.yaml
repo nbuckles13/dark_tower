@@ -180,7 +180,7 @@ groups:
       #
       # WHAT IT MEANS: two LIVE MH processes share one client-facing address
       # and evict each other's registration. Provisioning broke the
-      # one-process-per-address rule (the hostPort lock was defeated, almost
+      # one-process-per-address rule (the slot lock was defeated, almost
       # always by a force-delete). Handler identity is self-asserted (shared MH
       # OAuth client), so the second process may also be anything presenting
       # the MH service credential - do not read it as purely a misconfiguration.

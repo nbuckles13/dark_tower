@@ -4,8 +4,8 @@
 //! # Rule 3 — no MH workload in the environment-root apply set
 //!
 //! The ONE MH template reaches the cluster only as ConfigMap `mh-template`,
-//! which `mh.sh` instantiates per hostPort slot. A Deployment of it in the root
-//! apply set would be an MH with no slot: no hostPort lock, an unrewritten
+//! which `mh.sh` instantiates per address slot. A Deployment of it in the root
+//! apply set would be an MH with no slot: no slot lock, an unrewritten
 //! advertise reference, and a second process GC could register. The guard does
 //! not re-derive the apply set: it runs deploy.sh's own
 //! `env_root_apply_list` (what `apply_env_root` applies) over deploy.sh's own
@@ -29,6 +29,9 @@
 //! * the per-slot advertise-address ConfigMaps (label `MH_SLOT_LABEL`, from the
 //!   wrapper render): one per slot, `MH_HOST_PORT` and
 //!   `MH_WEBTRANSPORT_ADVERTISE_ADDRESS` equal to the slot table's;
+//! * the per-slot Services (same label, same render) that publish each slot's
+//!   port: one per slot, applied, a `NodePort` whose single port's `nodePort`
+//!   is the slot table's port and that selects its own slot label;
 //! * GC's RegisterMH allowlists as GC actually receives them (the rendered
 //!   ConfigMap carrying them, after deploy.sh's merge):
 //!   `GC_MH_WT_ALLOWED_PORTS` == the slot ports, `GC_MH_WT_ALLOWED_HOSTS` == the
@@ -371,7 +374,7 @@ pub fn check_apply_set(
                     format!(
                         "{what} is an MH workload ({}) in the environment-root apply set \
                             (deploy.sh:env_root_apply_list); MH reaches the cluster only as \
-                            ConfigMap mh-template, instantiated per hostPort slot by mh.sh",
+                            ConfigMap mh-template, instantiated per address slot by mh.sh",
                         if by_label {
                             "pod labels match the MH template's \
                             selector"
@@ -693,6 +696,113 @@ fn slot_configmap_drift(
     }
 }
 
+/// One slot Service per slot, applied: a `NodePort` publishing the slot table's
+/// port for the pod carrying that slot's label. (`mh.sh` re-checks the live
+/// objects, and the rest of their shape, before it creates anything.)
+fn slot_service_drift(
+    out: &mut Vec<SlotFinding>,
+    probe: &ProbeOutput,
+    want_ids: &BTreeSet<String>,
+    slot_label: &str,
+    template_name: &str,
+) {
+    // What mh.sh selects each MH by: the template's selector labels (the slot
+    // label is added per slot). A missing template is rule 3's finding.
+    let template_selector = the_template(&probe.render, template_name)
+        .ok()
+        .and_then(|t| t.pointer("/spec/selector/matchLabels"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let is_slot_svc = |d: &&Value| kind_of(d) == "Service" && label_of(d, slot_label).is_some();
+    let slot_svcs: Vec<&Value> = probe.render.iter().filter(is_slot_svc).collect();
+    let svc_ids: BTreeSet<String> = slot_svcs
+        .iter()
+        .filter_map(|d| label_of(d, slot_label))
+        .map(str::to_string)
+        .collect();
+    let svc_side = format!("slot Services (label {slot_label})");
+    if !nonempty(out, &svc_side, &svc_ids) {
+        return;
+    }
+    if svc_ids.len() != slot_svcs.len() {
+        drift_finding(
+            out,
+            format!("two slot Services carry the same {slot_label} value"),
+        );
+    }
+    drift(
+        out,
+        "slot ids",
+        &format!("K from {PORTS_RS}"),
+        want_ids,
+        &svc_side,
+        &svc_ids,
+    );
+    let applied: BTreeSet<String> = probe
+        .apply
+        .iter()
+        .filter(is_slot_svc)
+        .filter_map(|d| label_of(d, slot_label))
+        .map(str::to_string)
+        .collect();
+    drift(
+        out,
+        "slot Services applied",
+        "rendered",
+        &svc_ids,
+        APPLY_SET,
+        &applied,
+    );
+    for row in &probe.slots {
+        let k = row.slot.to_string();
+        let Some(svc) = slot_svcs
+            .iter()
+            .find(|d| label_of(d, slot_label) == Some(k.as_str()))
+        else {
+            continue; // reported by the id drift above
+        };
+        let name = name_of(svc);
+        if svc.pointer("/spec/type").and_then(Value::as_str) != Some("NodePort") {
+            drift_finding(
+                out,
+                format!("slot {k}: Service {name} is not type NodePort"),
+            );
+        }
+        let mut want_selector = template_selector.clone();
+        want_selector.insert(slot_label.to_string(), Value::String(k.clone()));
+        if svc.pointer("/spec/selector").and_then(Value::as_object) != Some(&want_selector) {
+            drift_finding(
+                out,
+                format!(
+                    "slot {k}: Service {name} does not select exactly the MH template's \
+                    selector labels plus {slot_label}={k} (it would reach no MH, or another \
+                    slot's)"
+                ),
+            );
+        }
+        let node_ports: Vec<Option<u64>> = svc
+            .pointer("/spec/ports")
+            .and_then(Value::as_array)
+            .map(|ps| {
+                ps.iter()
+                    .map(|p| p.get("nodePort").and_then(Value::as_u64))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if node_ports != [Some(row.port)] {
+            drift_finding(
+                out,
+                format!(
+                    "slot {k}: {SLOT_TABLE} port = {} but Service {name}'s nodePort(s) = \
+                    {node_ports:?} (exactly one port, its nodePort the slot's)",
+                    row.port
+                ),
+            );
+        }
+    }
+}
+
 fn slot_ports(probe: &ProbeOutput) -> BTreeSet<String> {
     probe.slots.iter().map(|r| r.port.to_string()).collect()
 }
@@ -938,6 +1048,7 @@ pub fn check_slot_drift(
     static_kind_config_drift(&mut out, tree, probe, &want_ids, &marker);
     tmpl_drift(&mut out, tree, &marker);
     slot_configmap_drift(&mut out, probe, &want_ids, slot_label);
+    slot_service_drift(&mut out, probe, &want_ids, slot_label, template_name);
     if let Some(gc) = gc_configmap(&mut out, &probe.render) {
         gc_env_ref_drift(&mut out, &probe.render, name_of(gc));
         gc_allowlist_drift(&mut out, probe, gc);
@@ -1118,6 +1229,13 @@ mod tests {
             "data": {"MH_HOST_PORT": port.to_string(), "MH_WEBTRANSPORT_ADVERTISE_ADDRESS": format!("https://127.0.0.1:{port}")}})
     }
 
+    fn slot_svc(k: u64, port: u64) -> Value {
+        json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": format!("mh-slot-{k}"), "labels": {"app": "mh-service", "dark-tower.io/mh-slot": k.to_string()}},
+            "spec": {"type": "NodePort", "publishNotReadyAddresses": true,
+                "selector": {"app": "mh-service", "component": "media", "dark-tower.io/mh-slot": k.to_string()},
+                "ports": [{"name": "webtransport", "protocol": "UDP", "port": port, "targetPort": "webtransport", "nodePort": port}]}})
+    }
+
     fn gc_cm() -> Value {
         json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "gc-service-config-h"},
             "data": {"GC_MH_WT_ALLOWED_HOSTS": "127.0.0.1", "GC_MH_WT_ALLOWED_PORTS": "4440,4441"}})
@@ -1141,8 +1259,18 @@ mod tests {
             slot_cm(1, 4441),
             gc_cm(),
             gc_deployment(),
+            // Appended, so the indices the tests below address stay put.
+            slot_svc(0, 4440),
+            slot_svc(1, 4441),
         ];
-        let apply = vec![slot_cm(0, 4440), slot_cm(1, 4441), gc_cm(), gc_deployment()];
+        let apply = vec![
+            slot_cm(0, 4440),
+            slot_cm(1, 4441),
+            gc_cm(),
+            gc_deployment(),
+            slot_svc(0, 4440),
+            slot_svc(1, 4441),
+        ];
         ProbeOutput {
             slots: vec![
                 SlotRow {
@@ -1316,6 +1444,75 @@ mod tests {
             SLOT_TABLE_DRIFT_RULE_ID,
             "slot ConfigMaps applied",
         );
+    }
+
+    #[test]
+    fn slot_without_its_service_fails() {
+        let mut p = probe();
+        p.render.retain(|d| name_of(d) != "mh-slot-1");
+        p.apply.retain(|d| name_of(d) != "mh-slot-1");
+        assert_finding(
+            &check(&tree(), &p),
+            SLOT_TABLE_DRIFT_RULE_ID,
+            "slot Services (label dark-tower.io/mh-slot) = {0}",
+        );
+        let mut none = probe();
+        none.render.retain(|d| kind_of(d) != "Service");
+        assert_finding(
+            &check(&tree(), &none),
+            VACUOUS_RULE_ID,
+            "slot Services (label dark-tower.io/mh-slot)",
+        );
+    }
+
+    #[test]
+    fn slot_service_not_applied_fails() {
+        let mut p = probe();
+        p.apply.retain(|d| name_of(d) != "mh-slot-1");
+        assert_finding(
+            &check(&tree(), &p),
+            SLOT_TABLE_DRIFT_RULE_ID,
+            "slot Services applied",
+        );
+    }
+
+    #[test]
+    fn slot_service_shape_drift_fails() {
+        let at = |p: &ProbeOutput| {
+            p.render
+                .iter()
+                .position(|d| name_of(d) == "mh-slot-1")
+                .unwrap()
+        };
+        let mut port = probe();
+        let i = at(&port);
+        port.render[i]["spec"]["ports"][0]["nodePort"] = json!(4442);
+        assert_finding(
+            &check(&tree(), &port),
+            SLOT_TABLE_DRIFT_RULE_ID,
+            "slot 1: deploy.sh:mh_slot_table port = 4441 but Service mh-slot-1's nodePort(s) = [Some(4442)]",
+        );
+        let mut kind = probe();
+        kind.render[i]["spec"]["type"] = json!("ClusterIP");
+        assert_finding(
+            &check(&tree(), &kind),
+            SLOT_TABLE_DRIFT_RULE_ID,
+            "Service mh-slot-1 is not type NodePort",
+        );
+        for selector in [
+            json!({"app": "mh-service", "component": "media"}),
+            json!({"app": "mh-service", "component": "media", "dark-tower.io/mh-slot": "0"}),
+            json!({"app": "mh-service", "dark-tower.io/mh-slot": "1"}),
+            json!({"app": "mh-service", "component": "media", "dark-tower.io/mh-slot": "1", "tier": "x"}),
+        ] {
+            let mut sel = probe();
+            sel.render[i]["spec"]["selector"] = selector;
+            assert_finding(
+                &check(&tree(), &sel),
+                SLOT_TABLE_DRIFT_RULE_ID,
+                "Service mh-slot-1 does not select exactly",
+            );
+        }
     }
 
     fn with_gc(key: &str, val: &str) -> ProbeOutput {

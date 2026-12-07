@@ -104,7 +104,7 @@ unconditional restart.
 **Amendment (2026-11-07, ADR-0039 §7, story 4 I-2) — MH is a pool, not a root workload.** The
 MH template (`infra/services/mh-service/deployment.yaml`) is rendered in the ONE environment-root
 render (content-tagged image, hash-named refs) but **excluded from the apply**: `deploy.sh` stores
-it as ConfigMap `mh-template`, and `infra/kind/scripts/mh.sh` instantiates it per hostPort slot.
+it as ConfigMap `mh-template`, and `infra/kind/scripts/mh.sh` instantiates it per address slot.
 After the root's rollouts, `deploy.sh` runs `mh.sh upgrade` and tops up to the baseline. The
 "rolls exactly what changed" property holds for MH as "every MH whose template revision changed
 is replaced, start-new-then-drain-old".

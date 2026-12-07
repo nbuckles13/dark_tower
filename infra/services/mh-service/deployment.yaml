@@ -4,15 +4,17 @@
 # (content-tagged image, hash-named ConfigMap refs), EXCLUDES it from the root
 # apply, and stores the rendered Deployment in-cluster as ConfigMap
 # `mh-template` (data: deployment.json, revision, baseline).
-# infra/kind/scripts/mh.sh instantiates it once per hostPort slot as Deployment
-# `mh-s<k>` (replicas 1), setting ONLY: the slot/revision/owner labels, the
-# webtransport port's hostPort (= the slot's MH_HOST_PORT), and the
+# infra/kind/scripts/mh.sh instantiates it once per address slot as Deployment
+# `mh-s<k>` (replicas 1), setting ONLY: the slot/revision/owner labels, a
+# required pod anti-affinity on the slot label (the slot lock), and the
 # MH_WEBTRANSPORT_ADVERTISE_ADDRESS configMapKeyRef name (= slot k's ConfigMap,
-# found by label). Every other field below is identical for every MH.
+# found by label). Every other field below is identical for every MH. The
+# slot's port reaches the pod through the per-slot NodePort Service
+# `mh-slot-<k>` that deploy.sh renders (it selects the slot label).
 #
 # Every MH incarnation owns its client-facing address for its whole life: the
-# scheduler admits one pod per hostPort per node, and a Terminating (draining)
-# pod holds it until gone. Never `kubectl delete pod --force --grace-period=0`
+# anti-affinity lets the scheduler admit one pod per slot per node, and a
+# Terminating (draining) pod holds the slot until gone. Never `kubectl delete pod --force --grace-period=0`
 # an MH pod: that is the one way to defeat the slot lock.
 #
 # The labels below (app=mh-service, component=media) are the ONLY source of
@@ -30,7 +32,7 @@ metadata:
     component: media
 spec:
   replicas: 1
-  # Recreate, NOT RollingUpdate: a surge pod would ask for the SAME hostPort as
+  # Recreate, NOT RollingUpdate: a surge pod would ask for the SAME slot as
   # the running one and sit Pending. Upgrades are mh.sh's start-new-then-drain-old
   # across two slots; an accidental `kubectl rollout restart`/`set image` on an
   # mh-s<k> is then sequential reuse of that slot (allowed: ADR-0039 §7), never a
@@ -56,7 +58,7 @@ spec:
       # MH_TERMINATION_GRACE_SECONDS env entry below, and MH drains for
       # grace - SHUTDOWN_MARGIN_SECONDS (5) after SIGTERM: 30 s at 35. Raising
       # it lengthens every drain, upgrade and node maintenance, and how long a
-      # terminating pod holds its hostPort slot; setting it at or below the
+      # terminating pod holds its slot; setting it at or below the
       # margin makes MH refuse to start. Do not retype the value into the env
       # entry; the replacement is what keeps the two from drifting.
       terminationGracePeriodSeconds: 35
@@ -82,9 +84,9 @@ spec:
           containerPort: 50053
           protocol: TCP
         # The MH binds 4434/UDP in-container for every slot (the NetworkPolicy's
-        # UDP 4434 ingress rule covers every slot after hostPort DNAT). hostPort
-        # is set per slot by mh.sh (= the slot's MH_HOST_PORT); it is the ONLY
-        # hostPort in this pod (none on health/gRPC, no hostNetwork).
+        # UDP 4434 ingress rule covers every slot after the slot Service's
+        # NodePort DNAT). The per-slot Service targets this port BY NAME. No
+        # port in this pod declares a hostPort, and there is no hostNetwork.
         - name: webtransport
           containerPort: 4434
           protocol: UDP

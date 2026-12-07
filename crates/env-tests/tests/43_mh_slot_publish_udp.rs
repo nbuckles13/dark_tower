@@ -2,7 +2,7 @@
 //! from the env-test RUNNER to the host gateway on each serving slot's Kind
 //! UDP extraPortMapping is delivered end to end to THAT slot's MH.
 //!
-//! Gate zero (`41_gate_zero_hostport_policy.rs`) proved the hostPort DNAT +
+//! Gate zero (`41_gate_zero_nodeport_policy.rs`) proved the NodePort DNAT +
 //! policy leg node-direct; the host-publish leg (host gateway -> Kind node,
 //! podman/WSL2 port publishing) was unproven until this test.
 //!
@@ -42,7 +42,7 @@
 //! # Verdicts
 //!
 //! `R27 slot-design-failure` (handshake failed, or the slot's own token was
-//! refused there, or a peer's was not): the hostPort slot design does not hold
+//! refused there, or a peer's was not): the slot design does not hold
 //! on this substrate. ESCALATE — do not work around it (no node-direct
 //! fallback, no retry). `R27 not-host-published`: the slot address is
 //! the node or pod IP, so this run would not exercise the publish leg
@@ -71,7 +71,7 @@ use serde_json::Value;
 const R27_DIAL: DialVerdict = DialVerdict {
     requirement: "R27",
     token: "slot-design-failure",
-    action: "The hostPort slot design does not hold on this substrate. ESCALATE; do not work \
+    action: "The slot design does not hold on this substrate. ESCALATE; do not work \
              around it (no node-direct fallback, no retry)",
 };
 

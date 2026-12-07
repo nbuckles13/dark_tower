@@ -42,13 +42,17 @@ overlay: that would create the never-applied template Deployment `mh-template` d
 ./infra/kind/scripts/mh.sh list         # FIRST TRIAGE COMMAND for any MH page: every slot, state, owner, address
 ```
 
-### The MH pool: hostPort slots, `mh.sh`, and what deploy does (ADR-0039 §7, §10)
+### The MH pool: address slots, `mh.sh`, and what deploy does (ADR-0039 §7, §10)
 
 - **Shape.** MH has no fixed instances. One template (`infra/services/mh-service/deployment.yaml`,
   Deployment `mh-template`) is rendered by `deploy.sh` and stored as ConfigMap `mh-template`;
-  `infra/kind/scripts/mh.sh` instantiates it per **hostPort slot** as Deployment `mh-s<k>`. Each slot
-  has its own client-facing address (slot ConfigMap `mh-slot-<k>-config-<hash>`); a draining MH holds
-  its slot until it is gone, so no two live MHs ever share an address.
+  `infra/kind/scripts/mh.sh` instantiates it per **address slot** as Deployment `mh-s<k>`. Each slot
+  has its own client-facing address (slot ConfigMap `mh-slot-<k>-config-<hash>`) and its own NodePort
+  Service `mh-slot-<k>` (rendered by `deploy.sh`; nodePort = the slot's port, selecting the pod that
+  carries `dark-tower.io/mh-slot=<k>`, publishing not-ready addresses so a starting or draining MH is
+  reachable). `mh.sh` gives each pod a required anti-affinity on its slot label — the **slot lock**:
+  a draining MH holds its slot until it is gone, so no two live MHs ever share an address.
+  (Until 2026-12-07 the slot was a pod `hostPort`; see the ADR-0039 §7 amendment for why it is not.)
 - **What `deploy.sh` does for MH.** After every root workload is Ready: `mh.sh upgrade` (serial,
   start-new-then-drain-old for every MH whose revision is stale), then tops up with
   `mh.sh up --owner baseline` (or drains extra baseline MHs) until exactly **B** baseline MHs serve.
@@ -75,7 +79,7 @@ overlay: that would create the never-applied template Deployment `mh-template` d
   (`mh-template` `previous_images`). A skipped MH prune prints `PRUNE_SKIPPED SERVICE=mh REASON=…`.
 
 > **ROLLING ACROSS THE SLOT-POOL CHANGE (story 4 I-2) NEEDS A CLUSTER RECREATE.** The Kind
-> `extraPortMappings` changed from fixed MH NodePorts to K hostPort slots, so a cluster built before
+> `extraPortMappings` changed from fixed MH NodePorts to K slots, so a cluster built before
 > it (or a rollback to before it) does not match the tree. Rebuild devloop-helper on the HOST
 > FIRST, then `dev-cluster recreate` (host: `./infra/kind/scripts/setup.sh`) — `dev-cluster recreate`
 > run with the OLD helper still tears the cluster down and then fails the same way. **Symptoms if you skip it:**
@@ -100,10 +104,10 @@ stderr line, `MH_RESULT STATUS=OK|FAIL REASON=<token> [SLOT=<k>] [DETAIL=…]`, 
 2. **Drain the MHs on the node:** `mh.sh drain <k> --owner <owner>` for each. MC moves their meetings
    ([MH drains on SIGTERM](#mh-drains-on-sigterm)); `drain` returns when the pod is gone.
 3. **Drain the node:** plain `kubectl drain <node> --ignore-daemonsets` is safe for any MH still on
-   it. MHs are Deployment-managed, and the replacement pod is held Pending by the hostPort until the
+   it. MHs are Deployment-managed, and the replacement pod is held Pending by the slot lock until the
    old pod has exited, so two live MHs never share an address. **The MH PDB (`minAvailable: 1`,
    `infra/services/mh-service/pdb.yaml`) stays and gates evictions.** Never pass `--grace-period`
-   (0, or anything below the pod's own 35 s: it truncates the drain and frees the hostPort early),
+   (0, or anything below the pod's own 35 s: it truncates the drain and frees the slot early),
    and never `--disable-eviction` (it bypasses the PDB). (`kubectl drain --force` only covers pods
    with no controller, which MH pods are not.)
 
@@ -141,7 +145,7 @@ leak), wait out a `draining` slot, or lower B (`mh-fleet.env`). A `terminating_p
 
 **Never `kubectl delete pod --force --grace-period=0` on an MH pod** (ADR-0039 §7, R-28). It removes
 the API object while the process may still be running, so the scheduler lets a second MH take the
-same hostPort slot: two live MHs on one address, the one way around the one-process-per-address
+same slot: two live MHs behind one address, the one way around the one-process-per-address
 invariant. (Signal: [`gc-incident-response.md` Scenario 14](gc-incident-response.md#scenario-14-two-live-media-handlers-on-one-address).)
 A pod stuck terminating is **investigated, not forced**: `mh.sh drain` refuses
 (`stuck-terminating`) and `mh.sh list` flags it (`terminating_past_grace`). `mh.sh` itself never
@@ -1091,7 +1095,7 @@ deploys](#mh_max_streams-the-rule-applied-over-two-deploys).
 
 | Setting | Home | Kind value | What it bounds, and what a wrong value does |
 |---|---|---|---|
-| **K**, MH hostPort slot count | `crates/devloop-helper/src/ports.rs` (`PortOffsets::MH_SLOT_COUNT`; the kind-config mappings, slot ConfigMaps and GC allowlists derive from it) | `6` | The most MHs that can be live at once (one per slot). **Changing K needs a devloop-helper rebuild on the host AND a cluster recreate** (the kind `extraPortMappings` are fixed at creation); the static `infra/kind/kind-config.yaml` is pinned to it by a helper unit test. Too small for B: see B. |
+| **K**, MH slot count | `crates/devloop-helper/src/ports.rs` (`PortOffsets::MH_SLOT_COUNT`; the kind-config mappings, slot ConfigMaps and GC allowlists derive from it) | `6` | The most MHs that can be live at once (one per slot). **Changing K needs a devloop-helper rebuild on the host AND a cluster recreate** (the kind `extraPortMappings` are fixed at creation); the static `infra/kind/kind-config.yaml` is pinned to it by a helper unit test. Too small for B: see B. |
 | **B**, baseline MH count | `infra/kubernetes/overlays/kind/services/mh-service/mh-fleet.env` (`MH_BASELINE`; rendered into ConfigMap `mh-template` `baseline`, read back by `mh.sh list .baseline`) | `2` | How many `baseline`-owned MHs `deploy.sh` keeps serving. Changeable by redeploy (no recreate). **B + 1 > K fails deploy `mh-no-free-slot`** before touching any MH (an upgrade needs a free slot); **B < 2 breaks env-test 27's two-handler placement**; B < 1 fails deploy. Distinct from GC's per-meeting initial handler count. |
 
 Table contributed at the request of the observability review, which found that
@@ -1307,7 +1311,8 @@ The sequence for one replaced MH (`mh.sh upgrade` repeats it per stale MH, seria
    removes the old handler. With **no grant** (GC unavailable or out of capacity) the meeting's
    **surviving handlers** are the target instead.
 4. **The old MH keeps forwarding** — servers, media and heartbeats all stay up — and stays reachable
-   on its own hostPort address until it exits (hostPort DNAT, no Service in the path).
+   on its own slot address until it exits (its slot's Service publishes not-ready addresses, so a
+   terminating pod stays an endpoint).
 5. **It exits at zero meetings** (an empty MH is gone in about a second), **or at the drain
    deadline** `terminationGracePeriodSeconds − 5 s` (30 s at the deployed 35). At the deadline every
    meeting still held is **shed**: its sessions close `HANDLER_RELEASED`. The count is on MH's
@@ -1316,7 +1321,7 @@ The sequence for one replaced MH (`mh.sh upgrade` repeats it per stale MH, seria
    `exit_reason=empty`. If the shed itself cannot finish (session actor gone, or its 2 s budget
    exceeded) the line reads `shed_completed=false` (always with `meetings_shed=0`), a WARN on
    `mh.drain` precedes it, and the remaining sessions end **code-less**.
-6. **The slot frees only when the pod is gone.** A terminating pod holds its hostPort, so no second
+6. **The slot frees only when the pod is gone.** A terminating pod holds its slot (the anti-affinity lock), so no second
    MH can take that address while the old process lives ([force-delete ban](#never-force-delete-an-mh-pod)).
 
 Draining never self-fences on MC silence, and it relaxes no admission check: a draining MH still
@@ -1655,7 +1660,7 @@ For the MH-WebTransport / MC↔MH-coordination deploy path, see [Rollback criter
 
 - **MH rollback = run the upgrade from the previous checkout**: `git checkout <previous-good-commit>
   && ./infra/kind/scripts/deploy.sh` (it re-renders `mh-template` and runs `mh.sh upgrade`, then the
-  baseline top-up; [The MH pool](#the-mh-pool-hostport-slots-mhsh-and-what-deploy-does-adr-0039-7-10)).
+  baseline top-up; [The MH pool](#the-mh-pool-address-slots-mhsh-and-what-deploy-does-adr-0039-7-10)).
   `mh.sh upgrade` alone does the same against an already-rendered template. **Meetings migrate as in
   a normal upgrade** ([Rollout With Media Flowing](#rollout-with-media-flowing)). There is no
   `kubectl rollout undo` for MH: per-slot Deployments have no rollout history.
@@ -1663,7 +1668,7 @@ For the MH-WebTransport / MC↔MH-coordination deploy path, see [Rollback criter
   every live MH pod plus the previous revision's (`mh-template` `previous_images`), and every
   ConfigMap generation a live MH pod references (ConfigMaps are never pruned). A mid-upgrade
   old-revision MH can therefore still crash-restart in place.
-- **The first deploy of story 4 changes Kind's host port mappings to hostPort slots, so that
+- **The first deploy of story 4 changes Kind's host port mappings to MH slots, so that
   deploy, and any rollback across it, requires a cluster recreate** (helper rebuild on the host
   first; see the "ROLLING ACROSS THE SLOT-POOL CHANGE" banner in §Deployment Procedure).
 - **No database schema change** in story 4: code, config and Kind topology only.
@@ -1718,7 +1723,7 @@ Images: the patch changes `Cargo.lock`, so ALL FOUR service images rebuild.
 - **Metrics catalog**: `docs/observability/metrics/mh-service.md`, `docs/observability/metrics/mc-service.md`
 - **Alert rules**: `infra/docker/prometheus/rules/mh-alerts.yaml`, `infra/docker/prometheus/rules/mc-alerts.yaml`
 - **ADR-0036**: Media Flow Between Participants — §1 (transport, the application egress queue bound), §8 (MC→MH control plane, the applied-generation echo and its four re-fire triggers), §11 (shed-on-restart, reversed by ADR-0039 §7; media telemetry constraints)
-- **ADR-0039**: Media Handler Replacement and Migration — §7 (hostPort slots, `mh.sh`, drain on SIGTERM), §10 (operations), §3 (attempt budget); runbook change list `docs/debates/2026-10-28-mh-replacement-and-migration/runbook-alert-changes.md`
+- **ADR-0039**: Media Handler Replacement and Migration — §7 (address slots, `mh.sh`, drain on SIGTERM), §10 (operations), §3 (attempt budget); runbook change list `docs/debates/2026-10-28-mh-replacement-and-migration/runbook-alert-changes.md`
 - **ADR-0011**: Observability Framework
 - **ADR-0029**: Dashboard / counter conventions (counters vs rates; Category A vs B PromQL)
 

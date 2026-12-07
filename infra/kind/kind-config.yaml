@@ -75,9 +75,10 @@ nodes:
         hostPort: 4435
         listenAddress: "127.0.0.1"
         protocol: UDP
-      # MH WebTransport hostPort SLOTS (ADR-0039 §7 "Kind"), K of them, loopback
-      # (R-37). Host port == node containerPort == the MH pod's webtransport
-      # hostPort (infra/kind/scripts/mh.sh sets it per slot). K's home is
+      # MH WebTransport SLOTS (ADR-0039 §7 "Kind"), K of them, loopback
+      # (R-37). Host port == node containerPort == the slot's NodePort (Service
+      # `mh-slot-<k>`, rendered by infra/kind/scripts/deploy.sh; the widened
+      # NodePort range is at the end of this file). K's home is
       # crates/devloop-helper/src/ports.rs; this static list is pinned to it by
       # ports.rs's `test_static_kind_config_mh_block_matches_slot_table_shape`.
       # The `# dt:mh-slot=<k>` markers are machine-read by
@@ -113,6 +114,21 @@ nodes:
         hostPort: 4445
         listenAddress: "127.0.0.1"
         protocol: UDP
+
+# MH slot ports are NodePorts (ADR-0039 §7 "Kind", amended 2026-12-07): each
+# slot's port is published by a per-slot NodePort Service whose nodePort IS the
+# slot port, and the slot ports sit below Kubernetes' default NodePort range
+# (30000-32767). The range is widened to admit them. EVERY NodePort Service in
+# this tree names its nodePort explicitly; one that left it to the allocator
+# could be handed a port a node component listens on (6443, 10250, ...).
+# Map form and no apiVersion on purpose: kind merges that into the kubeadm
+# config it generates, keeping its own apiServer arguments.
+kubeadmConfigPatches:
+  - |
+    kind: ClusterConfiguration
+    apiServer:
+      extraArgs:
+        service-node-port-range: "1024-32767"
 
 # Networking configuration for Calico
 networking:

@@ -596,6 +596,20 @@ else
   FAILURES+=("[single-control-plane-node] kind-config.yaml(${cp_static})/kind-config.yaml.tmpl(${cp_tmpl}) must EACH declare EXACTLY ONE control-plane node — the 49/41 name-length caps assume it (a 2nd shifts the real cap to 48/40; the pinned cap tests would stay green). Adjust the caps at all four sites if this changes.")
 fi
 
+# --- [single-node-cluster] The MH slot lock is a pod anti-affinity PER NODE, while a slot's
+#     NodePort Service selects the slot's pod on ANY node (infra/kind/scripts/mh.sh,
+#     MH_SLOT_LOCK_TOPOLOGY_KEY). One node makes the two the same thing; a worker node would let
+#     two pods of one slot run and share its address. Exactly one node entry, in BOTH configs.
+NODE_NEEDLE='^[[:space:]]*-[[:space:]]+role:'
+nodes_static="$(grep -cE "$NODE_NEEDLE" "$KIND_STATIC" || true)"
+nodes_tmpl="$(grep -cE "$NODE_NEEDLE" "$KIND_TMPL" || true)"
+if [[ "$nodes_static" == "1" && "$nodes_tmpl" == "1" ]]; then
+  PASS=$((PASS + 1))
+else
+  FAIL=$((FAIL + 1))
+  FAILURES+=("[single-node-cluster] kind-config.yaml(${nodes_static})/kind-config.yaml.tmpl(${nodes_tmpl}) must EACH declare EXACTLY ONE node — the MH slot lock (pod anti-affinity per node, mh.sh MH_SLOT_LOCK_TOPOLOGY_KEY) only keeps one MH per slot address on a single-node cluster. Give the lock a cluster-wide topology before adding a node.")
+fi
+
 # --- [kind-netpol-podsubnet-sync] The Kind overlay admits host clients to AC/GC through their
 #     NodePorts with ONE rule: ipBlock 0.0.0.0/0 EXCEPT the cluster's podSubnet (the overlay's
 #     network-policy-nodeport-patch.yaml explains why that is the narrowest rule that works).
@@ -1913,7 +1927,7 @@ if [[ -n "$REAL_KUBECTL" ]]; then
   assert_rc "mh-template-placeholder-never-applied" 0 "$(jq -e --arg n "$(jq -r .name <<< "$adv")" 'all(.[]; .metadata.name != $n)' <<< "$applied_set" >/dev/null && echo 0 || echo 1)"
   assert_rc "mh-template-inputs-never-applied" 0 "$(jq -e 'all(.[]; ((.metadata.labels // {})["dark-tower.io/mh-template-input"] // "") != "true")' <<< "$applied_set" >/dev/null && echo 0 || echo 1)"
   assert_rc "mh-slot-configmaps-are-applied" 0 "$([[ "$(jq '[.[] | select(.kind == "ConfigMap" and ((.metadata.labels // {})["dark-tower.io/mh-slot"] // "") != "")] | length' <<< "$applied_set")" -eq "$rs_k" ]] && echo 0 || echo 1)"
-  # S2: no hostPort in the template (mh.sh sets the webtransport one per slot), no hostNetwork.
+  # S2: no hostPort in the template (the per-slot Service publishes the port), no hostNetwork.
   assert_rc "mh-template-no-hostport-no-hostnetwork" 0 "$(jq -e '([.. | objects | select(has("hostPort"))] | length) == 0 and (.spec.template.spec.hostNetwork // false) == false' <<< "$tpl" >/dev/null && echo 0 || echo 1)"
   assert_rc "mh-template-strategy-recreate" 0 "$([[ "$(jq -r .spec.strategy.type <<< "$tpl")" == Recreate ]] && echo 0 || echo 1)"
   # S5: refs only — no Secret material inlined.

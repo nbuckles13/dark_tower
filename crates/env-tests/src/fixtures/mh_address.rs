@@ -18,8 +18,10 @@
 //!
 //! 1. the pod object (kubectl): its `dark-tower.io/mh-slot` label, the
 //!    `configMapKeyRef` its advertise env var actually resolves through, and its
-//!    webtransport `hostPort`;
-//! 2. the slot ConfigMaps, read by label with kubectl (not via mh.sh);
+//!    webtransport port (named, UDP, and with NO `hostPort`);
+//! 2. the slot ConfigMaps and the slot Services (the NodePort Service that
+//!    publishes each slot's port for the pod carrying its label), read by
+//!    label with kubectl (not via mh.sh);
 //! 3. what a CLIENT is handed and what answers there (the dial proof). MH
 //!    publishes the address it advertises in exactly one place a client can
 //!    see: it registers it with GC, GC hands it to MC, and MC puts it in the
@@ -53,8 +55,8 @@
 //!   meeting ended and proved ended before the next. The "is not the peer's"
 //!   half is then shown per meeting, between the members of one set — not
 //!   between every pair of slots. Two slots never co-placed are told apart by
-//!   the structural half (distinct `(node, hostPort)` bindings, each equal to
-//!   its slot's address port).
+//!   the structural half (one live pod per slot label, each slot's Service
+//!   publishing that slot's own port for that label and no other).
 //! - **NOT covered: a serving MH that GC never places.** A pod that is Ready
 //!   but not selectable (unregistered, unhealthy at GC, or registered under
 //!   another address) never appears in a set, so nothing can be dialled with
@@ -100,11 +102,11 @@ use crate::fixtures::{AuthClient, GcClient, PrometheusClient};
 
 /// The MH container (template invariant; also the restart-alert key).
 pub const MH_CONTAINER: &str = "mh-service";
-/// The webtransport container port's name (mh.sh sets its `hostPort`).
+/// The webtransport container port's name (each slot's Service targets it).
 pub const WT_PORT_NAME: &str = "webtransport";
 /// The advertise env var == the slot ConfigMap key carrying the address.
 pub const ADDRESS_KEY: &str = "MH_WEBTRANSPORT_ADVERTISE_ADDRESS";
-/// The slot ConfigMap key carrying the slot's host (== node == pod hostPort) port.
+/// The slot ConfigMap key carrying the slot's host (== node == Service nodePort) port.
 pub const HOST_PORT_KEY: &str = "MH_HOST_PORT";
 /// The label every slot ConfigMap and every pool pod carries.
 pub const SLOT_LABEL: &str = "dark-tower.io/mh-slot";
@@ -116,12 +118,111 @@ pub const TOKENS: &[&str] = &[
     "list-mismatch",
     "slot-configmap-missing",
     "ref-mismatch",
-    "hostport-mismatch",
+    "slot-service-mismatch",
+    "pod-hostport",
     "address-port",
     "duplicate-address",
     "duplicate-hostport",
+    "duplicate-slot-pod",
     "policy-labels",
 ];
+
+/// One slot Service, as kubectl reads it: what publishes the slot's port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotService {
+    pub slot: u32,
+    pub name: String,
+    pub kind: String,
+    pub publish_not_ready: bool,
+    /// The slot label value its selector requires (`None`: it selects on no
+    /// slot, i.e. every MH pod).
+    pub selects_slot: Option<String>,
+    /// Its whole selector.
+    pub selector: BTreeMap<String, String>,
+    /// `(nodePort, protocol, targetPort)` of every port.
+    pub ports: Vec<(Option<u16>, String, String)>,
+}
+
+/// PURE: `kubectl get services -l dark-tower.io/mh-slot -o json` -> one
+/// [`SlotService`] per slot.
+///
+/// # Errors
+/// No `items`, ZERO Services (the read observed nothing), a non-decimal slot
+/// label, or two Services for one slot (mh.sh's `no-template` case).
+pub fn slot_services(doc: &Value) -> Result<BTreeMap<u32, SlotService>, String> {
+    let items = doc
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or("slot Service list has no `items`")?;
+    if items.is_empty() {
+        return Err(format!(
+            "no Service labelled {SLOT_LABEL}: deploy.sh renders one per slot"
+        ));
+    }
+    let mut out = BTreeMap::new();
+    for svc in items {
+        let name = svc
+            .pointer("/metadata/name")
+            .and_then(Value::as_str)
+            .ok_or("a slot Service has no metadata.name")?
+            .to_string();
+        let slot = label(svc, SLOT_LABEL)
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or_else(|| format!("Service {name}: {SLOT_LABEL} is not a slot number"))?;
+        let ports = svc
+            .pointer("/spec/ports")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|p| {
+                (
+                    p.get("nodePort")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u16::try_from(n).ok()),
+                    p.get("protocol")
+                        .and_then(Value::as_str)
+                        .unwrap_or("TCP")
+                        .to_string(),
+                    // A numeric targetPort is rendered as its number.
+                    p.get("targetPort")
+                        .map(|tp| tp.as_str().map_or_else(|| tp.to_string(), str::to_string))
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        let entry = SlotService {
+            slot,
+            name: name.clone(),
+            kind: svc
+                .pointer("/spec/type")
+                .and_then(Value::as_str)
+                .unwrap_or("ClusterIP")
+                .to_string(),
+            publish_not_ready: svc.pointer("/spec/publishNotReadyAddresses")
+                == Some(&Value::Bool(true)),
+            selects_slot: svc
+                .pointer("/spec/selector")
+                .and_then(|s| s.get(SLOT_LABEL))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            selector: svc
+                .pointer("/spec/selector")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect(),
+            ports,
+        };
+        if let Some(prev) = out.insert(slot, entry) {
+            return Err(format!(
+                "slot {slot} has two Services ({} and {name}); exactly one per slot",
+                prev.name
+            ));
+        }
+    }
+    Ok(out)
+}
 
 /// One slot ConfigMap, as kubectl reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,7 +341,7 @@ pub fn address_port(address: &str) -> Result<u16, String> {
 
 /// PURE R-28 structural verdict. `pods` are EVERY non-terminating
 /// `app=mh-service` pod object (kubectl), `pool` is `mh.sh list --json`, `cms`
-/// the slot ConfigMaps
+/// the slot ConfigMaps and `svcs` the slot Services
 /// (kubectl), `policy_labels` the live `networkpolicy/mh-service`
 /// `podSelector.matchLabels`. Returns every violation (empty = holds) and the
 /// number of pods fully checked (the caller asserts it equals `pods.len()`).
@@ -249,6 +350,7 @@ pub fn check_address_invariant(
     pool: &PoolSnapshot,
     pods: &[Value],
     cms: &BTreeMap<u32, SlotConfigMap>,
+    svcs: &BTreeMap<u32, SlotService>,
     policy_labels: &BTreeMap<String, String>,
 ) -> (Vec<String>, usize) {
     let mut v: Vec<String> = Vec::new();
@@ -296,31 +398,77 @@ pub fn check_address_invariant(
         &mut v,
     );
 
-    let mut host_bindings: Vec<(String, String)> = Vec::new();
+    // (e) Every SLOT (free ones included) is published by exactly its own
+    // Service: a NodePort on the slot's port, for the pod carrying the slot's
+    // label and no other, reaching it while it starts and while it drains.
+    for cm in cms.values() {
+        if let Some(fault) = slot_service_fault(cm, svcs.get(&cm.slot)) {
+            v.push(format!(
+                "R28 slot-service-mismatch: slot {}: {fault}",
+                cm.slot
+            ));
+        }
+    }
+
+    let mut slot_pods: Vec<(u32, String)> = Vec::new();
     for p in pods {
         let before = v.len();
-        if let Some(seen) = check_pod(pool, p, cms, policy_labels, &mut v) {
-            host_bindings.push((seen.host_binding, seen.name));
+        if let Some(seen) = check_pod(pool, p, cms, svcs, policy_labels, &mut v) {
+            slot_pods.push((seen.slot, seen.name));
         }
         if v.len() == before {
             checked += 1;
         }
     }
-    // (d) (node, hostPort) bindings are unique.
-    duplicates(
-        host_bindings.into_iter(),
-        "duplicate-hostport",
-        "node hostPort",
-        &mut v,
-    );
+    // (d) One live pod per slot: two would both be endpoints of the slot's
+    // Service, i.e. two processes behind one address.
+    duplicates(slot_pods.into_iter(), "duplicate-slot-pod", "slot", &mut v);
     (v, checked)
+}
+
+/// PURE: what is wrong with `svc` as slot `cm.slot`'s Service, if anything.
+fn slot_service_fault(cm: &SlotConfigMap, svc: Option<&SlotService>) -> Option<String> {
+    let Some(svc) = svc else {
+        return Some(format!(
+            "no Service labelled {SLOT_LABEL}={}: nothing publishes port {}",
+            cm.slot, cm.host_port
+        ));
+    };
+    let name = &svc.name;
+    if svc.kind != "NodePort" {
+        return Some(format!("Service {name} is type {}, not NodePort", svc.kind));
+    }
+    if !svc.publish_not_ready {
+        return Some(format!(
+            "Service {name} does not publishNotReadyAddresses: a draining MH would be unreachable"
+        ));
+    }
+    if svc.selects_slot.as_deref() != Some(cm.slot.to_string().as_str()) {
+        return Some(format!(
+            "Service {name} selects {SLOT_LABEL}={:?}, not this slot: it would publish another \
+             MH (or every MH) on this slot's port",
+            svc.selects_slot
+        ));
+    }
+    let want = (
+        Some(cm.host_port),
+        "UDP".to_string(),
+        WT_PORT_NAME.to_string(),
+    );
+    if svc.ports != [want] {
+        return Some(format!(
+            "Service {name} ports (nodePort, protocol, targetPort) are {:?}; the slot needs \
+             exactly one: ({}, UDP, {WT_PORT_NAME}) (its {HOST_PORT_KEY})",
+            svc.ports, cm.host_port
+        ));
+    }
+    None
 }
 
 /// What [`check_pod`] observed of one pod for the cross-pod uniqueness checks.
 struct PodSeen {
     name: String,
-    /// `<node hostIP>:<webtransport hostPort>`.
-    host_binding: String,
+    slot: u32,
 }
 
 /// Every per-pod R-28 check on ONE pod, pushing violations onto `v`. `None`
@@ -330,6 +478,7 @@ fn check_pod(
     pool: &PoolSnapshot,
     pod: &Value,
     cms: &BTreeMap<u32, SlotConfigMap>,
+    svcs: &BTreeMap<u32, SlotService>,
     policy_labels: &BTreeMap<String, String>,
     v: &mut Vec<String>,
 ) -> Option<PodSeen> {
@@ -383,16 +532,54 @@ fn check_pod(
             ps.iter()
                 .find(|p| p.get("name").and_then(Value::as_str) == Some(WT_PORT_NAME))
         });
-    let host_port = wt.and_then(|p| p.get("hostPort")).and_then(Value::as_u64);
+    // The slot's Service targets the port NAMED webtransport, over UDP.
     let proto = wt
         .and_then(|p| p.get("protocol"))
         .and_then(Value::as_str)
         .unwrap_or("TCP");
-    if host_port != Some(u64::from(cm.host_port)) || proto != "UDP" {
+    if wt.is_none() || proto != "UDP" {
         v.push(format!(
-            "R28 hostport-mismatch: pod {name} (slot {slot}) declares {WT_PORT_NAME} \
-             hostPort {host_port:?}/{proto}; slot {slot}'s {HOST_PORT_KEY} is {}/UDP",
-            cm.host_port
+            "R28 slot-service-mismatch: pod {name} (slot {slot}) has no UDP container port \
+             named {WT_PORT_NAME} (found protocol {proto:?}): its slot's Service reaches nothing"
+        ));
+    }
+    // The slot's Service actually selects THIS pod (a selector needing a label
+    // the pod lacks gives the slot's address no endpoint).
+    if let Some(svc) = svcs.get(&slot) {
+        let unmet: Vec<String> = svc
+            .selector
+            .iter()
+            .filter(|(k, val)| label(pod, k) != Some(val.as_str()))
+            .map(|(k, val)| format!("{k}={val}"))
+            .collect();
+        if !unmet.is_empty() {
+            v.push(format!(
+                "R28 slot-service-mismatch: pod {name} (slot {slot}) lacks {unmet:?}, which \
+                 Service {} selects on: the slot's address has no endpoint",
+                svc.name
+            ));
+        }
+    }
+    // No hostPort, on any container: a UDP hostPort is published by the CNI
+    // portmap plugin, which flushes the port's conntrack entries when a
+    // replaced pod's sandbox is torn down again and cuts live connections.
+    let host_ports: Vec<u64> = pod
+        .pointer("/spec/containers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|c| {
+            c.get("ports")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .filter_map(|p| p.get("hostPort").and_then(Value::as_u64))
+        .collect();
+    if !host_ports.is_empty() {
+        v.push(format!(
+            "R28 pod-hostport: pod {name} (slot {slot}) declares hostPort(s) {host_ports:?}; a \
+             slot is published by its Service, never by a pod hostPort"
         ));
     }
     match address_port(&cm.address) {
@@ -418,14 +605,7 @@ fn check_pod(
              labels {missing:?}: the MH policy does not govern it"
         ));
     }
-    let host_ip = pod
-        .pointer("/status/hostIP")
-        .and_then(Value::as_str)
-        .unwrap_or("?");
-    Some(PodSeen {
-        host_binding: format!("{host_ip}:{}", host_port.unwrap_or(0)),
-        name,
-    })
+    Some(PodSeen { name, slot })
 }
 
 fn duplicates<K: Ord + std::fmt::Display, W: std::fmt::Debug>(
@@ -563,7 +743,7 @@ pub const MH_POLICY: &str = "mh-service";
 /// - every non-terminating `app=mh-service` pod (kubectl), after the pool has
 ///   settled (every MH pod Ready, none Terminating) — a steady-state claim;
 /// - the pool, `mh.sh list --json` (enumeration only, never the evidence);
-/// - the slot ConfigMaps, by label (kubectl, not mh.sh);
+/// - the slot ConfigMaps and the slot Services, by label (kubectl, not mh.sh);
 /// - `networkpolicy/mh-service`'s podSelector;
 /// - and, for the address each PROCESS advertises, the handler sets of
 ///   meetings it creates itself (module doc, evidence 3).
@@ -615,13 +795,18 @@ pub async fn assert_addresses_unique(cluster: &ClusterConnection) -> (usize, usi
             .unwrap_or_else(|e| panic!("PRECONDITION: {e}")),
     )
     .unwrap_or_else(|e| panic!("PRECONDITION (slot-configmaps): {e}"));
+    let svcs = slot_services(
+        &kubectl_get_json(&["services", "-n", crate::NAMESPACE, "-l", SLOT_LABEL])
+            .unwrap_or_else(|e| panic!("PRECONDITION: {e}")),
+    )
+    .unwrap_or_else(|e| panic!("PRECONDITION (slot-services): {e}"));
     let policy_labels = policy_match_labels(
         &kubectl_get_json(&["networkpolicy", MH_POLICY, "-n", crate::NAMESPACE])
             .unwrap_or_else(|e| panic!("PRECONDITION: {e}")),
     )
     .unwrap_or_else(|e| panic!("PRECONDITION (policy-selector): {e}"));
 
-    let (violations, checked) = check_address_invariant(&pool, &pods, &cms, &policy_labels);
+    let (violations, checked) = check_address_invariant(&pool, &pods, &cms, &svcs, &policy_labels);
     assert!(
         violations.is_empty(),
         "R-28 address invariant violated ({} slot ConfigMaps, {} MH pods):\n  {}",
@@ -1017,14 +1202,30 @@ mod tests {
         .expect("valid")
     }
 
-    fn pod(name: &str, slot: u32, ip: &str, cm: &str, host_port: u16) -> Value {
+    fn svc(slot: u32, node_port: u16) -> Value {
+        json!({"metadata": {"name": format!("mh-slot-{slot}"), "labels": {SLOT_LABEL: slot.to_string()}},
+               "spec": {"type": "NodePort", "publishNotReadyAddresses": true,
+                   "selector": {"app": "mh-service", "component": "media", SLOT_LABEL: slot.to_string()},
+                   "ports": [{"name": WT_PORT_NAME, "protocol": "UDP", "port": node_port,
+                              "targetPort": WT_PORT_NAME, "nodePort": node_port}]}})
+    }
+
+    fn svc_docs() -> Vec<Value> {
+        vec![svc(0, 24420), svc(1, 24421), svc(2, 24422)]
+    }
+
+    fn svcs() -> BTreeMap<u32, SlotService> {
+        slot_services(&json!({"items": svc_docs()})).expect("valid")
+    }
+
+    fn pod(name: &str, slot: u32, ip: &str, cm: &str) -> Value {
         json!({"metadata": {"name": name, "labels": {
                   "app": "mh-service", "component": "media", SLOT_LABEL: slot.to_string()}},
                "status": {"podIP": ip, "hostIP": "172.18.0.2"},
                "spec": {"containers": [{"name": MH_CONTAINER,
                    "env": [{"name": ADDRESS_KEY, "valueFrom": {"configMapKeyRef": {"name": cm, "key": ADDRESS_KEY}}}],
                    "ports": [{"name": "health", "containerPort": 8083},
-                             {"name": WT_PORT_NAME, "containerPort": 4434, "protocol": "UDP", "hostPort": host_port}]}]}})
+                             {"name": WT_PORT_NAME, "containerPort": 4434, "protocol": "UDP"}]}]}})
     }
 
     fn entry(slot: u32, port: u16, addr: &str, pod: Option<(&str, &str)>) -> Value {
@@ -1055,25 +1256,13 @@ mod tests {
 
     fn good_pods() -> Vec<Value> {
         vec![
-            pod(
-                "mh-s0-a",
-                0,
-                "10.0.0.1",
-                "mh-slot-0-config-aaaaaaaaaa",
-                24420,
-            ),
-            pod(
-                "mh-s1-b",
-                1,
-                "10.0.0.2",
-                "mh-slot-1-config-bbbbbbbbbb",
-                24421,
-            ),
+            pod("mh-s0-a", 0, "10.0.0.1", "mh-slot-0-config-aaaaaaaaaa"),
+            pod("mh-s1-b", 1, "10.0.0.2", "mh-slot-1-config-bbbbbbbbbb"),
         ]
     }
 
     fn verdict(pods: &[Value]) -> (Vec<String>, usize) {
-        check_address_invariant(&pool(), pods, &cms(), &policy())
+        check_address_invariant(&pool(), pods, &cms(), &svcs(), &policy())
     }
 
     fn fires(pods: &[Value], token: &str) -> bool {
@@ -1175,38 +1364,30 @@ mod tests {
         };
         // A rogue MH outside the pool.
         let mut p = good_pods();
-        p.push(pod(
-            "rogue",
-            2,
-            "10.0.0.9",
-            "mh-slot-2-config-cccccccccc",
-            24422,
-        ));
+        p.push(pod("rogue", 2, "10.0.0.9", "mh-slot-2-config-cccccccccc"));
         expect(p, "pod-set-mismatch");
         // Crossed ConfigMap ref: slot 1's pod reads slot 0's address.
         let mut p = good_pods();
-        p[1] = pod(
-            "mh-s1-b",
-            1,
-            "10.0.0.2",
-            "mh-slot-0-config-aaaaaaaaaa",
-            24421,
-        );
+        p[1] = pod("mh-s1-b", 1, "10.0.0.2", "mh-slot-0-config-aaaaaaaaaa");
         expect(p, "ref-mismatch");
-        // hostPort is another slot's.
+        // The webtransport port is not UDP: the slot's Service reaches nothing.
         let mut p = good_pods();
-        p[1] = pod(
-            "mh-s1-b",
+        p[1]["spec"]["containers"][0]["ports"][1]["protocol"] = json!("TCP");
+        expect(p, "slot-service-mismatch");
+        // (The Service-does-not-select-the-pod arm has its own test below.)
+        // A pod hostPort is back.
+        let mut p = good_pods();
+        p[0]["spec"]["containers"][0]["ports"][1]["hostPort"] = json!(24420);
+        expect(p, "pod-hostport");
+        // Two live pods carry one slot's label.
+        let mut p = good_pods();
+        p.push(pod(
+            "mh-s1-twin",
             1,
-            "10.0.0.2",
+            "10.0.0.7",
             "mh-slot-1-config-bbbbbbbbbb",
-            24420,
-        );
-        expect(p, "hostport-mismatch");
-        // Two pods on one node hostPort.
-        let mut p = good_pods();
-        p[0]["spec"]["containers"][0]["ports"][1]["hostPort"] = json!(24421);
-        expect(p, "duplicate-hostport");
+        ));
+        expect(p, "duplicate-slot-pod");
         // No slot label.
         let mut p = good_pods();
         p[0]["metadata"]["labels"]
@@ -1230,15 +1411,127 @@ mod tests {
             .remove("component");
         expect(p, "policy-labels");
         // Every token is exercised here or in the dedicated tests below.
-        fired.extend(["not-serving", "address-port", "duplicate-address"]);
+        fired.extend([
+            "not-serving",
+            "address-port",
+            "duplicate-address",
+            "duplicate-hostport",
+        ]);
         assert_eq!(fired, TOKENS.iter().copied().collect::<BTreeSet<_>>());
+    }
+
+    #[test]
+    fn every_slot_service_fault_fires_even_on_a_free_slot() {
+        let with = |edit: &dyn Fn(&mut Vec<Value>)| {
+            let mut docs = svc_docs();
+            edit(&mut docs);
+            let s = slot_services(&json!({"items": docs})).expect("parses");
+            check_address_invariant(&pool(), &good_pods(), &cms(), &s, &policy()).0
+        };
+        let fires = |v: &[String], needle: &str| {
+            assert!(
+                v.iter()
+                    .any(|m| m.starts_with("R28 slot-service-mismatch: slot 2:")
+                        && m.contains(needle)),
+                "`{needle}` did not fire on the free slot 2: {v:?}"
+            );
+        };
+        fires(&with(&|d| drop(d.remove(2))), "no Service labelled");
+        fires(
+            &with(&|d| d[2]["spec"]["type"] = json!("ClusterIP")),
+            "not NodePort",
+        );
+        fires(
+            &with(&|d| d[2]["spec"]["publishNotReadyAddresses"] = json!(false)),
+            "publishNotReadyAddresses",
+        );
+        fires(
+            &with(&|d| d[2]["spec"]["selector"][SLOT_LABEL] = json!("0")),
+            "not this slot",
+        );
+        fires(
+            &with(&|d| {
+                drop(
+                    d[2]["spec"]["selector"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(SLOT_LABEL),
+                )
+            }),
+            "not this slot",
+        );
+        fires(
+            &with(&|d| d[2]["spec"]["ports"][0]["nodePort"] = json!(24420)),
+            "exactly one",
+        );
+        fires(
+            &with(&|d| d[2]["spec"]["ports"][0]["protocol"] = json!("TCP")),
+            "exactly one",
+        );
+        fires(
+            &with(&|d| d[2]["spec"]["ports"][0]["targetPort"] = json!(8083)),
+            "exactly one",
+        );
+        fires(
+            &with(&|d| {
+                let extra = d[2]["spec"]["ports"][0].clone();
+                d[2]["spec"]["ports"].as_array_mut().unwrap().push(extra);
+            }),
+            "exactly one",
+        );
+        assert!(with(&|_| ()).is_empty());
+    }
+
+    #[test]
+    fn a_slot_service_that_does_not_select_its_pod_fires() {
+        let mut docs = svc_docs();
+        docs[1]["spec"]["selector"]["tier"] = json!("x");
+        let s = slot_services(&json!({"items": docs})).expect("parses");
+        let (v, checked) = check_address_invariant(&pool(), &good_pods(), &cms(), &s, &policy());
+        assert!(
+            v.iter()
+                .any(|m| m.starts_with("R28 slot-service-mismatch: pod mh-s1-b")
+                    && m.contains("tier=x")),
+            "{v:?}"
+        );
+        assert_eq!(checked, 1, "only the other pod passed every check");
+    }
+
+    #[test]
+    fn duplicate_slot_host_ports_fire() {
+        let c = slot_configmaps(&json!({"items": [
+            cm(0, "mh-slot-0-config-aaaaaaaaaa", ADDR0, 24420),
+            cm(1, "mh-slot-1-config-bbbbbbbbbb", ADDR1, 24421),
+            cm(2, "mh-slot-2-config-cccccccccc", "https://172.18.0.1:24422", 24421),
+        ]}))
+        .unwrap();
+        let (v, _) = check_address_invariant(&pool(), &good_pods(), &c, &svcs(), &policy());
+        assert!(
+            v.iter().any(|m| m.starts_with("R28 duplicate-hostport:")),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn slot_service_parsing_refuses_vacuous_and_malformed_input() {
+        assert!(slot_services(&json!({"items": []}))
+            .unwrap_err()
+            .contains("no Service"));
+        assert!(slot_services(&json!({"items": [svc(0, 1), svc(0, 2)]}))
+            .unwrap_err()
+            .contains("two Services"));
+        let mut nolabel = svc(0, 1);
+        nolabel["metadata"]["labels"][SLOT_LABEL] = json!("zero");
+        assert!(slot_services(&json!({"items": [nolabel]}))
+            .unwrap_err()
+            .contains("not a slot number"));
     }
 
     #[test]
     fn a_not_serving_occupied_slot_fires() {
         let mut pl = pool();
         pl.slots[0].state = SlotState::Starting;
-        let (v, _) = check_address_invariant(&pl, &good_pods(), &cms(), &policy());
+        let (v, _) = check_address_invariant(&pl, &good_pods(), &cms(), &svcs(), &policy());
         assert!(v.iter().any(|m| m.starts_with("R28 not-serving:")), "{v:?}");
     }
 
@@ -1246,7 +1539,7 @@ mod tests {
     fn an_address_on_a_port_the_slot_does_not_own_fires() {
         let mut c = cms();
         c.get_mut(&0).unwrap().address = "https://172.18.0.1:4434".to_string();
-        let (v, _) = check_address_invariant(&pool(), &good_pods(), &c, &policy());
+        let (v, _) = check_address_invariant(&pool(), &good_pods(), &c, &svcs(), &policy());
         assert!(
             v.iter().any(|m| m.starts_with("R28 address-port:")),
             "{v:?}"
@@ -1261,7 +1554,7 @@ mod tests {
             cm(2, "mh-slot-2-config-cccccccccc", ADDR1, 24422),
         ]}))
         .unwrap();
-        let (v, _) = check_address_invariant(&pool(), &good_pods(), &c, &policy());
+        let (v, _) = check_address_invariant(&pool(), &good_pods(), &c, &svcs(), &policy());
         assert!(
             v.iter().any(|m| m.starts_with("R28 duplicate-address:")),
             "{v:?}"

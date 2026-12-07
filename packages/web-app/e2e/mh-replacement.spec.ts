@@ -8,7 +8,7 @@
 //
 //   CRASH     `kill -KILL` the run-owned MH carrying the meeting (mh.sh signal,
 //             a debug container; NEVER a forced, zero-grace pod delete,
-//             which defeats the hostPort slot lock, R-28).
+//             which defeats the slot lock, R-28).
 //             Every pair's tone resumes within a config-derived ceiling, every
 //             participant's final set holds a handler_ref absent from its
 //             pre-kill history, and the reconnecting overlay was observed.

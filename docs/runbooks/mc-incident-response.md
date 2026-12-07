@@ -3394,7 +3394,7 @@ shows the reporter and the silent peer with **disjoint** connected sets, or one 
 `not_connected`. Fork on what MH reported:
 
 - **The client never reached the handler** (the handler is missing from its Step-0 set and MH shows
-  no session for it): a client-to-MH path problem — each MH's UDP hostPort slot (`./infra/kind/scripts/mh.sh list` shows slot, host port and address),
+  no session for it): a client-to-MH path problem — each MH's UDP slot (`./infra/kind/scripts/mh.sh list` shows slot, host port and address),
   `infra/services/mh-service/network-policy.yaml`, the handler's certificate, or an unhealthy MH.
   Go to MH Scenario 1 and the network-policy/NodePort checks. `window_elapsed` rising is this arm.
 - **MH reported a handler MC ignored**: `mc_mh_notifications_unapplied_total{reason="handler_not_in_set"}`
@@ -4359,7 +4359,7 @@ sum(increase(mc_media_handler_connected_set_corrections_total[1h]))
     Revoking or rotating the MH client credential in AC stops new tokens being minted; an
     already-harvested bearer stays valid until it expires.
   - **MH alive and forwarding to other clients** → client path: the affected clients' network,
-    the MH's hostPort/NetworkPolicy path; route to `client` / `infrastructure`.
+    the MH's slot Service/NetworkPolicy path; route to `client` / `infrastructure`.
 - **The empty-list forgery shapes** (a "Heartbeat retired connections whose Disconnected was lost"
   line with `corrections` about equal to the handler's whole connected set): treat either as the
   forged branch.

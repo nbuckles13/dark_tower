@@ -1394,7 +1394,7 @@ message AcquireMediaHandlerResponse {
 //    re-registering with either endpoint changed = FAILED_PRECONDITION,
 //    outcome=endpoint_changed.
 // 2. No two LIVE incarnations share an endpoint; SEQUENTIAL reuse after an
-//    incarnation is gone is permitted (fixed address pools: Kind hostPort
+//    incarnation is gone is permitted (fixed address pools: Kind NodePort
 //    slots, prod hostPort 443 per node; the platform lock guarantees no live
 //    overlap). Against any other handler_id's row matching either endpoint:
 //    a. both endpoints match -> SUPERSEDE (in-place container restart): the
