@@ -231,7 +231,9 @@ pub async fn bind_until_received_each(
             Ok(Err(e)) => panic!(
                 "{phase}: the receiver's MH connection ended while waiting for forwarded \
                  datagrams: {e}. Check MH's logs for this session — a close here is MH \
-                 refusing or dropping the connection, not a forwarding gap"
+                 refusing or dropping the connection, or the path to it dying, not a \
+                 forwarding gap. {}",
+                connection_report(receiver)
             ),
             Ok(Ok(d)) => {
                 let payload = d.payload();
@@ -325,6 +327,10 @@ pub fn read_frame(raw: &[u8]) -> (u8, u32, u32) {
 /// Drain whatever is queued on `conn` (non-blocking in effect: one short read
 /// per call), handing every marked frame to `each` as `(marker, seq, slot)`.
 ///
+/// A connection that has ENDED drains as empty. Use this only where that is
+/// the expected state (a session MH closed); where the connection must be
+/// alive use [`drain_live`], or its loss reads as "nothing arrived".
+///
 /// Hoisted with [`read_frame`].
 pub async fn drain(conn: &wtransport::Connection, mut each: impl FnMut(u8, u32, u32)) {
     while let Ok(Ok(d)) =
@@ -333,6 +339,58 @@ pub async fn drain(conn: &wtransport::Connection, mut each: impl FnMut(u8, u32, 
         let (marker, seq, slot) = read_frame(&d.payload());
         each(marker, seq, slot);
     }
+}
+
+/// [`drain`] for a connection that must still be alive: if it has ended, that
+/// is the failure, reported at once with what this end of it saw
+/// ([`connection_report`]) rather than as frames that never came.
+///
+/// # Panics
+///
+/// The connection ended.
+pub async fn drain_live(
+    what: &str,
+    conn: &wtransport::Connection,
+    mut each: impl FnMut(u8, u32, u32),
+) {
+    loop {
+        match tokio::time::timeout(Duration::from_millis(50), conn.receive_datagram()).await {
+            Err(_elapsed) => return,
+            Ok(Ok(d)) => {
+                let (marker, seq, slot) = read_frame(&d.payload());
+                each(marker, seq, slot);
+            }
+            Ok(Err(e)) => panic!(
+                "{what}: the MH connection ended while reading forwarded datagrams: {e}. {}",
+                connection_report(conn)
+            ),
+        }
+    }
+}
+
+/// What THIS end of a QUIC connection saw, for a failure message: enough to
+/// tell which direction went quiet. A receiver that only listens sends
+/// nothing but acknowledgements, so "received 0 PINGs" means MH's keep-alives
+/// never arrived, while PINGs received with the connection still timing out
+/// means this end's acknowledgements never reached MH.
+#[must_use]
+pub fn connection_report(conn: &wtransport::Connection) -> String {
+    let quic = conn.quic_connection();
+    let stats = quic.stats();
+    format!(
+        "Client side of the connection (local {:?} -> remote {}): UDP datagrams received {} / \
+         sent {}; frames received: PING {}, DATAGRAM {}, ACK {}; packets this end lost {}; \
+         close reason {:?}",
+        quic.local_ip(),
+        quic.remote_address(),
+        stats.udp_rx.datagrams,
+        stats.udp_tx.datagrams,
+        stats.frame_rx.ping,
+        stats.frame_rx.datagram,
+        stats.frame_rx.acks,
+        stats.path.lost_packets,
+        quic.close_reason(),
+    )
 }
 
 #[cfg(test)]

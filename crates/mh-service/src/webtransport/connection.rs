@@ -602,11 +602,22 @@ async fn serve_session(
                     break;
                 }
                 ControlStep::Failed(error) => {
+                    // `error` prints only its own layer ("connection closed");
+                    // WHY is in its source — quinn's "timed out" (this side
+                    // heard nothing for the idle timeout), "closed by peer",
+                    // "reset by peer" — and the counters say which direction
+                    // went quiet. Without them a client that vanished and a
+                    // path that died are the same log line.
+                    let quic = connection.quic_connection().stats();
                     info!(
                         target: "mh.webtransport.connection",
                         connection_id = %connection_id,
                         meeting_id = %meeting_id,
                         error = %error,
+                        cause = %error_causes(&error),
+                        udp_datagrams_received = quic.udp_rx.datagrams,
+                        udp_datagrams_sent = quic.udp_tx.datagrams,
+                        packets_lost = quic.path.lost_packets,
                         "Client disconnected with error"
                     );
                     connection_end = ConnectionEnd::Error;
@@ -863,6 +874,18 @@ async fn serve_session(
 /// writes a datagram; it reads a counter quinn already maintains.
 fn quic_datagram_frames_received(connection: &wtransport::Connection) -> u64 {
     connection.quic_connection().stats().frame_rx.datagram
+}
+
+/// The causes under `error`, outermost first, joined with `: ` — empty when it
+/// has none.
+fn error_causes(error: &dyn std::error::Error) -> String {
+    let mut causes = Vec::new();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        causes.push(cause.to_string());
+        source = cause.source();
+    }
+    causes.join(": ")
 }
 
 /// Why an established connection's hold loop ended — which decides whether, and

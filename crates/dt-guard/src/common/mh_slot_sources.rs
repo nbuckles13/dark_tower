@@ -13,5 +13,5 @@ pub const TEMPLATE_NAME_CONST: &str = "MH_TEMPLATE_DEPLOYMENT";
 pub const TEMPLATE_INPUT_LABEL_CONST: &str = "MH_TEMPLATE_INPUT_LABEL";
 /// [`DEPLOY_SH`] constant: the label carrying a slot ConfigMap's slot id.
 pub const SLOT_LABEL_CONST: &str = "MH_SLOT_LABEL";
-/// [`MH_SH`] constant: the container port that gets the slot hostPort.
+/// [`MH_SH`] constant: the container port each slot's Service targets.
 pub const WT_PORT_NAME_CONST: &str = "MH_WT_PORT_NAME";

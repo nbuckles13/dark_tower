@@ -13,7 +13,7 @@
 //! pins Prometheus by come from the SAME pod object.
 //!
 //! **The forward never binds a devloop-helper port-map port.** I-2 turns the
-//! helper's MH offsets into MH hostPort slots, so this is a hard constraint, met
+//! helper's MH offsets into MH slots, so this is a hard constraint, met
 //! by construction rather than by a check:
 //! - the local port is ONLY what kubectl reports for a `:50053` (local port 0)
 //!   request — nothing in env-tests reads `ports.json`, a `HOST_PORT_MH_*` /

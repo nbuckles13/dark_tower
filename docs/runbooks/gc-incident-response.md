@@ -1884,7 +1884,7 @@ kubectl get pods -n dark-tower -l app=mh-service \
 ./infra/kind/scripts/mh.sh list --json | jq -c '.slots[] | {slot, address, state, pod, pod_uid, restart_count, terminating_past_grace}'
 ```
 
-**Cause** is almost always **the hostPort slot lock defeated by a zero-grace force delete**
+**Cause** is almost always **the slot lock defeated by a zero-grace force delete**
 (`kubectl delete pod --force --grace-period=0` on an MH pod): the API object went while the process
 kept running, and the scheduler let a new MH take the same slot. Otherwise: the spike's fallback
 topology (StatefulSet-per-slot behind NodePorts) is in use, or two slot ConfigMaps carry one address.

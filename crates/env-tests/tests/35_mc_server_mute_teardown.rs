@@ -86,7 +86,7 @@ use env_tests::fixtures::gc_client::GcClient;
 use env_tests::fixtures::mc_session::JoinDeclaration;
 use env_tests::fixtures::mc_session::{self, mute_changes, server_muted, MhSession};
 use env_tests::fixtures::media::{
-    assert_relayed_on_slot, audio_datagram, bind_until_received, drain, AUDIO_SEND_ID,
+    assert_relayed_on_slot, audio_datagram, bind_until_received, drain_live, AUDIO_SEND_ID,
 };
 use env_tests::fixtures::metrics::{gauge_by_instance_present, PrometheusClient};
 use env_tests::fixtures::mh_close::expect_session_close;
@@ -297,7 +297,7 @@ async fn test_host_server_mute_is_enforced_at_mh_ingress_and_unmute_restores_it(
         }
         let mut a_reached = false;
         for conn in b_conns.iter().chain(&h_conns) {
-            drain(conn, |mark, _, _| {
+            drain_live("S3 MUTED", conn, |mark, _, _| {
                 if mark == MARK_A {
                     a_reached = true;
                 }
@@ -308,7 +308,7 @@ async fn test_host_server_mute_is_enforced_at_mh_ingress_and_unmute_restores_it(
             .await;
         }
         for conn in &a_conns {
-            drain(conn, |mark, _, _| {
+            drain_live("S3 MUTED", conn, |mark, _, _| {
                 if mark == MARK_B {
                     a_heard_b = true;
                 }
@@ -345,7 +345,7 @@ async fn test_host_server_mute_is_enforced_at_mh_ingress_and_unmute_restores_it(
                 .unwrap_or_else(|e| panic!("S3 UNMUTED: A could not send: {e}"));
         }
         for conn in &b_conns {
-            drain(conn, |mark, s, slot| {
+            drain_live("S3 UNMUTED", conn, |mark, s, slot| {
                 if mark == MARK_A && s > SEQ_UNMUTED {
                     resumed = Some(slot);
                 }

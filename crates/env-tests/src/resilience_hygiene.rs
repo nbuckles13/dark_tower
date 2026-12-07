@@ -24,7 +24,7 @@
 //! # 2. No forbidden MH kill path in test code
 //!
 //! ADR-0039 §9: never `kubectl delete pod --force --grace-period=0` (it defeats
-//! the hostPort lock), and never delete an MH pod at all: a crash is
+//! the slot lock), and never delete an MH pod at all: a crash is
 //! `mh.sh signal KILL`, a planned removal `mh.sh drain`. This scans the STRING
 //! LITERALS (argv is built from literals) of env-tests and the browser
 //! harness. Comments may name the forbidden command to forbid it. mh.sh itself

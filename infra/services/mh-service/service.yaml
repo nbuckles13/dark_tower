@@ -1,8 +1,9 @@
 # ClusterIP Service — for internal gRPC and health access.
-# WebTransport is NOT exposed here and has NO Service: each MH's UDP 4434 is
-# reached through its own hostPort SLOT (ADR-0039 §7; mh.sh sets hostPort, the
-# Kind extraPortMappings publish it). A draining MH stays reachable by
-# construction (hostPort DNAT, not a Service endpoint).
+# WebTransport is NOT exposed here: each MH's UDP 4434 is reached through its
+# own address SLOT (ADR-0039 §7). In Kind that is the per-slot NodePort Service
+# `mh-slot-<k>` infra/kind/scripts/deploy.sh renders (nodePort = the slot port,
+# which the Kind extraPortMappings publish). A draining MH stays reachable
+# because that Service publishes not-ready addresses.
 apiVersion: v1
 kind: Service
 metadata:

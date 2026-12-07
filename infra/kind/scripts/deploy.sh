@@ -717,7 +717,7 @@ cached_render() {
 # overrides, DERIVED from the per-instance generator sources on disk (not a
 # hand-kept list): adding mc-2 means adding mc-2-config.env, and the override
 # follows. Prints `mc-0`, `mc-1`, … one per line, sorted. MC ONLY: MH has no
-# fixed instances — its addresses are per hostPort slot (mh_slot_table).
+# fixed instances — its addresses are per slot (mh_slot_table).
 advertise_instances() {
     local f base
     for f in "${PROJECT_ROOT}"/infra/services/mc-service/mc-[0-9]*-config.env; do
@@ -733,14 +733,16 @@ advertise_url() {
     printf 'https://%s:%s\n' "$1" "$2"
 }
 
-# --- MH hostPort slot pool (ADR-0039 §7 "Kind") ------------------------------
+# --- MH slot pool (ADR-0039 §7 "Kind") --------------------------------------
 #
 # deploy.sh PRODUCES the cluster-side interface infra/kind/scripts/mh.sh consumes
 # (see mh.sh's header): ConfigMap `mh-template` (deployment.json, revision,
-# baseline) and one ConfigMap per slot labelled dark-tower.io/mh-slot=<k> (keys
-# MH_WEBTRANSPORT_ADVERTISE_ADDRESS, MH_HOST_PORT). TRUST BOUNDARY: write access
-# to those ConfigMaps amounts to "run an arbitrary pod spec with a hostPort" (mh.sh
-# instantiates them). Acceptable in Kind under today's RBAC (the same principal
+# baseline), one ConfigMap per slot labelled dark-tower.io/mh-slot=<k> (keys
+# MH_WEBTRANSPORT_ADVERTISE_ADDRESS, MH_HOST_PORT) and one NodePort Service per
+# slot, `mh-slot-<k>`, that publishes the slot's port for whichever MH pod
+# carries that slot label. TRUST BOUNDARY: write access
+# to those ConfigMaps amounts to "run an arbitrary pod spec behind a published
+# port" (mh.sh instantiates them). Acceptable in Kind under today's RBAC (the same principal
 # already applies every manifest); slot values come ONLY from mh_slot_table (the
 # blueprint-verified kind-config), never from caller input.
 # The MH pool tool. DT_MH_SH (the same variable scripts/layer7.sh exports for the
@@ -756,6 +758,16 @@ MH_TEMPLATE_DEPLOYMENT="mh-template"
 # ConfigMap): rendered, NEVER applied.
 MH_TEMPLATE_INPUT_LABEL="dark-tower.io/mh-template-input"
 MH_SLOT_LABEL="dark-tower.io/mh-slot"
+# The per-slot Service: its name prefix and the file render_env_overlay writes
+# the K of them to. The NAME of the MH container port they target has ONE home,
+# mh.sh's MH_WT_PORT_NAME (mh_wt_port_name reads it; never retyped here).
+MH_SLOT_SERVICE_PREFIX="mh-slot-"
+MH_SLOT_SERVICES_FILE="mh-slot-services.yaml"
+# Read by sourcing the REAL mh.sh in a subshell (definitions only; not ${MH_SH},
+# the runnable seam a test may stub) -- as mh_debug_image does.
+mh_wt_port_name() {
+    ( source "${SCRIPT_DIR}/mh.sh" >/dev/null 2>&1 && printf '%s' "${MH_WT_PORT_NAME:-}" )
+}
 MH_TEMPLATE_CM="mh-template"
 MH_FLEET_KEY="MH_BASELINE"
 # B's one home (the Kind overlay; see its header).
@@ -765,12 +777,12 @@ MH_BASELINE_OWNER="baseline"
 KIND_CONFIG_FILE="${DT_KIND_CONFIG:-${PROJECT_ROOT}/${DT_STATIC_KIND_CONFIG_REL}}"
 
 # THE slot-table source (ADR-0039 §7; also GC-2's allowlist input): one line per
-# MH hostPort slot, `<slot> <host_port> <advertise_url>`, sorted by slot. Read
+# MH slot, `<slot> <host_port> <advertise_url>`, sorted by slot. Read
 # from the kind config the cluster was built from — the helper's render (from its
 # port table, crates/devloop-helper/src/ports.rs, K's one home) or the static
 # manual-dev file — so the advertised address is by construction where the slot
 # is published: https://<listenAddress>:<hostPort>. Host port == node
-# containerPort == pod hostPort == MH_HOST_PORT. Fails loudly (non-zero, one
+# containerPort == the slot Service's nodePort == MH_HOST_PORT. Fails loudly (non-zero, one
 # `mh_slot_table:` line naming the fault) on any malformed table.
 mh_slot_table() {
     local cfg="${KIND_CONFIG_FILE}" rows k cp hp la proto n=0 seen_k=" " seen_p=" "
@@ -953,20 +965,32 @@ resolve_image_refs() {
 }
 
 # Render the wrapper kustomization the root is applied through into directory
-# $1. PURE given IMAGE_REFS: it writes only $1/kustomization.yaml and touches no
-# cluster (setup.test.sh renders it).
+# $1. PURE given IMAGE_REFS: it writes only $1/kustomization.yaml and
+# $1/${MH_SLOT_SERVICES_FILE}, and touches no cluster (setup.test.sh renders it).
 #
 # Always rendered (ADR-0038 §2): every first-party image's tag is a per-build
 # value, set here as `images:` so the tree never carries it (the bases say
 # `:render-required`, which nothing loads). A render with any root repo lacking
 # a resolved ref fails.
 #
-# It ALWAYS carries one ConfigMap generator per MH hostPort slot,
+# It ALWAYS carries one ConfigMap generator per MH slot,
 # `mh-slot-<k>-config` (labelled dark-tower.io/mh-slot=<k>; keys
 # MH_WEBTRANSPORT_ADVERTISE_ADDRESS and MH_HOST_PORT), from mh_slot_table — the
 # per-slot half of mh.sh's cluster-side interface. Content-addressed like every
 # generator; deploy never deletes an old generation (a live MH pod may reference
 # it), it only un-labels it (retire_stale_slot_configmaps).
+#
+# It ALWAYS carries one NodePort Service per MH slot, `mh-slot-<k>` (ADR-0039 §7
+# "Kind"), from the same table: nodePort = the slot's port, selecting the pod
+# that carries dark-tower.io/mh-slot=<k>, targeting the container port by NAME.
+# `publishNotReadyAddresses` keeps a starting or DRAINING MH reachable: a
+# terminating pod is an endpoint until it is gone. The Services exist for every
+# slot whether or not an MH occupies it, so mh.sh creates and deletes none.
+# Why a Service and not a pod hostPort: the CNI portmap plugin flushes every
+# UDP conntrack entry of a hostPort each time a sandbox that declared it is torn
+# down, and the kubelet tears a replaced pod's sandbox down a second time up to
+# a minute later -- by then the port belongs to the replacement, whose live
+# connections lose their NAT state (docs/TODO.md, Flaky Tests, 2026-12-07).
 #
 # It ALWAYS carries GC's RegisterMH endpoint allowlists (gc_mh_allowlist_literals)
 # as a `behavior: merge` over gc-service-config — the base ships them empty.
@@ -984,7 +1008,7 @@ resolve_image_refs() {
 # not fall back to the plain root (that would run placeholder images, or
 # silently advertise localhost).
 render_env_overlay() {
-    local dir="$1" rel inst svc idx svc_uc port_var port instances repos repo ref slots k addr allow line
+    local dir="$1" rel inst svc idx svc_uc port_var port instances repos repo ref slots k addr allow line wt_port
     repos="$(root_repos)" || return 1
     if [[ -z "${repos}" ]]; then
         log_error "render_env_overlay: no first-party (localhost/) images in ${ENV_ROOT_REL}"
@@ -999,6 +1023,7 @@ render_env_overlay() {
         echo "kind: Kustomization"
         echo "resources:"
         echo "  - ${rel}"
+        echo "  - ${MH_SLOT_SERVICES_FILE}"
         echo "images:"
     } > "${dir}/kustomization.yaml"
     while IFS= read -r repo; do
@@ -1014,6 +1039,39 @@ render_env_overlay() {
     done <<< "${repos}"
 
     slots="$(mh_slot_table)" || return 1
+    wt_port="$(mh_wt_port_name)" || wt_port=""
+    if [[ ! "${wt_port}" =~ ^[a-z]([-a-z0-9]{0,13}[a-z0-9])?$ ]]; then
+        log_error "render_env_overlay: could not read a port name from MH_WT_PORT_NAME in ${SCRIPT_DIR}/mh.sh (got '${wt_port}')"
+        return 1
+    fi
+    echo "# GENERATED by infra/kind/scripts/deploy.sh:render_env_overlay — do not edit." > "${dir}/${MH_SLOT_SERVICES_FILE}"
+    while read -r k port addr; do
+        {
+            echo "---"
+            echo "apiVersion: v1"
+            echo "kind: Service"
+            echo "metadata:"
+            echo "  name: ${MH_SLOT_SERVICE_PREFIX}${k}"
+            echo "  namespace: dark-tower"
+            echo "  labels:"
+            echo "    app: mh-service"
+            echo "    component: media"
+            echo "    ${MH_SLOT_LABEL}: \"${k}\""
+            echo "spec:"
+            echo "  type: NodePort"
+            echo "  publishNotReadyAddresses: true"
+            echo "  selector:"
+            echo "    app: mh-service"
+            echo "    component: media"
+            echo "    ${MH_SLOT_LABEL}: \"${k}\""
+            echo "  ports:"
+            echo "    - name: ${wt_port}"
+            echo "      protocol: UDP"
+            echo "      port: ${port}"
+            echo "      targetPort: ${wt_port}"
+            echo "      nodePort: ${port}"
+        } >> "${dir}/${MH_SLOT_SERVICES_FILE}"
+    done <<< "${slots}"
     echo "configMapGenerator:" >> "${dir}/kustomization.yaml"
     while read -r k port addr; do
         {
@@ -1413,7 +1471,7 @@ converge_mh_pool() {
         return 1
     fi
     if (( b + 1 > k_slots )); then
-        log_error "MH baseline B=${b} needs B+1 <= K hostPort slots (an upgrade starts the new MH before draining the old), but K=${k_slots}. Lower MH_BASELINE (${MH_FLEET_ENV#"${PROJECT_ROOT}"/}) or raise K (crates/devloop-helper/src/ports.rs; cluster recreate)."
+        log_error "MH baseline B=${b} needs B+1 <= K slots (an upgrade starts the new MH before draining the old), but K=${k_slots}. Lower MH_BASELINE (${MH_FLEET_ENV#"${PROJECT_ROOT}"/}) or raise K (crates/devloop-helper/src/ports.rs; cluster recreate)."
         deploy_failed mh-no-free-slot - "MH_TOKEN=- SLOT=-"
         return 1
     fi

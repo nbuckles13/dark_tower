@@ -85,7 +85,7 @@ crates/env-tests/
     ├── 40_resilience.rs       # Resilience: NetworkPolicy canaries + MH pool/injector smoke legs (EVERY test #[serial])
     ├── 40_resilience_handler_loss.rs # Resilience: crash-with-replacement, zombie and stranded-pair legs (EVERY test #[serial])
     ├── 40_resilience_planned_transfer.rs # Resilience: planned transfer with and without a target (EVERY test #[serial])
-    ├── 41_gate_zero_hostport_policy.rs # Gate zero: MH policy on the UDP hostPort DNAT path (own binary)
+    ├── 41_gate_zero_nodeport_policy.rs # Gate zero: MH policy on the UDP NodePort DNAT path (own binary)
     ├── 42_mh_address_invariant.rs # R-28: every live MH pod advertises its own unique slot address and answers there as its own handler (needs DT_MH_SH)
     ├── 43_mh_slot_publish_udp.rs  # R-27: host-published UDP reaches each serving slot's own MH (own dial token admitted, a peer's refused)
     ├── 44_gc_mh_registration.rs   # R-25: GC accepts a run-owned MH on a real slot: it goes Ready and GC places meetings on it at its slot address (the dial proof; own binary, #[serial], needs DT_MH_SH)

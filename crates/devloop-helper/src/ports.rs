@@ -32,7 +32,7 @@ impl PortOffsets {
     pub const MC_1_HEALTH: u16 = 13;
     pub const MC_1_GRPC: u16 = 14;
     pub const MC_1_WEBTRANSPORT: u16 = 15;
-    /// First MH WebTransport hostPort SLOT offset (ADR-0039 §7 "Kind"). Slot
+    /// First MH WebTransport SLOT offset (ADR-0039 §7 "Kind"). Slot
     /// `k` (0-based) is offset `MH_SLOT_BASE + k`; see [`mh_slot_offsets`].
     ///
     /// THE ONE HOME OF K. Changing [`Self::MH_SLOT_COUNT`] (or the base) means
@@ -45,10 +45,10 @@ impl PortOffsets {
     /// of the rendered/static kind-config (never retyping K).
     ///
     /// One port value per slot: the host port, the Kind node `containerPort`,
-    /// the pod `hostPort` and the slot ConfigMap's `MH_HOST_PORT` are the SAME
-    /// number. The MH container still binds 4434/UDP; only `hostPort` varies.
+    /// the slot Service's `nodePort` and the slot ConfigMap's `MH_HOST_PORT` are
+    /// the SAME number. The MH container still binds 4434/UDP for every slot.
     pub const MH_SLOT_BASE: u16 = 20;
-    /// K, the number of MH hostPort slots.
+    /// K, the number of MH slots.
     pub const MH_SLOT_COUNT: u16 = 6;
     /// Local port for `infra/kind/scripts/setup.sh`'s `svc/mh-service` health
     /// port-forward (`MH_HEALTH_PORT`). Deliberately OUTSIDE the slot range
@@ -123,7 +123,7 @@ pub const MH_SLOT_MARKER: &str = "# dt:mh-slot=";
 /// The kind-config `extraPortMappings` block for every MH slot, rendered from
 /// the slot table (substituted for `${MH_SLOT_PORT_MAPPINGS}` in
 /// `kind-config.yaml.tmpl`). One UDP mapping per slot, host port == node
-/// containerPort == pod hostPort, bound on `listen_address` (the host gateway).
+/// containerPort == the slot Service's nodePort, bound on `listen_address` (the host gateway).
 pub fn mh_slot_port_mappings(alloc: &PortAllocation, listen_address: &str) -> String {
     mh_slot_offsets()
         .enumerate()
@@ -412,7 +412,7 @@ pub struct PortEntries {
     pub mc_1_webtransport: u16,
     /// `setup.sh`'s `svc/mh-service` health port-forward (local, not mapped).
     pub mh_health: u16,
-    /// MH hostPort slot ports, slot 0 first (`mh_slot_offsets`).
+    /// MH slot ports, slot 0 first (`mh_slot_offsets`).
     pub mh_slots: Vec<u16>,
     pub postgres: u16,
     pub prometheus: u16,

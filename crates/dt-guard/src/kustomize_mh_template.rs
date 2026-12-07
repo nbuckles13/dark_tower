@@ -6,7 +6,7 @@
 //!
 //! Every MH in the slot pool is an instance of ONE Deployment (`mh-template`,
 //! name read from `infra/kind/scripts/deploy.sh:MH_TEMPLATE_DEPLOYMENT`, never
-//! retyped). `mh.sh` changes only slot labels, the webtransport hostPort and the
+//! retyped). `mh.sh` changes only slot labels, the slot-lock anti-affinity and the
 //! advertise ConfigMap name, so whatever the template loses, every MH loses. The
 //! template must be present exactly once in the MH base render and in the Kind
 //! environment-root render, and wherever it is rendered it must keep:
@@ -23,11 +23,13 @@
 //!   and egress to MC on [`MC_GRPC_PORT`]; and, in the environment root, MC's
 //!   own policy egress to the MH gRPC port selecting these labels;
 //! * **slot-addressable** — the 4434/UDP port is the ONE port named
-//!   `infra/kind/scripts/mh.sh:MH_WT_PORT_NAME`, the port `mh.sh` sets each
-//!   slot's hostPort on. The template itself declares the hostPort through that
-//!   name, so no OTHER port may carry a hostPort, and there is no
-//!   `hostNetwork` (I-2 design; `scripts/setup.test.sh` pins the template's own
-//!   hostPort absence and `mh.test.sh` the instantiation);
+//!   `infra/kind/scripts/mh.sh:MH_WT_PORT_NAME`, the port each slot's
+//!   `NodePort` Service targets by that name. NO port may carry a `hostPort`
+//!   (a UDP hostPort brings back the CNI portmap plugin, which flushes the
+//!   port's conntrack entries when a replaced pod's sandbox is torn down a
+//!   second time, cutting the replacement's live connections), and there is no
+//!   `hostNetwork` (`scripts/setup.test.sh` pins the template's own hostPort
+//!   absence and `mh.test.sh` the instantiation);
 //! * **browser-trusted** — the [`TLS_SECRET`] Secret volume, mounted by the
 //!   container that serves WebTransport.
 //!
@@ -77,7 +79,7 @@ pub const REQUIRED_POD_LABELS: &[(&str, &str)] = &[("app", "mh-service"), ("comp
 pub const HEALTH_PORT: (u64, &str) = (8083, "TCP");
 /// MH's gRPC port (MC → MH).
 pub const MH_GRPC_PORT: u64 = 50053;
-/// The WebTransport port — the one that carries the per-slot hostPort.
+/// The WebTransport port — the one each slot's Service targets.
 pub const WEBTRANSPORT_PORT: (u64, &str) = (4434, "UDP");
 /// `(containerPort, protocol)` every MH declares: health/metrics, gRPC, WebTransport.
 pub const REQUIRED_CONTAINER_PORTS: &[(u64, &str)] =
@@ -381,7 +383,7 @@ fn labels_missing(v: &TemplateView<'_>, missing: &mut Vec<String>) {
 }
 
 /// Required ports; the WebTransport port is the ONE named for the slot
-/// hostPort; no other host binding (hostPort elsewhere, hostNetwork, hostPID,
+/// Service; no host binding at all (hostPort, hostNetwork, hostPID,
 /// hostIPC — the last two expose the MH process to the node, a strict superset
 /// of the Kind-only pod-local PID sharing rule 2 allows).
 fn ports_missing(v: &TemplateView<'_>, ctx: &MhTemplateContext, missing: &mut Vec<String>) {
@@ -404,22 +406,19 @@ fn ports_missing(v: &TemplateView<'_>, ctx: &MhTemplateContext, missing: &mut Ve
     if !matches!(named.as_slice(), [p] if is_wt(p)) {
         missing.push(format!(
             "exactly one containerPort named `{wt}` ({MH_SH}:{WT_PORT_NAME_CONST}, the port \
-                mh.sh sets the slot hostPort on), and it is {wt_n}/{wt_proto} (found {})",
+                each slot's Service targets), and it is {wt_n}/{wt_proto} (found {})",
             named.len()
         ));
     }
-    for p in v
-        .ports
-        .iter()
-        .filter(|p| p.get("hostPort").is_some() && !v.named(p, wt))
-    {
+    for p in v.ports.iter().filter(|p| p.get("hostPort").is_some()) {
         let n = p.get("containerPort").and_then(Value::as_u64).unwrap_or(0);
         missing.push(format!(
-            "no hostPort on any port but `{wt}` (containerPort {n} declares one)"
+            "no hostPort on any port (containerPort {n} declares one; a slot is published \
+                by its Service)"
         ));
     }
     for (field, why) in [
-        ("hostNetwork", "the slot hostPort is the only host binding"),
+        ("hostNetwork", "the slot Service is the only way in"),
         (
             "hostPID",
             "it exposes the MH process to the node and every pod on it",
@@ -937,7 +936,7 @@ spec:
     }
 
     #[test]
-    fn webtransport_port_not_named_for_the_hostport_fails() {
+    fn webtransport_port_not_named_for_the_slot_service_fails() {
         let t = TEMPLATE.replace("name: webtransport", "name: wt");
         assert_one(
             &findings(&[&t, MH_POLICY], BASE),
@@ -959,16 +958,25 @@ spec:
     }
 
     #[test]
-    fn hostport_on_another_port_fails() {
-        let t = TEMPLATE.replace(
-            "containerPort: 8083, protocol: TCP",
-            "containerPort: 8083, hostPort: 8083, protocol: TCP",
-        );
-        assert_one(
-            &findings(&[&t, MH_POLICY], BASE),
-            MH_TEMPLATE_INVARIANT_RULE_ID,
-            "no hostPort on any port but",
-        );
+    fn hostport_on_any_port_fails() {
+        for (plain, with_host_port) in [
+            (
+                "containerPort: 8083, protocol: TCP",
+                "containerPort: 8083, hostPort: 8083, protocol: TCP",
+            ),
+            (
+                "containerPort: 4434, protocol: UDP",
+                "containerPort: 4434, hostPort: 4440, protocol: UDP",
+            ),
+        ] {
+            assert!(TEMPLATE.contains(plain), "fixture lost `{plain}`");
+            let t = TEMPLATE.replace(plain, with_host_port);
+            assert_one(
+                &findings(&[&t, MH_POLICY], BASE),
+                MH_TEMPLATE_INVARIANT_RULE_ID,
+                "no hostPort on any port",
+            );
+        }
     }
 
     #[test]

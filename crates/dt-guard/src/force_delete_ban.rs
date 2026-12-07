@@ -1,7 +1,7 @@
 //! `force-delete-ban` subcommand — ADR-0039 §9, R-28 (story 4 task I-3).
 //!
 //! A zero-grace force delete removes a pod's API object while its process may
-//! still run, so the scheduler can start a second MH on the same hostPort slot:
+//! still run, so the scheduler can start a second MH on the same slot:
 //! the ONE way to defeat the slot lock (one live process per client-facing
 //! address). Validation fails on any command, in tooling, tests or demos, that
 //! force-deletes a pod.
@@ -579,7 +579,7 @@ pub fn run(repo_root: &Path, explain: bool) -> Result<()> {
         } else {
             println!(
                 "VIOLATION: {}:{} [{}] {} — never force-delete a pod (ADR-0039 §9: defeats the \
-                    MH hostPort slot lock); delete gracefully and wait",
+                    MH slot lock); delete gracefully and wait",
                 f.file, f.line, f.rule_id, f.detail
             );
         }

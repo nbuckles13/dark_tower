@@ -1218,7 +1218,7 @@ pub const fn drain_window_for(grace_seconds: u64) -> Duration {
 ///
 /// The grace IS the planned-drain budget (`grace − margin`, no cap), so an
 /// absurd value would hold a draining pod — still serving, still holding its
-/// hostPort slot — for that long, and could overflow the drain deadline's
+/// address slot — for that long, and could overflow the drain deadline's
 /// `Instant` arithmetic. One hour is far beyond any drain MC needs to move a
 /// handler's meetings (MC's N is at most 30 s) and is OUR choice; above it
 /// refuses to start.
@@ -1808,7 +1808,7 @@ pub struct Config {
     /// heartbeat's `drain_remaining_ms` is read from that one deadline.
     ///
     /// The grace IS the drain budget: raising `terminationGracePeriodSeconds`
-    /// lengthens every drain (and how long a terminating pod holds its hostPort
+    /// lengthens every drain (and how long a terminating pod holds its address
     /// slot).
     pub drain_window: std::time::Duration,
 
@@ -2600,7 +2600,7 @@ impl Config {
                 "MH_TERMINATION_GRACE_SECONDS must be at most {MAX_TERMINATION_GRACE_SECONDS}, got \
                  {termination_grace_seconds} — it is the planned-drain budget (grace − \
                  {SHUTDOWN_MARGIN_SECONDS} s), so a draining MH would keep serving and hold its \
-                 hostPort slot that long. Remediation: lower terminationGracePeriodSeconds in \
+                 address slot that long. Remediation: lower terminationGracePeriodSeconds in \
                  infra/services/mh-service/deployment.yaml (the env value is derived from it)"
             )));
         }

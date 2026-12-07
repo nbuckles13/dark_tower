@@ -5,7 +5,7 @@
 **On-Call Rotation**: PagerDuty - Dark Tower MH Team
 **History**: `git log --follow -- docs/runbooks/mh-incident-response.md`
 
-> **First triage command for any MH page: `./infra/kind/scripts/mh.sh list`** (every hostPort slot:
+> **First triage command for any MH page: `./infra/kind/scripts/mh.sh list`** (every slot:
 > state, owner, address, pod, revision, `stale`). MH is a pool of per-slot Deployments `mh-s<k>`;
 > there is no `mh-service` Deployment and MH has no rollout history. In the commands below,
 > `<mh-pod>` is a pod name, `<k>` a slot number and `<owner>` that slot's `owner` (normally
@@ -375,7 +375,7 @@ kubectl exec -it pod/<mh-pod> -n dark-tower -- \
 
 **Impact**: Subset of users unable to establish media. Connections already
 established are unaffected. Note that MH has **no horizontal-scaling lever at
-incident time** beyond the K hostPort slots — `./infra/kind/scripts/mh.sh up` adds an MH on a
+incident time** beyond the K slots — `./infra/kind/scripts/mh.sh up` adds an MH on a
 free slot (K is fixed at cluster creation), never a `kubectl scale`. Combined with a tripped accept guard meaning flood-or-leak
 rather than demand, the only responses are find-the-source or restart. MTTR
 is one rollout.
@@ -436,7 +436,7 @@ kubectl top pods -n dark-tower -l app=mh-service
 
 ```bash
 # There is no `mh-service` Deployment. MH runs as a POOL of per-slot
-# Deployments mh-s<k> (one hostPort slot each), managed by
+# Deployments mh-s<k> (one address slot each), managed by
 # ./infra/kind/scripts/mh.sh (`list` shows every slot). Adding an MH is
 # `mh.sh up` onto a free slot (at most K), never `kubectl scale`.
 
@@ -590,7 +590,7 @@ rate(container_cpu_usage_seconds_total{container="mh-service"}[5m])
 **Recovery**:
 
 ```bash
-# Scale horizontally: one more MH per free hostPort slot (at most K)
+# Scale horizontally: one more MH per free slot (at most K)
 ./infra/kind/scripts/mh.sh up --owner manual
 # Once the incident clears, retire it: mh.sh drain <k> --owner manual (deploy.sh never removes a
 # `manual` MH, and it holds a slot the next upgrade needs)
@@ -874,9 +874,11 @@ kubectl exec -it pod/<mh-pod> -n dark-tower -- \
   openssl x509 -in /certs/tls.crt -noout -dates -subject 2>/dev/null \
   || echo "Pod not running — inspect cert via secret directly"
 
-# Each MH's UDP/4434 is published through its hostPort SLOT (no Service): the
-# pod's webtransport hostPort == its slot's MH_HOST_PORT
+# Each MH's UDP/4434 is published through its SLOT's NodePort Service
+# (mh-slot-<k>, nodePort == the slot's MH_HOST_PORT, selecting the pod that
+# carries dark-tower.io/mh-slot=<k>)
 ./infra/kind/scripts/mh.sh list   # slot, host_port, address, pod
+kubectl get svc,endpointslices -n dark-tower -l dark-tower.io/mh-slot   # each slot's Service and the pod behind it
 
 # NetworkPolicy / cloud firewall allows UDP ingress on 4434
 kubectl describe networkpolicy mh-service -n dark-tower
@@ -2869,7 +2871,7 @@ never touches a `baseline` MH. Steps and expected readings: `mh-deployment.md` �
 
 **Never `kubectl delete pod --force --grace-period=0` an MH pod, and never edit GC's
 `media_handlers` rows by hand** (GC marks a draining MH from its DRAINING load report; a forced
-delete defeats the hostPort slot lock — `mh-deployment.md` §Never force-delete an MH pod).
+delete defeats the slot lock — `mh-deployment.md` §Never force-delete an MH pod).
 
 ---
 

@@ -5,7 +5,7 @@ resources:
   # THE ONE MH template (Deployment mh-template). Rendered here but NEVER
   # applied as-is: infra/kind/scripts/deploy.sh stores the rendered Deployment
   # as ConfigMap mh-template and infra/kind/scripts/mh.sh instantiates it per
-  # hostPort slot (mh-s<k>). See the header of deployment.yaml.
+  # address slot (mh-s<k>). See the header of deployment.yaml.
   - deployment.yaml
   - service.yaml
   # MH's identity (ADR-0041 §3). There is no mh-service-secrets: MH's

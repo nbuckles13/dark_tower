@@ -1081,7 +1081,7 @@ fn write_port_map_shell(path: &Path, alloc: &PortAllocation) -> Result<(), Helpe
         "MC_1_WEBTRANSPORT_PORT={}",
         alloc.port(PortOffsets::MC_1_WEBTRANSPORT)
     )?;
-    // No MH WebTransport lines: MH addresses are per hostPort SLOT, and the
+    // No MH WebTransport lines: MH addresses are per SLOT, and the
     // slot table is read back from the rendered kind-config
     // (deploy.sh:mh_slot_table) and the live pool (mh.sh list --json), never
     // from fixed per-instance variables.

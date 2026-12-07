@@ -367,13 +367,37 @@ never arrive. Each mechanism below covers one of those failures.
 - **Every MH incarnation's client-facing address belongs to that incarnation; no two live MH
   processes ever share one.** Sequential reuse after the previous holder has exited is allowed (any
   fixed address pool requires it); `handler_ref` and the `media_dial` `aud` make it safe.
-- **Kind**: the MH WebTransport port declares a **hostPort slot**. The scheduler admits at most one
-  pod per hostPort per node and a terminating (draining) pod holds it until gone, so surge, eviction
-  and delete-replace all wait for the old process to exit — uniqueness by construction. K = 6 slots,
+- **Kind** *(amended 2026-12-07 at the user's direction — the mechanism below replaces the pod
+  hostPort this section first chose; the rule above is unchanged)*: each slot is published by its
+  own **NodePort Service** `mh-slot-<k>` (rendered by `deploy.sh` from the slot table; nodePort =
+  the slot's port; it selects the pod carrying `dark-tower.io/mh-slot=<k>` and publishes not-ready
+  addresses), and `mh.sh` gives every MH pod a **required pod anti-affinity on its slot label** per
+  node — the slot lock. The scheduler admits at most one pod per slot per node and a terminating
+  (draining) pod holds the slot until gone, so surge, eviction
+  and delete-replace all wait for the old process to exit — uniqueness by construction.
+  The slot ports sit below the default NodePort range, so the Kind config widens the apiserver's
+  `--service-node-port-range`; every NodePort Service in the tree names its nodePort.
+  **Why not the hostPort**: a UDP hostPort is implemented by the CNI `portmap` plugin, which
+  flushes every conntrack entry of the port whenever a sandbox that declared it is torn down. The
+  kubelet tears a replaced pod's sandbox down a second time when it garbage-collects it, up to a
+  minute later — by then the port is the replacement's, whose live connections lose their NAT
+  state. MH's egress policy then drops MH's own packets (they are no longer replies), so a client
+  that only listens never recovers and idles out. Reproduced on demand and recorded in
+  `docs/TODO.md` (Flaky Tests, 2026-12-07). The first-choice spike in Implementation Guidance
+  proved policy enforcement on the hostPort path; gate zero now proves it on the NodePort path
+  (`crates/env-tests/tests/41_gate_zero_nodeport_policy.rs`). This is the fallback named there,
+  except that the slot lock is an anti-affinity on the one Deployment template rather than a
+  StatefulSet per slot.
+  **Carry this to the cloud design**: any deployment that reuses a UDP hostPort across MH
+  incarnations through the CNI `portmap` plugin (the "hostPort 443 per node" shape named in
+  `proto/dark_tower/internal/v1/internal.proto` and the pending cloud-deploy debate) has the same
+  fault. It must either not use `portmap` for the media port or prove the flush does not happen
+  on its CNI. K = 6 slots,
   one home in `crates/devloop-helper/src/ports.rs`, with kind-config `extraPortMappings`, per-slot
   ConfigMaps (`MH_WEBTRANSPORT_ADVERTISE_ADDRESS`) and GC's port allowlist derived from it (drift
   guard). The per-instance NodePort Services and the duplicated mh-0/mh-1 Deployments are deleted;
-  one MH template remains. Draining MHs stay reachable by construction (hostPort DNAT, no Service).
+  one MH template remains. Draining MHs stay reachable by construction (the slot Service publishes
+  not-ready addresses, so a terminating pod is an endpoint until it is gone).
 - **On demand**: `infra/kind/scripts/mh.sh up | drain <k> | upgrade | list`, using the caller's
   kubeconfig (no helper verb, no operator). `up` takes the next free slot after the highest occupied
   one (next-fit, wrapping), fails loudly when none is free, and returns only when the MH is GC-selectable. `drain` refuses the last serving MH without
@@ -403,7 +427,7 @@ never arrive. Each mechanism below covers one of those failures.
 
   CI runs no Kind or Layer 7 today. That is an existing gap, recorded and not solved here.
 - **Template invariants** (dt-guard over the template): `app=mh-service` + `component=media`, ports
-  8083/50053/4434-UDP-with-hostPort, MC 50052 egress, the shared `mh-service-tls` dev-cert Secret.
+  8083/50053/4434-UDP (named `webtransport`, and no hostPort on any port — amended 2026-12-07), MC 50052 egress, the shared `mh-service-tls` dev-cert Secret.
   `shareProcessNamespace: true` is **Kind-only** (overlay patch, listed as test instrumentation in the
   ADR-0038 parity allowlist; guarded present in Kind, absent from base and every non-Kind render).
 - MH keeps reading its advertised address from injected config; no topology in Rust.
