@@ -136,7 +136,7 @@ jobs:
           run_install: false
 
       - name: Install Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: '.nvmrc'
           cache: 'pnpm'
@@ -168,14 +168,14 @@ jobs:
 
       - name: Install cargo-audit
         if: matrix.needs_audit
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-audit@${{ steps.pins.outputs.cargo-audit }}
 
       - name: Install cargo-nextest
         # Layer 4's test runner (scripts/lang/rust/test.sh checks the version against the pin).
         if: matrix.needs_nextest
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-nextest@${{ steps.pins.outputs.cargo-nextest }}
 
@@ -377,7 +377,7 @@ jobs:
           scripts/guards/simple/validate-shared-image-builder.sh
 
       - name: Actions cache credentials for BuildKit
-        uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
+        uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4.1.0
 
       - name: Create docker-container builder
         run: docker buildx create --name dt-ci --driver docker-container --bootstrap --use
@@ -445,7 +445,7 @@ jobs:
 
       - name: Actions cache credentials for BuildKit
         # A pull_request run's cache writes are scoped to that PR; it reads main's.
-        uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
+        uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4.1.0
 
       - name: Create docker-container builder
         run: docker buildx create --name dt-ci --driver docker-container --bootstrap --use
@@ -523,7 +523,7 @@ jobs:
           run_install: false
 
       - name: Install Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: '.nvmrc'
           cache: 'pnpm'
@@ -782,7 +782,7 @@ jobs:
           echo "cargo-llvm-cov=${v}" >> "$GITHUB_OUTPUT"
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-llvm-cov@${{ steps.pins.outputs.cargo-llvm-cov }}
 
