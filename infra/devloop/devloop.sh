@@ -538,8 +538,8 @@ is_helper_process_alive() {
 cleanup() {
     harvest_before_removal "$DEV_CONTAINER" "$TASK_SLUG" "$REPO_ROOT" || exit 1
     echo "Destroying containers..."
-    podman rm -f "$DEV_CONTAINER" 2>/dev/null || true
-    podman rm -f "$DB_CONTAINER" 2>/dev/null || true
+    podman rm -f -v "$DEV_CONTAINER" 2>/dev/null || true
+    podman rm -f -v "$DB_CONTAINER" 2>/dev/null || true
 
     # Remove named network (ADR-0030)
     podman network rm "devloop-${TASK_SLUG}-net" 2>/dev/null || true
@@ -1358,8 +1358,8 @@ fi
 if $RECREATE; then
     harvest_before_removal "$DEV_CONTAINER" "$TASK_SLUG" "$REPO_ROOT" || exit 1
     echo "Recreating containers (clone preserved)..."
-    podman rm -f "$DEV_CONTAINER" 2>/dev/null || true
-    podman rm -f "$DB_CONTAINER" 2>/dev/null || true
+    podman rm -f -v "$DEV_CONTAINER" 2>/dev/null || true
+    podman rm -f -v "$DB_CONTAINER" 2>/dev/null || true
     podman network rm "devloop-${TASK_SLUG}-net" 2>/dev/null || true
 fi
 
@@ -1370,8 +1370,8 @@ if ! is_container_running "$DEV_CONTAINER"; then
 
     # Clean up any stopped containers from a previous run
     harvest_before_removal "$DEV_CONTAINER" "$TASK_SLUG" "$REPO_ROOT" || exit 1
-    podman rm -f "$DEV_CONTAINER" 2>/dev/null || true
-    podman rm -f "$DB_CONTAINER" 2>/dev/null || true
+    podman rm -f -v "$DEV_CONTAINER" 2>/dev/null || true
+    podman rm -f -v "$DB_CONTAINER" 2>/dev/null || true
 
     # Create named network for container DNS (ADR-0030).
     # Named networks allow DB access via container name instead of localhost,

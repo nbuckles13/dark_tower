@@ -31,6 +31,7 @@ Apply to every agent here — host orchestrator, devloop teammates, and speciali
 - **Fail loudly; never mask.** Environment and code problems must fail loudly. Do not silently skip, ignore, or work around a failure to make progress — a masked failure becomes a silent regression later (skipped tests, bypassed gates, stale environments).
 - **Single source of truth.** When two places encode the same value, they will drift. Derive one from the other, or add a guard that fails validation on drift. Confirm something isn't already the SSoT before duplicating it.
 - **Config over hardcoding.** Prefer config-driven values to hardcoded constants.
+- **No tree-wide git in a shared tree.** A devloop's Lead and teammates share one working tree. Never `git stash`/`checkout`/`reset`/`restore .` there — it reverts teammates' edits for the window, and anything built meanwhile is stale. Compare against HEAD with `git show HEAD:<path>` or a separate `git worktree add`.
 - **Infra topology stays out of application code.** Rust reads config; it does not parse K8s hostnames or compute ports from pod ordinals.
 
 ## Specialists
