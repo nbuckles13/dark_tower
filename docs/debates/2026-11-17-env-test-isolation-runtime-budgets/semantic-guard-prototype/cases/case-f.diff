@@ -1,0 +1,30 @@
+diff --git a/packages/web-app/e2e/mcMetrics.ts b/packages/web-app/e2e/mcMetrics.ts
+--- a/packages/web-app/e2e/mcMetrics.ts
++++ b/packages/web-app/e2e/mcMetrics.ts
+@@ -340,3 +340,31 @@ export async function waitForMcSessionJoinFailureAbove(
+   );
+ }
++
++const MEETINGS_ACTIVE_PROMQL = 'sum(mc_meetings_active)';
++
++/**
++ * Before a multi-party spec starts: wait until MC reports no live meetings,
++ * so the spec's "only our meeting is on the handler" evidence is not polluted
++ * by a meeting an earlier spec left behind.
++ */
++export async function waitForNoMcMeetings(options: PollOptions = {}): Promise<void> {
++  const timeoutMs = options.timeoutMs ?? 120_000;
++  const intervalMs = options.intervalMs ?? 2_000;
++  const deadline = Date.now() + timeoutMs;
++  let last = Number.NaN;
++  while (Date.now() < deadline) {
++    last = await queryScalar(MEETINGS_ACTIVE_PROMQL);
++    if (last === 0) {
++      return;
++    }
++    await new Promise((r) => setTimeout(r, intervalMs));
++  }
++  throw new Error(
++    `mc_meetings_active still ${last} after ${timeoutMs}ms; an earlier spec left a meeting alive`,
++  );
++}

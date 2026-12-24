@@ -1,0 +1,24 @@
+diff --git a/crates/env-tests/tests/44_gc_mh_registration.rs b/crates/env-tests/tests/44_gc_mh_registration.rs
+--- a/crates/env-tests/tests/44_gc_mh_registration.rs
++++ b/crates/env-tests/tests/44_gc_mh_registration.rs
+@@ -108,6 +108,20 @@
+     let gc_before = gc.names();
+ 
++    // Presence + zero rejects BEFORE: a non-zero reject count from before this
++    // test is already a failure of the deployed rule ("the cluster shows zero").
++    for pod in &gc.serving {
++        for (promql, outcome) in [
++            (INVALID_PROMQL, "invalid_endpoint"),
++            (CONFLICT_PROMQL, "address_conflict"),
++            (ACCEPTED_PROMQL, "ok|superseded"),
++        ] {
++            let v = present_on(&prom, promql, pod, outcome).await;
++            if outcome != "ok|superseded" {
++                assert_no_rejects(v, pod, outcome, "before this test's MH");
++            }
++        }
++    }
++
+     let baseline = settled_baseline(
+         &prom,
+         ACCEPTED_PROMQL,

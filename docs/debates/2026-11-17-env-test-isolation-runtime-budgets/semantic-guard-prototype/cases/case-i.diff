@@ -1,0 +1,19 @@
+diff --git a/crates/env-tests/tests/35_mc_server_mute_teardown.rs b/crates/env-tests/tests/35_mc_server_mute_teardown.rs
+--- a/crates/env-tests/tests/35_mc_server_mute_teardown.rs
++++ b/crates/env-tests/tests/35_mc_server_mute_teardown.rs
+@@ -88,6 +88,22 @@ async fn test_server_mute_teardown_bounded() {
++    // The teardown bound is DERIVED from the deployed config, never a literal:
++    // MC publishes its quiesce timeout as a config-echo gauge, identical on
++    // every instance by construction.
++    let quiesce = mc_config_gauge_max(&prom, "mc_mh_teardown_quiesce_timeout_seconds").await;
++    let all = prom
++        .instance_counter_map("max by (instance) (mc_mh_teardown_quiesce_timeout_seconds)")
++        .await;
++    assert!(
++        all.values().all(|v| (*v - quiesce.as_secs_f64()).abs() < f64::EPSILON),
++        "config drift: MC instances disagree on the quiesce timeout: {all:?}"
++    );
++    let bound = quiesce + PINNED_METRIC_BOUND;
++
+     let (meeting, mut alice, bob) = two_party_meeting(&gc, &users).await;
+     owner_mute(&mut alice, bob.id()).await;

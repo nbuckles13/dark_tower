@@ -1,0 +1,33 @@
+diff --git a/crates/env-tests/src/fixtures/injection.rs b/crates/env-tests/src/fixtures/injection.rs
+--- a/crates/env-tests/src/fixtures/injection.rs
++++ b/crates/env-tests/src/fixtures/injection.rs
+@@ -455,6 +455,33 @@ pub async fn inject_on_owner(
++    // Wait for headroom: an earlier suite's meetings may still be registered on
++    // these handlers. Give them time to drain before we register ours.
++    let deadline = Instant::now() + settle_bound * 4;
++    loop {
++        let registered = gauge_by_instance_present(
++            prom,
++            "mh_media_registered_meetings",
++            handlers.len(),
++            settle_bound,
++        )
++        .await;
++        let limits = gauge_by_instance_present(
++            prom,
++            "mh_media_registered_meetings_limit",
++            handlers.len(),
++            settle_bound,
++        )
++        .await;
++        let room = handlers.iter().all(|h| {
++            let held = instance_for_pod_ip(&registered, &h.pod_ip).map(|(_, v)| v);
++            let limit = instance_for_pod_ip(&limits, &h.pod_ip).map(|(_, v)| v);
++            matches!((held, limit), (Some(held), Some(limit)) if held + 1.0 <= limit)
++        });
++        if room {
++            break;
++        }
++        assert!(Instant::now() < deadline, "handlers never freed a registration slot");
++        tokio::time::sleep(SCRAPE_INTERVAL).await;
++    }
