@@ -1,0 +1,27 @@
+diff --git a/crates/env-tests/tests/24_join_flow.rs b/crates/env-tests/tests/24_join_flow.rs
+--- a/crates/env-tests/tests/24_join_flow.rs
++++ b/crates/env-tests/tests/24_join_flow.rs
+@@ -412,6 +412,24 @@ async fn test_mc_rejects_invalid_meeting_token() {
+     let meeting = gc.create_meeting(&user).await.expect("create");
+ 
++    const JWT_FAILURES: &str =
++        "sum by (instance) (mc_session_join_failures_total{error_type=\"jwt_validation\"})";
++    let baseline = settled_baseline(&prom, JWT_FAILURES, BASELINE_SETTLE_BOUND, "jwt failures").await;
++
+     let err = mc_session::join(&meeting, &forged_token)
+         .await
+         .expect_err("a forged meeting token must be refused");
+     assert_eq!(err.kind(), JoinErrorKind::Unauthenticated, "typed refusal");
++
++    // Secondary evidence (the typed refusal above is the primary proof): MC
++    // counted the refusal as a JWT validation failure on some instance.
++    poll_until_any_instance_above(
++        &prom,
++        JWT_FAILURES,
++        &baseline,
++        PINNED_METRIC_BOUND,
++        SCRAPE_INTERVAL,
++        |last| format!("no MC instance counted the forged-token refusal; last {last:?}"),
++    )
++    .await;
+ }

@@ -1,0 +1,34 @@
+diff --git a/crates/env-tests/src/fixtures/injection.rs b/crates/env-tests/src/fixtures/injection.rs
+--- a/crates/env-tests/src/fixtures/injection.rs
++++ b/crates/env-tests/src/fixtures/injection.rs
+@@ -455,6 +455,34 @@ pub async fn inject_on_owner(
++    let registered = gauge_by_instance_present(
++        prom,
++        "mh_media_registered_meetings",
++        handlers.len(),
++        settle_bound,
++    )
++    .await;
++    let limits = gauge_by_instance_present(
++        prom,
++        "mh_media_registered_meetings_limit",
++        handlers.len(),
++        settle_bound,
++    )
++    .await;
++    for h in &handlers {
++        let held = instance_for_pod_ip(&registered, &h.pod_ip).map(|(_, v)| v);
++        let limit = instance_for_pod_ip(&limits, &h.pod_ip).map(|(_, v)| v);
++        let (Some(held), Some(limit)) = (held, limit) else {
++            panic!("PRECONDITION: {} reports no registered-meetings gauge", h.name);
++        };
++        // One read, fail loud: the injection registers ONE extra meeting on this
++        // handler, so it needs one free registration slot or the injection
++        // itself would be refused and the suite would blame the diff.
++        assert!(
++            held + 1.0 <= limit,
++            "PRECONDITION (handler-headroom): {} holds {held} of {limit} registered meetings; \
++             no room for the injected meeting — free a slot (end stale meetings) and re-run",
++            h.name
++        );
++    }

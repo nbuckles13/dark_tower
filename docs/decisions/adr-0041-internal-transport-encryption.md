@@ -13,10 +13,8 @@ account token instead of a client secret), ADR-0012 (§3 Linkerd — superseded)
 ADR-0039 (§7: GC's internal MH endpoint allowlists — scheme, CIDR, port — are removed; the
 client-facing ones stay).
 
-**Provenance**: written with the user, without `/debate`. It is independent of the ADR-0041
-draft on `origin/internal-mtls-debate`; no text or code from that branch is used. An earlier
-draft on this branch specified mTLS with SPIRE-issued per-pod identities; the user chose this
-simpler design on 2026-12-02 (see Alternatives).
+**Provenance**: written with the user, without `/debate`. The user chose this design over mTLS
+with SPIRE-issued per-pod identities on 2026-12-02 (see Alternatives).
 
 ---
 
@@ -378,8 +376,7 @@ listener's probes and Prometheus scrape config, manifests, tests, runbooks and T
 ## Alternatives Considered
 
 - **mTLS with SPIRE-issued per-pod identities, ids derived from the certificate, and a
-  certificate-based authorization table replacing service tokens** (this branch's earlier
-  draft). It closes instance identity and bearer replay. Not chosen now: it adds SPIRE as a
+  certificate-based authorization table replacing service tokens**. It closes instance identity and bearer replay. Not chosen now: it adds SPIRE as a
   critical dependency, client certificates for every datastore and telemetry component, a
   special probe listener, and a new access path for env-tests, operators and tooling, to
   defend against a compromised internal workload rather than a network attacker. It remains

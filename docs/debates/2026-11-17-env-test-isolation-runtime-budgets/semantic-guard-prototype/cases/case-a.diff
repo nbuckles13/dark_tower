@@ -1,0 +1,110 @@
+diff --git a/crates/env-tests/src/fixtures/metrics.rs b/crates/env-tests/src/fixtures/metrics.rs
+index 03376d3e..37e90353 100644
+--- a/crates/env-tests/src/fixtures/metrics.rs
++++ b/crates/env-tests/src/fixtures/metrics.rs
+@@ -1265,6 +1265,161 @@ pub async fn mc_replacement_retry_budget(prom: &PrometheusClient) -> Duration {
+     mc_config_gauge_max(prom, "mc_media_handler_replacement_retry_budget_seconds").await
+ }
+ 
++/// THE env-test read of MC's planned-transfer cutover margin
++/// (`mc_media_handler_planned_transfer_margin_seconds`, story 4 MC-F,
++/// `MC_PLANNED_TRANSFER_MARGIN_MS`).
++///
++/// # Panics
++/// As [`mc_config_gauge_max`].
++pub async fn mc_planned_transfer_margin(prom: &PrometheusClient) -> Duration {
++    mc_config_gauge_max(prom, "mc_media_handler_planned_transfer_margin_seconds").await
++}
++
++/// PURE: the FAILURE-ONLY ceiling, from the drain's SIGTERM, by which MC must
++/// have cut a draining handler over (ADR-0039 §4): MC cuts over at
++/// `drain_remaining_ms - margin`, and `drain_remaining_ms` is at most the
++/// pod's `terminationGracePeriodSeconds` (MH drains for grace minus its own
++/// shutdown margin), so `grace - margin` is an upper bound; `view_margin` covers
++/// the set reaching the client. Never a latency target.
++///
++/// # Errors
++/// `margin >= grace`: MC would cut over at once, so no make phase is
++/// observable (a deployment-config fault, named as such).
++pub fn planned_cutover_ceiling(
++    grace: Duration,
++    margin: Duration,
++    view_margin: Duration,
++) -> Result<Duration, String> {
++    if margin >= grace {
++        return Err(format!(
++            "PRECONDITION (planned-margin-exceeds-grace): MC_PLANNED_TRANSFER_MARGIN_MS {margin:?} \
++             >= the MH pod's terminationGracePeriodSeconds {grace:?}; MC would cut over \
++             immediately"
++        ));
++    }
++    Ok(grace - margin + view_margin)
++}
++
++/// MC's active meetings, summed over the fleet (`mc_meetings_active`, one
++/// series per MC instance). The ONE home of that read.
++pub async fn mc_meetings_active_total(prom: &PrometheusClient) -> f64 {
++    prom.instance_counter_map("sum by (instance) (mc_meetings_active)")
++        .await
++        .values()
++        .sum()
++}
++
++/// Reason token: an MC meeting is still alive when a pool-mutating leg starts.
++pub const FOREIGN_MC_MEETINGS: &str = "foreign-mc-meetings";
++
++/// LEG PRECONDITION (resilience legs): no MC meeting is alive, settled (two
++/// reads one `poll` apart both 0). A meeting left by an earlier suite lives
++/// for MC's disconnect grace, and if its handlers are lost meanwhile (e.g. an
++/// injection suite's `EndMeeting` straight to MH) MC asks GC for a
++/// replacement, and GC may grant the leg's fresh run-owned MH, so the leg's
++/// "only our meeting is on it" evidence would count a foreign meeting. The
++/// bound is FAILURE-ONLY: MC publishes no gauge for its disconnect grace, so
++/// it is the shared [`PINNED_METRIC_BOUND`] plus MC's published replacement
++/// retry budget (an orphan may hold a replacement that long).
++///
++/// # Errors
++/// [`FOREIGN_MC_MEETINGS`] at the bound, with the last count.
++pub async fn await_no_mc_meetings(prom: &PrometheusClient, poll: Duration) -> Result<(), String> {
++    let bound = PINNED_METRIC_BOUND + mc_replacement_retry_budget(prom).await;
++    let deadline = Instant::now() + bound;
++    let mut previous = mc_meetings_active_total(prom).await;
++    loop {
++        tokio::time::sleep(poll).await;
++        let now = mc_meetings_active_total(prom).await;
++        if now == 0.0 && previous == 0.0 {
++            return Ok(());
++        }
++        if Instant::now() >= deadline {
++            return Err(format!(
++                "{FOREIGN_MC_MEETINGS}: MC still holds {now} active meeting(s) {bound:?} into the \
++                 leg's precondition; an earlier suite left a meeting alive (its participants \
++                 dropped without leaving, or its handlers released behind MC's back). A pool \
++                 leg must start with none, or GC can grant the leg's run-owned MH to it"
++            ));
++        }
++        previous = now;
++    }
++}
++
++/// MH's published drain window (story 4 MH-3/MC-F, no labels): the grace
++/// minus MH's shutdown margin, the time MH keeps forwarding after SIGTERM.
++pub const MH_DRAIN_WINDOW_SERIES: &str = "mh_drain_window_seconds";
++
++/// PURE verdict of the MC-F O9 drift guard: MC's planned-transfer margin must
++/// leave MC a make phase inside MH's drain window, i.e.
++/// `margin < min(window) - one heartbeat interval` (MC learns of the drain
++/// on the next heartbeat). `windows` holds one entry per SERVING MH pod
++/// (`(pod, scraped value in seconds)`, `None` = no series for that pod);
++/// `excluded_terminating` is how many terminating MH pods the caller left
++/// out. Distinct failure reasons, so triage never mistakes an absent series
++/// or an empty pool for a configuration fault:
++/// `no-serving-mh`, `drain-window-absent`, `drain-window-template-drift`,
++/// `planned-margin-exceeds-drain-window`.
++///
++/// # Errors
++/// Any of the above, naming the pods and values.
++pub fn planned_margin_drift_verdict(
++    margin: Duration,
++    interval: Duration,
++    windows: &[(String, Option<f64>)],

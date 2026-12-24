@@ -1,0 +1,30 @@
+diff --git a/crates/env-tests/tests/24_join_flow.rs b/crates/env-tests/tests/24_join_flow.rs
+--- a/crates/env-tests/tests/24_join_flow.rs
++++ b/crates/env-tests/tests/24_join_flow.rs
+@@ -301,6 +301,27 @@ async fn test_valid_token_join_succeeds() {
+     let session = mc_session::join(&meeting, &token).await.expect("join");
+     session.await_joined().await;
+ 
++    // A valid token must not be counted as a JWT validation failure anywhere.
++    let failures_before = prom
++        .instance_counter_map(
++            "sum by (instance) (mc_session_join_failures_total{error_type=\"jwt_validation\"})",
++        )
++        .await;
++    let _second = mc_session::join(&meeting, &token).await.expect("second join");
++    tokio::time::sleep(SCRAPE_INTERVAL * 2).await;
++    let failures_after = prom
++        .instance_counter_map(
++            "sum by (instance) (mc_session_join_failures_total{error_type=\"jwt_validation\"})",
++        )
++        .await;
++    for (instance, after) in &failures_after {
++        let before = failures_before.get(instance).copied().unwrap_or(0.0);
++        assert_eq!(
++            *after, before,
++            "jwt_validation failures rose on {instance} during a valid-token join"
++        );
++    }
++
+     session.leave().await.expect("leave");
+ }
