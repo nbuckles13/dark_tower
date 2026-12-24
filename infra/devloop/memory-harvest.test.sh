@@ -109,14 +109,15 @@ workdir="$(awk '/^WORKDIR /{w=$2} END{print w}' "${__here}/Dockerfile")"
 assert_rc "container-memory-dir-matches-workdir" 0 "$([[ -n "$workdir" && "$DEVLOOP_CONTAINER_MEMORY_DIR" == "/home/dev/.claude/projects/$(printf '%s' "$workdir" | sed 's/[^A-Za-z0-9]/-/g')/memory" ]] && echo 0 || echo "1 (WORKDIR=${workdir}, dir=${DEVLOOP_CONTAINER_MEMORY_DIR})")"
 
 # Static: every removal of the dev container in devloop.sh is preceded by the gate.
+# The pattern takes any rm flags, so a flag change cannot empty the match set.
 DL="${__here}/devloop.sh"
 ungated="$(awk '
   /^[[:space:]]*#/ { next }
   /harvest_before_removal "\$DEV_CONTAINER"/ { gated = NR }
-  /podman rm -f "\$DEV_CONTAINER"/ { if (NR - gated > 3) print NR }
+  /podman rm( -[a-z]+)* "\$DEV_CONTAINER"/ { if (NR - gated > 3) print NR }
 ' "$DL")"
 assert_rc "devloop-every-dev-removal-gated" 0 "$([[ -z "$ungated" ]] && echo 0 || echo "1 (ungated removal at devloop.sh line(s): ${ungated//$'\n'/ })")"
-removals="$(grep -c 'podman rm -f "\$DEV_CONTAINER"' "$DL")"
+removals="$(grep -cE 'podman rm( -[a-z]+)* "\$DEV_CONTAINER"' "$DL")"
 assert_rc "devloop-removals-found" 0 "$([[ "$removals" -ge 3 ]] && echo 0 || echo "1 (${removals})")"
 # ...and a new container is seeded before it is used.
 assert_rc "devloop-seeds-new-container" 0 "$(grep -q '^[[:space:]]*seed_container_memory "\$DEV_CONTAINER"' "$DL" && echo 0 || echo 1)"
