@@ -65,6 +65,7 @@ verifyDepsBeforeRun: error
 overrides:
   axios: '>=1.20.0 <2'
   brace-expansion: '>=5.0.11'
+  cross-spawn: '>=7.1.1 <8'
   devalue: '>=5.9.3 <6'
   fast-uri: '>=3.1.6 <4'
   follow-redirects: '>=1.16.1 <2'
@@ -74,3 +75,4 @@ overrides:
   source-map-js: '>=1.2.2 <2'
   undici: '>=7.29.1 <8'
   vite: '>=8.2.4 <9'
+  ws: '>=8.23.0 <9'
