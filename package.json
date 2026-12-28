@@ -19,16 +19,16 @@
   "devDependencies": {
     "@bufbuild/buf": "1.75.0",
     "@eslint/js": "^10.0.1",
-    "@types/node": "25.9.9",
+    "@types/node": "25.9.13",
     "@vitest/coverage-v8": "^5.0.5",
-    "eslint": "^10.15.0",
+    "eslint": "^10.17.0",
     "eslint-plugin-svelte": "^3.24.1",
-    "globals": "^17.14.0",
-    "nx": "24.0.6",
-    "prettier": "3.10.1",
-    "prettier-plugin-svelte": "4.1.1",
-    "svelte-check": "^4.7.8",
+    "globals": "^17.15.1",
+    "nx": "24.1.1",
+    "prettier": "3.10.3",
+    "prettier-plugin-svelte": "4.2.0",
+    "svelte-check": "^4.8.2",
     "typescript": "6.0.3",
-    "typescript-eslint": "^8.72.2"
+    "typescript-eslint": "^8.77.0"
   }
 }
